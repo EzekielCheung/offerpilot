@@ -1,0 +1,11 @@
+${AnsiColor.BRIGHT_CYAN}
+${AnsiStyle.BOLD}  ============================================================
+${AnsiColor.BRIGHT_GREEN}
+${AnsiStyle.BOLD}        O F F E R P I L O T     职  航
+${AnsiColor.BRIGHT_CYAN}
+${AnsiStyle.NORMAL}        求职自动化控制台 · Job Application Automation
+${AnsiColor.BRIGHT_CYAN}${AnsiStyle.BOLD}
+  ============================================================
+${AnsiColor.DEFAULT}
+${AnsiStyle.BOLD}${AnsiColor.BRIGHT_GREEN}  Spring Boot: ${spring-boot.formatted-version}${AnsiStyle.NORMAL}${AnsiColor.DEFAULT}
+${AnsiColor.BRIGHT_CYAN}  让每一份投递都有的放矢${AnsiColor.DEFAULT}

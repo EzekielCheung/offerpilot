@@ -1,0 +1,70 @@
+@echo off
+setlocal EnableExtensions
+cd /d "%~dp0"
+
+rem ---- Console codepage ----
+rem JVM/Logback print UTF-8, but cmd defaults to 936 (GBK) -> Chinese log lines show up as mojibake
+rem in this window (log file itself is fine). Switch this console to UTF-8 before running.
+chcp 65001 >nul
+
+rem ============================================================
+rem  OfferPilot launcher (double-click to run)
+rem  Service runs in this window. Close this window to stop.
+rem ============================================================
+
+rem ---- Locate JDK ----
+set "JDK_HOME="
+if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JDK_HOME=%JAVA_HOME%"
+if not defined JDK_HOME if exist "E:\Git_doc\jdk-21\bin\java.exe" set "JDK_HOME=E:\Git_doc\jdk-21"
+if not defined JDK_HOME if exist "C:\Program Files\Java\jdk-21\bin\java.exe" set "JDK_HOME=C:\Program Files\Java\jdk-21"
+
+if not defined JDK_HOME (
+    echo [ERROR] JDK 21 not found. Please install JDK 21 or edit the JDK path in this script.
+    pause
+    exit /b 1
+)
+
+set "JAVA_HOME=%JDK_HOME%"
+set "PATH=%JAVA_HOME%\bin;%PATH%"
+
+rem ---- Check database ----
+rem 旧版本的库文件叫 getjobs.db。升级后程序会自动把它复制成 offerpilot.db，
+rem 所以这里两个文件有一个就算通过 —— 只认新名字会把老用户直接挡在门外，
+rem 连自动迁移的机会都没有。
+if not exist "%~dp0db\offerpilot.db" (
+    if not exist "%~dp0db\getjobs.db" (
+        echo [ERROR] db\offerpilot.db not found.
+        echo         Download offerpilot.db.template from Releases and rename it to offerpilot.db.
+        pause
+        exit /b 1
+    )
+    echo Found legacy db\getjobs.db, it will be migrated to offerpilot.db on startup.
+)
+
+echo Using JDK: %JAVA_HOME%
+echo Database ready. Starting service...
+echo.
+echo ============================================================
+echo  When you see "Started OfferPilotApplication", it is ready.
+echo  Web UI : http://localhost:9527/boss
+echo  Close this window to STOP the service.
+echo ============================================================
+echo.
+
+rem Do NOT start a "wait for port, then open browser" powershell watcher here:
+rem   1) start /b + powershell still spawns a second console window under
+rem      Windows Terminal, and it idles 90 x 2s before exiting on its own --
+rem      that extra window is what shows up next to this one;
+rem   2) it probed port 6866 (the standalone frontend dev port) while the
+rem      packaged service runs on 9527, so it never fired and never opened
+rem      anything at all. Open the URL printed above manually when needed.
+
+rem Run service in foreground (this window stays open, logs shown here)
+rem -PrebuildFrontend forces the frontend to rebuild, so any UI changes take effect.
+rem Startup only opens the admin page when no "OfferPilot" window is found,
+rem   so restarting the service no longer piles up duplicate tabs.
+call gradlew.bat bootRun -PrebuildFrontend --args=--server.port=9527
+
+echo.
+echo Service stopped.
+pause

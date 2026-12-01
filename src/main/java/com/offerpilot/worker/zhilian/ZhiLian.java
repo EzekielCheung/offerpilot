@@ -1,0 +1,1927 @@
+package com.offerpilot.worker.zhilian;
+
+import com.offerpilot.application.entity.ZhilianJobDataEntity;
+import com.offerpilot.application.service.ZhilianService;
+import com.offerpilot.application.service.BlacklistService;
+import com.offerpilot.worker.service.RejectPhrases;
+import com.offerpilot.worker.manager.PlaywrightManager;
+import com.offerpilot.worker.utils.Job;
+import com.offerpilot.worker.utils.RiskGuard;
+import com.offerpilot.worker.utils.JobRelevance;
+import com.offerpilot.worker.utils.PlaywrightUtil;
+import com.microsoft.playwright.Locator;
+import com.microsoft.playwright.Page;
+import lombok.RequiredArgsConstructor;
+import lombok.Setter;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.annotation.Scope;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
+
+/**
+ * @author OfferPilot
+ * OfferPilot 职航 - 求职自动化控制台
+ * 智联招聘自动投递 - Playwright版本
+ */
+@Slf4j
+@Component
+@Scope("prototype")
+@RequiredArgsConstructor
+public class ZhiLian {
+
+    @Setter
+    private Page page;
+
+    @Setter
+    private ZhilianConfig config;
+
+    @Setter
+    private ProgressCallback progressCallback;
+
+    @Setter
+    private Supplier<Boolean> shouldStopCallback;
+
+    private final List<Job> resultList = new ArrayList<>();
+    private boolean isLimit = false;
+    /** 触发 {@link #isLimit} 的是我们自己的日上限（不是站点弹窗），决定收尾文案 */
+    private boolean localQuotaHit = false;
+    /** 新版站点的岗位卡片选择器（旧版是 div.joblist-box__item，改版后已不存在） */
+    private static final String CARD_SELECTOR = "div.job-card";
+
+    /**
+     * 单个关键词最多处理多少屏（一屏约 20 条，滚一次加载一屏）。
+     * <p><b>2026-11-27 从 30 屏改为只取第 1 屏。</b>30 屏等于要滚约 480 个岗位，
+     * 但相关性排序只有第 1 屏是真正"对口"的，后面全是"沾边不对口"的岗位 ——
+     * 投不出去还占满时间。改成只吃第 1 屏（约 20 条），把时间留给更多关键词。</p>
+     */
+    /**
+     * 单个关键词最多处理多少屏（一屏约 20 条，滚一次加载一屏）。
+     *
+     * <p><b>2026-11-27 从 30 屏砍到 1 屏 → 2026-11-29 又回调到 5 屏。</b>
+     * 当初砍到 1 屏的理由是"相关性排序只有第 1 屏真正对口，后面全是沾边不对口的，
+     * 投不出去还占满时间"。11-29 用日志实测这个判断是错的：</p>
+     * <ul>
+     *   <li>智联 14:49→17:37（2 小时 48 分）总共只投出 <b>5 个</b>；
+     *       光"方向无关"就过滤了 <b>2411 次</b>（产品经理 545 / 运营 173 / 项目经理 136 / 专员 99…）；</li>
+     *   <li>也就是说第 1 屏 20 条里通常 18 条被过滤 —— 真正的对口岗位<b>恰恰在后面几屏</b>，
+     *       只吃一屏等于每 20 条里赌 2 次机会；</li>
+     *   <li>而且每轮循环都重新导航、重新滚到第 1 屏，同一批岗位被反复重扫
+     *       （「AI产品工程师 7000-9000元」一天被过滤 7 次以上）。</li>
+     * </ul>
+     * <p>取 5 屏而不是 30：5 屏 = 约 100 条/关键词，足够把被过滤埋掉的对口岗位捞出来，
+     * 又不会像 30 屏那样单关键词就滚 600 条（几十个全是泛匹配，纯浪费请求和风控分）。
+     * 滚动本身有 {@code loadMoreByScroll} 的"无新增即停"判断，实际跑不到 5 屏也不会硬跑。</p>
+     *
+     * <p><b>2026-12-01 从 5 提到 10，并配 {@link #MAX_IDLE_SCREENS} 做动态收口。</b>
+     * 依据是 11-30 的真实日志：当天有 <b>19 次</b>是「已达屏数上限」被动截断的，
+     * 其中「智能体」12 次、「大模型应用」6 次、「RAG」1 次 —— 这些关键词明明还有岗位，
+     * 却被我们主动停了。硬性 5 屏对"深池子"的词是一种浪费。
+     * <p>单纯调大上限也不行：对已经枯竭的词（Agent / AI应用开发 当天多次第 2-3 屏就到底）
+     * 只会多滚几屏全是老岗位。所以配合"连续 2 屏 0 产出就提前结束"，
+     * 深池子能挖到底，浅池子也不会空转。</p>
+     */
+    private static final int MAX_PAGES_PER_KEYWORD = 10;
+
+    /**
+     * 连续多少<b>屏</b>没有任何投递产出，就判定该关键词已挖完、提前结束。
+     *
+     * <p>取 2：1 屏太激进（单屏 20 条里偶尔就是一条都不对口，尤其是被过滤得狠的时候），
+     * 3 屏又接近"再多试一屏"的浪费。2 屏 = 约 40 条都没一个能投，
+     * 后面继续滚的期望产出已经很低了。
+     *
+     * <p>注意与 {@link #MISS_STREAK_TO_SKIP_SLIDE} 的区别：那个是"本屏内连续几个岗位没命中
+     * 就放弃这张卡片、继续滚"，粒度是岗位；这里是"整屏颗粒无收就结束整个关键词"，粒度是屏。
+     */
+    private static final int MAX_IDLE_SCREENS = 2;
+
+    /**
+     * <b>连续多少个岗位被过滤，就提前放弃当前这一屏、滚动加载下一批。</b>
+     * （2026-11-30 按用户要求新增，取 3）
+     *
+     * <p><b>为什么需要这个开关：</b>智联一屏 20 条里通常 18 条被过滤
+     * （见 {@link #MAX_PAGES_PER_KEYWORD} 的实测数据：2 小时 48 分投出 5 个、
+     * "方向无关"就过滤了 2411 次）。也就是说绝大多数时候程序在做一件没有产出的事：
+     * 逐条读卡片、跑方向判定、打一行"跳过"日志，然后什么也没投出去。
+     * 既然一屏里大半是垃圾，就没必要把整屏扫完 —— 连着 3 条都没命中，
+     * 说明这一屏的岗位质量就是不对，直接滚下一批比继续扫更划算。</p>
+     *
+     * <p><b>什么算"没命中"：</b>被任意一道过滤闸跳过都算 ——
+     * 黑名单、库里已投递过、地域、方向无关、学历、薪资、找不到投递按钮、
+     * 已投递过、活跃度不达标。<b>不包括</b>点击/投递过程抛异常（那是"命中但失败了"）。</p>
+     *
+     * <p><b>取 3 的取舍：</b>阈值越小跳过越快，但漏掉"同一屏里前面几条不对口、
+     * 后面几条正好对口"的概率也越高 —— 被跳过的卡片因为游标已推进，滚动后不会重扫。
+     * 取 3 是"一屏 20 条里连续 3 条全废"这个信号已经足够强（正常对口率下连续 3 废的概率很低），
+     * 又不至于 1 条不对口就整屏放弃。</p>
+     */
+    private static final int MISS_STREAK_TO_SKIP_SLIDE = 3;
+
+    /**
+     * <b>单日投递量上限：100 个</b>（2026-11-29 按用户要求新增）。
+     *
+     * <p><b>为什么必须加：</b>这个平台原来<b>没有任何本地量闸</b> ——
+     * 只靠 {@link #isLimitReached()} 读站点自己弹的"今日已达上限"。
+     * 站点不弹就等于没有刹车：11-29 取消自动续跑的轮次上限后，
+     * 智联会一路投到天荒地老（Boss 至少有单日 90、猎聘只有空转闸）。
+     * 站点弹窗是<b>被动检测</b>，把刹车权交给对方，这不该是计划。</p>
+     *
+     * <p><b>口径：只算"方向对口、真正投递成功"的数量。</b>
+     * 查 {@code zhilian_data.delivery_status = '已投递'} 且 {@code update_time} 落在今天
+     * （见 {@code ZhilianService#countDeliveredToday()}）。被过滤的岗位不写这个状态，
+     * 不占额度。跨进程有效 —— 重启不会把计数清零。</p>
+     *
+     * <p>取 100 而不是和 Boss 一样 150：智联实测产出极低（11-29 六轮 90 分钟只投 4 个，
+     * 库存 1014 个岗位已投 1012 个），100 已经远高于它一天能投出的量，
+     * 设更高只是纸面数字，反而让"到上限"永远不触发、等于没有闸。</p>
+     */
+    private static final int DAILY_DELIVERY_QUOTA = 100;
+
+    /**
+     * 每投出几个才查一次库。日上限判据一天只变化 100 次，没必要每个岗位都跑一次 SQL；
+     * 第一次检查也放在第 {@code DAILY_QUOTA_CHECK_INTERVAL} 个之后 ——
+     * 这样刚开跑时不会白查一次库。取 5 是为了口径偏差不超过 5 个。
+     */
+    private static final int DAILY_QUOTA_CHECK_INTERVAL = 5;
+
+    /** {@link #DAILY_QUOTA_CHECK_INTERVAL} 的计数（跨关键词累加，prepare 时复位） */
+    private int quotaCheckCounter = 0;
+
+    /**
+     * 「已投递」岗位的标题+公司集合（清洗过空白，键为 {@code 标题\u0001公司}）。
+     *
+     * <p><b>为什么需要它（2026-11-29）：</b>实测智联 2 小时 48 分只投出 5 个，
+     * 而光"方向无关"就过滤了 2411 次；更糟的是同一批岗位被反复重扫 ——
+     * 「AI产品工程师 7000-9000元」在 17:03 / 17:05 / 17:10 / 17:18 / 17:21 / 17:26 / 17:33
+     * 被过滤 7 次以上。原因是每轮循环都重新导航、重新滚到第 1 屏，
+     * 每屏 20 条要花 7 秒判定，其中大半是库里早就投过的老岗位。</p>
+     *
+     * <p>拿库里的"已投递"清单做内存去重，卡片层直接跳过 —— 零额外 IO，
+     * 把每一屏的时间让给真正的新岗位。</p>
+     *
+     * <p><b>null = 还没加载</b>，在 {@code prepare()} 里惰性加载。</p>
+     */
+    private java.util.Set<String> deliveredKeys = null;
+
+    /** 本次运行因为"库里已投递"而跳过的卡片数（用于收尾报告，说明省了多少无效扫描） */
+    private int alreadyDeliveredSkips = 0;
+
+    /**
+     * 今日已投递数的本地缓存。
+     * <p>存在的意义是<b>避免超投</b>：如果每 5 个才查一次库、且只拿库里的数比上限，
+     * 那么"今天已经投了 99 个"时这一轮会先投 5 个才发现超标（100→104）。
+     * 改成每次投递都让本地数 +1、与上限逐次比较，就不会越过红线；
+     * 每隔 {@link #DAILY_QUOTA_CHECK_INTERVAL} 个再从库里校准一次，
+     * 保证多进程/手动改库的情况下也准。
+     * <p>-1 表示还没从库里读过。
+     */
+    private long cachedTodayCount = -1L;
+
+    /** 学历 → 智联 URL 参数 el 的取值（2026-11 实测，非猜测） */
+    private static final java.util.Map<String, String> DEGREE_CODES = java.util.Map.of(
+            "初中及以下", "9", "高中", "7", "中专/中技", "12", "大专", "5", "本科", "4", "硕士", "3");
+
+    /** 工作年限 → 智联 URL 参数 we 的取值 */
+    private static final java.util.Map<String, String> EXPERIENCE_CODES = java.util.Map.of(
+            "1年以下", "0001", "1-3年", "0103", "3-5年", "0305", "5-10年", "0510", "10年以上", "1099");
+
+    /** 公司人数 → 智联 URL 参数 cs 的取值（注意 300-499 是 8，跟顺序不一致） */
+    private static final java.util.Map<String, String> COMPANY_SIZE_CODES = java.util.Map.of(
+            "20人以下", "1", "20-99人", "2", "100-299人", "3", "300-499人", "8",
+            "500-999人", "4", "1000-9999人", "5", "10000人以上", "6");
+
+    private final ZhilianService zhilianService;
+    /** 黑名单读写（多平台共用一张表） */
+    private final BlacklistService blacklistService;
+    /** 心跳打点：让卡死看门狗能区分"页面慢"和"线程卡死" */
+    private final PlaywrightManager playwrightManager;
+    /** 统一风控：岗位间隔、单次上限、验证页识别、失败退避 */
+    private final RiskGuard riskGuard = new RiskGuard("zhilian", "智联招聘");
+
+    /** 每处理多少个岗位复核一次验证页 */
+    private static final int VERIFY_PROBE_INTERVAL = 5;
+    private int verifyProbeCounter = 0;
+
+    /**
+     * 每扫描多少个岗位汇报一次进度。
+     * <p>智联单屏 20~80 个岗位，绝大多数会被黑名单/方向/学历/薪资过滤掉，
+     * 界面上只有一串"跳过"，看着像卡死。每 10 个汇报一次足够让人知道还在跑。</p>
+     */
+    private static final int SCAN_REPORT_INTERVAL = 10;
+
+    /**
+     * 进度回调接口
+     */
+    @FunctionalInterface
+    public interface ProgressCallback {
+        void accept(String message, Integer current, Integer total);
+    }
+
+    /**
+     * 准备工作：加载配置、初始化数据
+     */
+    public void prepare() {
+        log.info("智联招聘准备工作开始...");
+        resultList.clear();
+        isLimit = false;
+        localQuotaHit = false;
+        quotaCheckCounter = 0;
+        // -1 = 下一轮第一次投递时重新从库里读基数（不要沿用上一轮的值）
+        cachedTodayCount = -1L;
+        // 去重集合的加载：本类是 prototype 作用域，每轮都是新实例，
+        // 所以这个 if 实际每轮命中一次 —— 每轮一次全表 selectList（库里 ~1000 行，毫秒级），
+        // 相对一轮几分钟的投递完全可忽略，因此不额外做跨轮缓存。
+        // 注意：本轮新投出去的岗位会在 markDelivered 里补进集合，
+        // 所以"同一轮内投完又被别的关键词刷出来"也能被拦住。
+        if (deliveredKeys == null) {
+            deliveredKeys = new java.util.HashSet<>(zhilianService.listDeliveredTitleCompanyKeys());
+            log.info("已加载 {} 条「已投递」记录用于去重（本次不再重复扫描这些岗位）", deliveredKeys.size());
+        }
+        log.info("智联招聘准备工作完成");
+    }
+
+    /** 本次任务是否因"今日投递已达上限"而结束（供 service 生成准确的结果文案） */
+    public boolean isLimitReached() {
+        return isLimit;
+    }
+
+    /**
+     * 结束原因是<b>我们自己的日上限</b>（{@link #DAILY_DELIVERY_QUOTA}），
+     * 而不是站点弹的"今日已达上限"。
+     *
+     * <p>两者都要收尾，但文案必须分开：站点提示意味着"账号额度真的用完了，
+     * 今天不能再投"；我们的日上限只是"按用户设定到此为止，站点可能还有额度"。
+     * 混成一句话会让用户误判明天还能不能投。</p>
+     */
+    public boolean isLocalQuotaReached() {
+        return isLimit && localQuotaHit;
+    }
+
+    /**
+     * 本次运行因为「库里已投递」而跳过的卡片数。
+     * <p>收尾报告里要带上这个数：不然"投递 0 个"会让人以为是筛选太严或程序坏了，
+     * 实际可能是这一屏全是早就投过的老岗位 —— 这是两件完全不同的事。</p>
+     */
+    public int getAlreadyDeliveredSkips() {
+        return alreadyDeliveredSkips;
+    }
+
+    /**
+     * 执行投递任务
+     * @return 投递数量
+     */
+    public int execute() {
+        log.info("智联招聘投递任务开始...");
+        long startTime = System.currentTimeMillis();
+        // 复位风控计数（单次上限 / 连续失败）
+        riskGuard.reset();
+        // 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
+        riskGuard.setHeartbeat(() -> {
+            if (playwrightManager != null) {
+                playwrightManager.heartbeat("zhilian");
+            }
+        });
+        // 批次休整 / 等待验证期间响应停止指令
+        riskGuard.setStopChecker(this::shouldStop);
+        verifyProbeCounter = 0;
+
+        try {
+            // 遍历所有关键词进行投递；地区支持多选时，每个城市各跑一轮
+            // 每次"重新导航一次搜索页"之前都要随机停顿，第一轮除外。
+            // 智联的间隔原来只挂在 loadMoreByScroll 上，每词只取 1 屏时那段几乎执行不到，
+            // 换关键词就变成零间隔连发导航 —— 跟猎聘被弹验证页的行为特征一样。
+            int navigationCount = 0;
+            for (String keyword : config.getKeywords()) {
+                if (shouldStop() || isLimit) {
+                    sendProgress("用户取消投递", null, null);
+                    break;
+                }
+                // 投满一批会自动休整后继续，任务不结束
+                riskGuard.canDeliver();
+
+                for (String cityCode : resolveCityCodes()) {
+                    if (shouldStop() || isLimit) {
+                        break;
+                    }
+                    if (navigationCount++ > 0) {
+                        riskGuard.pauseBetweenKeywords(this::shouldStop);
+                        if (shouldStop() || isLimit) {
+                            break;
+                        }
+                    }
+                    deliverByKeyword(keyword, cityCode);
+                }
+            }
+
+            long duration = System.currentTimeMillis() - startTime;
+            String message = String.format("智联招聘投递完成，共投递%d个岗位，用时%s",
+                resultList.size(), formatDuration(duration));
+            log.info(message);
+            sendProgress(message, null, null);
+
+            if (!resultList.isEmpty()) {
+                log.info("新投递公司如下:");
+                resultList.forEach(job -> log.info(job.toString()));
+            } else {
+                log.info("未投递新的岗位...");
+            }
+
+        } catch (Exception e) {
+            log.error("智联招聘投递过程出现异常", e);
+            sendProgress("投递出现异常: " + e.getMessage(), null, null);
+        } finally {
+            // 收尾清理：任务结束时页面上最后一个"已向对方发送简历和打招呼语"浮层
+            // 会一直挂在那里（站点不会自动关），用户看到的就是"弹出的窗口不会自己取消掉"。
+            // 这里在任务结束/异常/用户停止的所有出口都清一次。
+            dismissDeliveryModal(0);
+        }
+
+        return resultList.size();
+    }
+
+    /**
+     * 扫描智联消息中心，把平台标记为「不合适」的会话对应的公司写进黑名单。
+     *
+     * <p>与猎聘不同，智联的消息页（{@code i.zhaopin.com/im}）有平台自带的分类标签：
+     * 全部 / 未读 / 新招呼 / 沟通中 / <b>不合适</b>。直接读「不合适」这个分类，
+     * 比用关键词猜准得多——这是平台自己给出的结论，不会把「不好意思」误判成拒绝。
+     *
+     * <p>页面结构（2026-12-01 实测）：
+     * <ul>
+     *   <li>会话条目 {@code .im-session-item}</li>
+     *   <li>公司名 {@code .im-session-item__company-name}（独立字段，不是拼接的）</li>
+     *   <li>岗位 {@code .im-session-item__job}</li>
+     *   <li>最后消息 {@code .im-session-item__preview-text}</li>
+     * </ul>
+     *
+     * <p>注意：会话里的公司名常是截断的短名（「北京直朴阳光健康」），
+     * 而搜索列表里是全名（「北京直朴阳光健康科技有限公司」）。
+     * 因为黑名单匹配用的是 contains，短名反而更容易命中，不需要补齐全名。
+     *
+     * <p>所有异常都吞掉：拉黑失败不该让一次成功的投递变成失败。
+     *
+     * @return 本次新增的黑名单公司数
+     */
+    public int syncBlacklistFromChats() {
+        if (page == null) {
+            log.warn("[智联] 页面不可用，跳过消息中心扫描");
+            return 0;
+        }
+
+        int added = 0;
+        try {
+            sendProgress("正在扫描智联消息中心，自动整理黑名单…", null, null);
+
+            page.navigate("https://i.zhaopin.com/im", new Page.NavigateOptions().setTimeout(30000));
+            PlaywrightUtil.sleep(8);
+
+            // 切到「不合适」分类：这是平台侧已经判定过的结论，优先使用
+            boolean switched = false;
+            try {
+                Locator tabs = page.locator(".im-side-panel-tabs__tab");
+                int tabCount = tabs.count();
+                for (int i = 0; i < tabCount; i++) {
+                    String text = tabs.nth(i).textContent();
+                    if (text != null && text.trim().equals("不合适")) {
+                        tabs.nth(i).click();
+                        PlaywrightUtil.sleep(4);
+                        switched = true;
+                        break;
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("[智联] 切换「不合适」分类失败：{}", e.getMessage());
+            }
+            if (!switched) {
+                log.info("[智联] 未找到「不合适」分类，跳过扫描");
+                return 0;
+            }
+
+            Locator items = page.locator(".im-session-item");
+            int count = items.count();
+            if (count == 0) {
+                log.info("[智联]「不合适」分类下没有会话");
+                sendProgress("消息中心里没有被标记为不合适的公司", null, null);
+                return 0;
+            }
+            log.info("[智联]「不合适」分类共 {} 条会话，开始写入黑名单", count);
+
+            java.util.Set<String> existing = blacklistService == null
+                    ? java.util.Collections.emptySet()
+                    : blacklistService.getCompanies(BlacklistService.PLATFORM_ZHILIAN);
+
+            for (int i = 0; i < count; i++) {
+                try {
+                    Locator item = items.nth(i);
+
+                    Locator companyEl = item.locator(".im-session-item__company-name");
+                    if (companyEl.count() == 0) {
+                        continue;
+                    }
+                    String company = RejectPhrases.cleanCompanyName(companyEl.first().textContent());
+                    if (!RejectPhrases.isUsableCompanyName(company)) {
+                        continue;
+                    }
+
+                    final String finalCompany = company;
+                    if (existing.stream().anyMatch(v -> v.contains(finalCompany) || finalCompany.contains(v))) {
+                        continue;
+                    }
+
+                    if (blacklistService != null
+                            && blacklistService.add(BlacklistService.PLATFORM_ZHILIAN,
+                                    BlacklistService.TYPE_COMPANY, finalCompany)) {
+                        added++;
+                        String job = "";
+                        try {
+                            Locator jobEl = item.locator(".im-session-item__job");
+                            job = jobEl.count() > 0 ? jobEl.first().textContent() : "";
+                        } catch (Exception ignored) {
+                        }
+                        log.info("[智联] 自动加入黑名单：{}（岗位：{}）", finalCompany, job);
+                    }
+                } catch (Exception e) {
+                    log.debug("[智联] 解析第 {} 条会话失败：{}", i, e.getMessage());
+                }
+            }
+
+            String msg = added > 0
+                    ? String.format("黑名单已更新：新增 %d 家被标记为不合适的公司", added)
+                    : "没有新的不合适记录，黑名单未变更";
+            sendProgress(msg, null, null);
+
+        } catch (Exception e) {
+            log.warn("[智联] 消息中心扫描失败（不影响投递结果）：{}", e.getMessage());
+        }
+        return added;
+    }
+
+    /**
+     * 按关键词投递（含翻页）
+     */
+    private void deliverByKeyword(String keyword, String cityCode) {
+        if (isLimit) {
+            return;
+        }
+
+        try {
+            log.info("开始投递关键词: {}", keyword);
+            sendProgress("正在搜索关键词: " + keyword, null, null);
+
+            // 页面要是被关掉了，先重建再导航：否则后面每一步都只会抛 TargetClosedError
+            // 重建彻底失败直接抛出，不再让下面 catch 再试一遍（避免"2次+2次"重复重建）
+            if (!ensurePageAlive()) {
+                throw new IllegalStateException("智联浏览器页面不可用且重建失败");
+            }
+
+            // 直接带着关键词打开搜索结果页（新版站点是 /jobs/?jl=城市&pageMode=search&kw=关键词），
+            // 比"在搜索框里打字 + 回车"稳定：站点改版后回车经常不触发跳转，页面会停在热门职位页。
+            String searchUrl = buildSearchUrl(keyword, cityCode);
+            log.info("搜索地址: {}", searchUrl);
+            // 换关键词/换城市会 navigate 到新页面，旧页面的弹窗会被浏览器丢弃，
+            // 但同一页面内投下一个时遮罩会残留，所以切页前也清一次（防御性）。
+            dismissDeliveryModal(0);
+            page.navigate(searchUrl);
+            PlaywrightUtil.sleep(3);
+
+            try {
+                page.waitForSelector(CARD_SELECTOR, new Page.WaitForSelectorOptions().setTimeout(15000));
+            } catch (Exception e) {
+                // 列表没出来有两种可能：真的没结果，或者被弹到了人机验证页。
+                // 后者必须先让人工过验证，否则后面每个关键词都会这样失败。
+                if (riskGuard.isVerifyPage(page)) {
+                    boolean passed = riskGuard.waitForVerify(page, this::shouldStop,
+                            msg -> sendProgress(msg, null, null));
+                    if (passed) {
+                        // 验证过了，重新加载搜索页再试一次
+                        page.navigate(searchUrl);
+                        PlaywrightUtil.sleep(3);
+                        try {
+                            page.waitForSelector(CARD_SELECTOR, new Page.WaitForSelectorOptions().setTimeout(15000));
+                        } catch (Exception retryErr) {
+                            log.warn("验证通过后仍等不到岗位列表，跳过关键词【{}】", keyword);
+                            return;
+                        }
+                    } else {
+                        // waitForVerify 只在用户点停止时返回 false，此时结束本次任务
+                        sendProgress("已停止等待智联安全验证，任务结束", null, null);
+                        return;
+                    }
+                } else {
+                    log.warn("等待岗位列表超时，跳过当前关键词（搜索无结果）");
+                    return;
+                }
+            }
+
+            // 逐屏投递：新版智联是"滚动加载更多"（SSR 数据里是 pageIndex / pageSize=20 / hasMore / loadingMore），
+            // 页面上并没有"下一页"按钮，所以这里滚到底触发加载，直到没有更多数据 / 达到上限 / 用户停止。
+            int round = 1;
+            int cursor = 0; // 已处理到的卡片下标，保证每次只投新增的那一批
+            // 连续多少屏颗粒无收（0 投递）。达到 MAX_IDLE_SCREENS 就提前结束该关键词，
+            // 见 MAX_IDLE_SCREENS 的注释：深池子挖到底，浅池子不空转。
+            int idleScreens = 0;
+            while (round <= MAX_PAGES_PER_KEYWORD) {
+                if (shouldStop() || isLimit) {
+                    sendProgress("用户取消投递", null, null);
+                    return;
+                }
+                // 投满一批会自动休整后继续，任务不结束
+                riskGuard.canDeliver();
+
+                int cardCountBefore = countCards();
+                if (cardCountBefore <= cursor) {
+                    // 列表里没有待处理的新卡片，先滚一次看看能不能加载出来
+                    if (!loadMoreByScroll(cardCountBefore)) {
+                        log.info("关键词【{}】已无更多岗位，共投递{}个", keyword, resultList.size());
+                        break;
+                    }
+                    cardCountBefore = countCards();
+                    if (cardCountBefore <= cursor) {
+                        log.info("关键词【{}】滚动后仍无新岗位，结束该关键词", keyword);
+                        break;
+                    }
+                }
+
+                log.info("关键词【{}】第 {} 屏：处理第 [{} , {}) 条", keyword, round, cursor, cardCountBefore);
+                sendProgress(String.format("关键词【%s】第%d屏", keyword, round), round, MAX_PAGES_PER_KEYWORD);
+
+                // 记录本屏开始前的投递数，用差值判断这一屏到底有没有产出
+                int deliveredBeforeScreen = resultList.size();
+                int handledTo = deliverRange(keyword, cursor, cardCountBefore, cityCode);
+                if (handledTo < 0) {
+                    // 用户停止 / 达上限 / 页面异常，直接结束该关键词
+                    return;
+                }
+
+                // 连续 N 屏颗粒无收就提前收尾（见 MAX_IDLE_SCREENS）。
+                // 这是把 MAX_PAGES_PER_KEYWORD 从 5 提到 10 的配套：上限放宽给深池子，
+                // 同时保证浅池子不会一路滚满 10 屏全是老岗位。
+                int deliveredThisScreen = resultList.size() - deliveredBeforeScreen;
+                if (deliveredThisScreen <= 0) {
+                    idleScreens++;
+                    if (idleScreens >= MAX_IDLE_SCREENS) {
+                        log.info("关键词【{}】连续 {} 屏无投递产出，判定已挖到底，提前结束（第{}屏）",
+                                keyword, idleScreens, round);
+                        break;
+                    }
+                } else {
+                    idleScreens = 0;
+                }
+                // 按"实际处理到哪"推进游标：卡片被列表回收时 deliverRange 会提前返回，
+                // 用 cardCountBefore 会把没处理过的岗位直接跳过。
+                cursor = Math.max(cursor, handledTo);
+                // handledTo == cardCountBefore 有两种含义，必须区分开：
+                //   1) 整屏都扫完了 —— 正常；
+                //   2) 连续 3 个都没命中、被主动放弃 —— 见 MISS_STREAK_TO_SKIP_SLIDE。
+                // 两者都会滚下一批，但日志含义不同，混在一起会让"为什么这一屏只投了 0 个"
+                // 变得没法从日志里看出来。
+                if (handledTo < cardCountBefore) {
+                    log.info("关键词【{}】本屏只处理到第 {} 条（DOM 卡片数 {}），剩余部分靠后续滚动重新抓取",
+                            keyword, handledTo, cardCountBefore);
+                }
+
+                // 已到本关键词的屏数上限：直接收尾，不再滚一次。
+                // 只取 1 屏时这一步是净浪费 —— 滚动要 mouse.wheel 6 次 + 等 10 秒，
+                // 换来的下一批岗位根本不会被处理（下一轮 while 就会退出）。
+                if (round >= MAX_PAGES_PER_KEYWORD) {
+                    log.info("关键词【{}】已达屏数上限（{}屏），结束该关键词", keyword, MAX_PAGES_PER_KEYWORD);
+                    break;
+                }
+
+                // 滚到底加载下一批；没加载出新卡片就说明到底了
+                if (!loadMoreByScroll(cardCountBefore)) {
+                    log.info("关键词【{}】已无更多岗位（第{}屏），共投递{}个", keyword, round, resultList.size());
+                    break;
+                }
+                round++;
+            }
+
+            log.info("关键词【{}】投递完成", keyword);
+        } catch (Exception e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            if (msg.contains("重建失败")) {
+                // 进来时已经试过重建且失败，不再重复尝试（否则会出现"2次+2次"的白等）
+                log.error("关键词【{}】浏览器不可用，本次任务无法继续", keyword);
+                throw new IllegalStateException(msg, e);
+            }
+            if (isPageDead()) {
+                // 浏览器被关掉/崩溃：不再只是记一条日志了事，重建后继续下一个关键词，
+                // 否则整轮会在一张死页面上空转到结束（0 投递收尾）。
+                log.warn("关键词【{}】投递时浏览器页面已关闭，尝试重建：{}", keyword, e.getMessage());
+                sendProgress("浏览器已关闭，正在重建...", null, null);
+                if (!recoverPageIfDead()) {
+                    log.error("关键词【{}】浏览器多次重建失败，本次任务无法继续", keyword);
+                    sendProgress("浏览器多次重建失败，本次任务结束", null, null);
+                    throw new IllegalStateException("智联浏览器页面不可用且重建失败", e);
+                }
+                log.info("关键词【{}】浏览器已重建，继续下一个关键词", keyword);
+            } else {
+                log.error("投递关键词【{}】时出现异常", keyword, e);
+            }
+        }
+    }
+
+    /**
+     * 统计当前列表已渲染的岗位卡片数量
+     */
+    private int countCards() {
+        try {
+            return page.locator(CARD_SELECTOR).count();
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 滚动到底触发"加载更多"，返回是否加载出了新卡片。
+     *
+     * 新版智联搜索结果页是无限滚动，实测结论（2026-11 真机验证）：
+     * - 页面上没有任何分页器（soupager / 上一页 / 下一页 / 加载更多 全部不存在）；
+     * - 页面上也没有任何"内部可滚动"的元素（卡片父链 overflowY 全是 visible），
+     *   滚动容器就是 window/body，所以 el.scrollTop 那种写法完全无效；
+     * - 真正的触发方式是 window 滚到底 + 发 wheel 事件，站点会请求
+     *   fe-api.zhaopin.com/c/i/search/positions 并追加一屏（实测 19 → 79 条）。
+     *
+     * 因此这里必须用 mouse.wheel 产生真实滚动事件，只靠 evaluate 改 scrollTop 不会触发懒加载。
+     *
+     * @param prevCount 滚动前的卡片数量
+     * @return true 表示加载出了新卡片，可以继续投递下一屏
+     */
+    private boolean loadMoreByScroll(int prevCount) {
+        // 滚动加载等价于翻页，是最容易被判定为爬虫的动作之一，先随机停一下
+        riskGuard.pauseBetweenPages(this::shouldStop);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (shouldStop() || isLimit) {
+                return false;
+            }
+
+            try {
+                // 1) 先把 window 滚到底（容器就是 body/window，实测无内部滚动元素）
+                page.evaluate("() => window.scrollTo(0, document.documentElement.scrollHeight)");
+                PlaywrightUtil.sleep(1);
+
+                // 2) 鼠标移到列表区域再发 wheel：站点靠真实滚动事件触发懒加载
+                try {
+                    page.mouse().move(600, 500);
+                } catch (Exception ignored) {
+                }
+                for (int i = 0; i < 6; i++) {
+                    if (shouldStop() || isLimit) {
+                        return false;
+                    }
+                    page.mouse().wheel(0, 1200);
+                    PlaywrightUtil.sleep(1);
+                }
+            } catch (Exception e) {
+                log.debug("滚动加载失败: {}", e.getMessage());
+                return false;
+            }
+
+            // 3) 等新卡片渲染（一次加载一屏约 20 条，给足 10 秒）
+            for (int i = 0; i < 10; i++) {
+                PlaywrightUtil.sleep(1);
+                int now = countCards();
+                if (now != prevCount) {
+                    // 变少也算"列表动了"：智联会把已经滚过去的卡片节点从 DOM 回收，
+                    // 只认"数量增加"会把这种重渲染误判成"没加载出新岗位"，
+                    // 然后白等 3 轮（每轮 10 秒）—— 实测就是这么空转的。
+                    log.info("滚动后卡片数变化：{} → {}", prevCount, now);
+                    // 等卡片数量稳定，避免刚渲染一半就开始点击
+                    PlaywrightUtil.sleep(2);
+                    return true;
+                }
+                if (shouldStop() || isLimit) {
+                    return false;
+                }
+            }
+            log.info("第 {} 次滚动卡片数无变化（当前 {} 条），重试", attempt + 1, countCards());
+        }
+        return false;
+    }
+
+    /**
+     * 记一次"没命中"，并判断是否该放弃当前整屏、滚动加载新的一批岗位。
+     *
+     * <p>调用点必须写成 {@code if (abandonSlide(...)) return to;} ——
+     * 返回 {@code to} 是给 {@link #deliverRange} 调用方的约定：游标直接推到本屏末尾，
+     * 由调用方滚动加载下一批新岗位。这里返回 {@code to} 而不是 {@code -1} 是关键：
+     * 用 -1 会被上层当成"用户停止 / 达上限 / 页面异常"，直接结束整个关键词。</p>
+     *
+     * <p>被放弃的那些卡片不会"丢"：游标已经推过它们，后续滚动加载的是新的一批岗位，
+     * 本来也扫不到它们了。这正是用户要的效果 —— 与其在一屏垃圾岗位上逐条扫完，
+     * 不如赶紧换一批。</p>
+     *
+     * @param missStreak 连续未命中计数（用数组当可变 int）
+     * @param to         本屏结束下标（不含）
+     * @param keyword    当前关键词（日志用）
+     * @param index      当前卡片下标（日志用）
+     * @param reason     本次未命中的原因（日志用）
+     * @return true 表示已达到阈值，调用方应立即 {@code return to;}
+     */
+    private boolean abandonSlide(int[] missStreak, int to, String keyword, int index, String reason) {
+        if (++missStreak[0] < MISS_STREAK_TO_SKIP_SLIDE) {
+            return false;
+        }
+        log.info("关键词【{}】连续 {} 个岗位全部被过滤（最后一个第 {} 个，原因：{}），"
+                        + "提前放弃本屏剩余 {} 个，滚动加载新一批",
+                keyword, missStreak[0], index, reason, Math.max(0, to - index - 1));
+        sendProgress(String.format("【%s】连续 %d 个岗位未命中，跳到下一批岗位", keyword, missStreak[0]),
+                null, null);
+        return true;
+    }
+
+    /**
+     * 投递 [from, to) 区间内的岗位卡片。
+     *
+     * 新版站点布局：左侧是岗位卡片列表(div.job-card)，点击卡片后右侧才出现详情面板，
+     * 面板里的"立即投递"(button.job-detail-summary__apply) 才是真正的投递入口。
+     * 旧版是卡片上直接带投递按钮，改版后必须"先点卡片、再点详情面板按钮"。
+     *
+     * 无限滚动的场景里卡片总数只会越来越多，必须用游标区间，
+     * 否则每轮都从 0 开始会把同一批岗位重复投一遍（既浪费请求又可能被判异常）。
+     *
+     * @param from 起始下标（含）
+     * @param to   结束下标（不含）
+     * @param cityCode 本次搜索用的城市码（地域过滤只在对应城市生效）
+     * @return 已处理到的下一个下标（>=0）；-1 表示用户停止 / 已达上限 / 页面级异常。
+     *         <b>返回 {@code to} 表示本屏被"连续未命中"提前放弃</b>，
+     *         调用方会据此滚动加载新一批岗位（见 {@link #MISS_STREAK_TO_SKIP_SLIDE}）。
+     */
+    private int deliverRange(String keyword, int from, int to, String cityCode) {
+        try {
+            if (checkIsLimit()) {
+                // checkIsLimit 内部已发了"已达上限，任务结束"的进度，这里不再重复一条
+                return -1;
+            }
+
+            if (from >= to) {
+                return from;
+            }
+            log.info("本轮处理岗位区间: [{} , {})", from, to);
+            // 进度打点：智联绝大多数岗位都会被黑名单/方向/学历/薪资过滤掉，界面上只有
+            // 一串"跳过"日志，看着就像卡死。每扫 SCAN_REPORT_INTERVAL 个岗位汇报一次
+            // "已扫描 x/y，投递 z"，用户就不会误判卡死而去点停止。
+            int scanned = 0;
+            int deliveredThisRange = 0;
+            // 连续"没命中"计数：被任意过滤闸跳过就 +1，投递成功就清零。
+            // 用数组是因为要跨 continue 分支累加，而 int 在 lambda/helper 里没法按引用传。
+            int[] missStreak = {0};
+
+            int next = from;
+            for (int i = from; i < to; i++) {
+                // 默认按"已处理"推进：continue 的分支也要算，否则游标不前进会重复处理同一批
+                next = i + 1;
+                // 每张卡片打一次进度心跳：卡死看门狗靠它区分"页面慢"和"线程卡死"
+                if (playwrightManager != null) {
+                    playwrightManager.heartbeat("zhilian");
+                }
+                if (shouldStop()) {
+                    sendProgress("用户取消投递或已达上限", null, null);
+                    return -1;
+                }
+
+                // 智联的列表会回收已经滚过去的卡片节点（实测同一屏里卡片数会在 100/180/240 之间跳），
+                // 按绝对下标取 nth(i) 时若元素不存在，Playwright 会一直等到 5 秒超时才报错。
+                // 先看一眼当前真实卡片数，越界直接结束本屏，别白等。
+                int liveCards = countCards();
+                if (i >= liveCards) {
+                    log.info("卡片已不足：目标第 {} 个，当前 DOM 只有 {} 张（列表回收），结束本屏，稍后滚动再取", i, liveCards);
+                    return i;
+                }
+
+                String jobTitle = "";
+                String companyName = "";
+                try {
+                    Locator card = page.locator(CARD_SELECTOR).nth(i);
+
+                    jobTitle = safeGetText(card, ".job-card__title-main");
+                    String salary = safeGetText(card, ".job-card__salary");
+                    companyName = safeGetText(card, ".job-card__company-name");
+                    String location = safeGetText(card, ".job-card__location span");
+                    String degree = safeGetText(card, "span.job-card__skill-tag >> nth=0");
+                    String experience = safeGetText(card, "span.job-card__skill-tag >> nth=1");
+
+                    // 黑名单：公司名或岗位名命中就跳过（不用打开详情面板，省时间）
+                    if (hitBlacklist(jobTitle, companyName)) {
+                        log.info("岗位【{}】/公司【{}】命中黑名单，跳过", jobTitle, companyName);
+                        if (abandonSlide(missStreak, to, keyword, i, "命中黑名单")) return to;
+                        continue;
+                    }
+
+                    // 库里已投递的去重（2026-11-29）：卡片层直接跳过，不做任何后续判定。
+                    // 这是本屏最快的一个出口 —— 实测同一批老岗位会被重复过滤 7 次以上，
+                    // 每条约 0.33 秒，一屏 20 条大半是它们。放在黑名单之后、方向判定之前，
+                    // 因为方向判定要走 JobRelevance 的完整匹配，比一次 HashSet.contains 贵。
+                    if (isAlreadyDelivered(jobTitle, companyName)) {
+                        alreadyDeliveredSkips++;
+                        log.debug("岗位【{}】/公司【{}】库里已投递过，跳过", jobTitle, companyName);
+                        if (abandonSlide(missStreak, to, keyword, i, "库里已投递过")) return to;
+                        continue;
+                    }
+
+                    // 地域过滤（可选）：智联城市筛选只到地级市，选保定会连带雄安全部区县。
+                    // 想"只投容城"时用 areaFilter 精确收口，地域文案必须命中白名单之一。
+                    //
+                    // areaFilterScope 限定"搜的是哪个城市才启用"：用户是「北京+深圳+…
+                    // +容城县」多选，全局白名单会顺手把北京等城市的结果全部判掉。
+                    if (areaFilterActive(cityCode)) {
+                        boolean hit = location != null && config.getAreaFilter().stream()
+                                .anyMatch(k -> k != null && !k.isEmpty() && location.contains(k));
+                        if (!hit) {
+                            log.info("岗位【{}】/公司【{}】地域【{}】不在指定范围{}，跳过",
+                                    jobTitle, companyName, location, config.getAreaFilter());
+                            if (abandonSlide(missStreak, to, keyword, i, "地域不在范围")) return to;
+                            continue;
+                        }
+                    }
+
+                    // 方向闸门：智联搜索会混入大量泛匹配结果（产品经理、DBA、商务BD、平面设计、电话销售），
+                    // 只靠黑名单穷举挡不住。这里做双向判定：命中销售/外包/设计/评测等硬排除词，或标题压根
+                    // 没命中大模型/Agent/算法/后端这类方向词，都判为无关岗位。
+                    String relevanceSkip = JobRelevance.skipReason(jobTitle, null);
+                    if (relevanceSkip != null) {
+                        log.info("岗位【{}】/公司【{}】{}，跳过", jobTitle, companyName, relevanceSkip);
+                        if (abandonSlide(missStreak, to, keyword, i, relevanceSkip)) return to;
+                        continue;
+                    }
+
+                    // 学历兜底：URL 上的 el 参数站点经常不认（实测配 本科/大专 仍会返回硕士岗），
+                    // 所以按卡片上的学历文案再筛一遍，否则"学历没兜住"。
+                    if (!matchesDegreeFilter(degree)) {
+                        log.info("岗位【{}】学历【{}】不在配置范围({})内，跳过", jobTitle, degree, config.getDegree());
+                        if (abandonSlide(missStreak, to, keyword, i, "学历不符")) return to;
+                        continue;
+                    }
+
+                    // 薪资范围：新版站点没有薪资 URL 参数，只能按卡片上的薪资文案本地判断
+                    if (!matchesSalaryFilter(salary)) {
+                        log.info("岗位【{}】薪资【{}】不在配置范围({})内，跳过", jobTitle, salary, config.getSalary());
+                        if (abandonSlide(missStreak, to, keyword, i, "薪资不符")) return to;
+                        continue;
+                    }
+
+                    // 上一轮可能还有残留遮罩，先清掉再点，否则 click 会被拦截。
+                    // 传 0：这里只是清残留，不等它新弹出来
+                    dismissDeliveryModal(0);
+
+                    // 风控闸门：投满一批会自动休整后继续（任务不结束），再按随机间隔降速。
+                    // 打开详情面板本身就是一次请求，间隔只管"要点卡片"的岗位，
+                    // 被黑名单/薪资过滤掉的岗位不计入节奏，不会无谓拖慢。
+                    riskGuard.canDeliver();
+                    riskGuard.pauseBetweenJobs(this::shouldStop);
+
+                    // 点开卡片，右侧异步加载详情面板。
+                    // 真机上出现过 click 被残留遮罩拦截、白等满 15 秒才报 Timeout 的情况，
+                    // 所以这里把超时收窄到 5 秒，并在失败时先清一次遮罩再重试一次，
+                    // 只有两次都失败才真正跳过这个岗位 —— 避免一个残留弹窗拖垮整轮投递。
+                    boolean cardClicked = false;
+                    for (int attempt = 0; attempt < 2 && !cardClicked; attempt++) {
+                        try {
+                            card.click(new Locator.ClickOptions().setTimeout(5000));
+                            cardClicked = true;
+                        } catch (Exception clickErr) {
+                            if (attempt == 0) {
+                                log.debug("卡片点击被拦截，清理浮层后重试：{}", firstLine(clickErr.getMessage()));
+                                dismissDeliveryModal(0);
+                                PlaywrightUtil.sleep(1);
+                            } else {
+                                throw clickErr;
+                            }
+                        }
+                    }
+                    PlaywrightUtil.sleep(2);
+
+                    Locator applyBtn = page.locator("button.job-detail-summary__apply").first();
+                    if (applyBtn.count() == 0) {
+                        log.info("岗位【{}】未找到立即投递按钮，跳过", jobTitle);
+                        if (abandonSlide(missStreak, to, keyword, i, "无投递按钮")) return to;
+                        continue;
+                    }
+
+                    String btnText = "";
+                    try {
+                        btnText = applyBtn.innerText();
+                    } catch (Exception ignored) {
+                    }
+                    if (btnText != null && (btnText.contains("已投递") || btnText.contains("继续沟通"))) {
+                        log.info("岗位【{}】已投递过，跳过", jobTitle);
+                        if (abandonSlide(missStreak, to, keyword, i, "已投递过")) return to;
+                        continue;
+                    }
+
+                    // 活跃度筛选：只有打开详情面板才能看到发布者的活跃状态
+                    // 实测（2026-11）：真正的活跃信号只在这两个元素上——
+                    //   .job-detail-publisher__online        → "在线"
+                    //   .job-detail-publisher__activity-tag  → "今日活跃" / "今日回复50+次" / "6分钟前回复"
+                    // 之前读整个 .jobs-split-page 面板文本，里面混着"今日发布"（职位发布时间，不是活跃度），
+                    // 会让"今日活跃"永远误判命中，等于筛选没生效。
+                    if (config.getActivity() != null && !config.getActivity().trim().isEmpty()) {
+                        String activityText = readPublisherActivity();
+                        if (!matchesActivityFilter(activityText)) {
+                            log.info("岗位【{}】发布者不满足活跃度要求({})，活跃信号【{}】，跳过",
+                                    jobTitle, config.getActivity(), activityText);
+                            if (abandonSlide(missStreak, to, keyword, i, "活跃度不达标")) return to;
+                            continue;
+                        }
+                    }
+
+                    String jobLink = null;
+                    try {
+                        jobLink = page.locator("a[href*='jobdetail/']").first().getAttribute("href");
+                    } catch (Exception ignored) {
+                    }
+                    String jobId = extractJobIdFromLink(jobLink);
+
+                    collectJob(jobId, jobTitle, jobLink, salary, location, experience, degree, companyName);
+
+                    applyBtn.click(new Locator.ClickOptions().setTimeout(15000));
+                    PlaywrightUtil.sleep(2);
+
+                    // 投递后智联会弹"打招呼/投递成功"浮层，遮罩会拦截后续点击，必须关掉。
+                    // 传 3：站点弹层有 1~3 秒延迟，给足等待时间再判，否则会漏判（详见方法注释）
+                    dismissDeliveryModal(3);
+
+                    if (checkIsLimit()) {
+                        sendProgress("用户取消投递或已达上限", null, null);
+                        return -1;
+                    }
+
+                    markDelivered(jobId, jobTitle, companyName, salary, experience, degree);
+                    riskGuard.onDelivered();
+                    deliveredThisRange++;
+                    // 投递成功 = 这一屏是有产出的，连续未命中归零，继续老老实实扫剩下的卡片
+                    missStreak[0] = 0;
+                } catch (Exception clickEx) {
+                    // 注意：这里<b>不</b>计入 missStreak。抛异常代表"命中了对口岗位但投递过程失败"，
+                    // 恰恰说明这一屏的岗位质量是对的，不该因为投递失败就判定"这屏没货"而放弃。
+                    log.warn("岗位【{}】投递失败，继续下一个: {}", jobTitle, clickEx.getMessage());
+                    // 连续失败达到阈值会退避一段时间：连着失败通常说明已经被限流
+                    riskGuard.onFailure(this::shouldStop);
+                }
+
+                // 扫描进度汇报：不是"每投一个报一次"（投递本身已有日志），
+                // 而是保证"看着像在动"，避免用户以为卡住而手动点停止。
+                if (++scanned >= SCAN_REPORT_INTERVAL) {
+                    scanned = 0;
+                    sendProgress(String.format("已扫描 %d/%d 个岗位，本轮投递 %d 个",
+                            i + 1 - from, to - from, deliveredThisRange), null, null);
+                }
+
+                // 每隔几个岗位复核一次是否被弹到验证页（读正文有 1.5 秒开销，不逐岗做）
+                if (++verifyProbeCounter >= VERIFY_PROBE_INTERVAL) {
+                    verifyProbeCounter = 0;
+                    if (riskGuard.isVerifyPage(page)) {
+                        boolean passed = riskGuard.waitForVerify(page,
+                                this::shouldStop,
+                                msg -> sendProgress(msg, null, null));
+                        if (!passed) {
+                            sendProgress("智联触发安全验证，任务已停止", null, null);
+                            return -1;
+                        }
+                    }
+                }
+            }
+            // 本屏收尾也报一次，让"整屏扫完投了几个"有明确结论
+            if (to > from) {
+                sendProgress(String.format("本屏扫描完成：%d 个岗位，投递 %d 个", to - from, deliveredThisRange), null, null);
+            }
+
+            return next;
+        } catch (Exception e) {
+            log.error("投递当前页面失败", e);
+            try {
+                saveCurrentPageHtml();
+                log.info("已保存当前页面到 src/main/java/com/offerpilot/worker/zhilian/page.html 以便排查");
+            } catch (Exception saveEx) {
+                log.warn("保存当前页面HTML失败: {}", saveEx.getMessage());
+            }
+            return -1;
+        }
+    }
+
+    /**
+     * 检查是否达到投递上限。
+     *
+     * 原来写的是 XPath "//div[@class='a-job-apply-workflow']"，
+     * 要求 class 属性**恰好等于**该值；但站点上这个元素通常还带别的类或内联样式，
+     * 一旦 class 变成 "a-job-apply-workflow xxx" 就永远匹配不到，上限检测直接失效
+     * （表现为：已经投满还在继续点，最后全是无效请求）。
+     * 改用 class 包含匹配，并兼容 div 以外的标签。
+     */
+    /**
+     * 检测"今日投递已达上限"提示。
+     * <p><b>2026-11-26 最终口径：命中即主动退出投递任务。</b>
+     * 上一版曾改成"长休整后继续尝试"，但日配额当天不会恢复，干等没有意义、
+     * 界面上还像卡住。现在命中就置 {@code isLimit=true} 并返回 true，
+     * 调用方据此结束整轮投递（这是允许任务自行结束的唯一场景）。</p>
+     */
+    private boolean checkIsLimit() {
+        try {
+            PlaywrightUtil.sleep(1);
+            Locator boxes = page.locator("[class*='a-job-apply-workflow']");
+            int n = boxes.count();
+            for (int i = 0; i < n; i++) {
+                if (shouldStop()) {
+                    return false;
+                }
+                String text = "";
+                try {
+                    text = boxes.nth(i).textContent();
+                } catch (Exception ignored) {
+                }
+                if (text != null && isDailyLimitHint(text)) {
+                    log.info("今日投递已达上限，主动退出投递任务");
+                    sendProgress("智联提示今日投递已达上限，任务结束（等配额恢复后再启动）", null, null);
+                    isLimit = true;
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 判断某段文案是不是"今日投递已达上限"提示。
+     * <p>容器已经限定在 {@code a-job-apply-workflow}（投递流程框），误判面本来就窄，
+     * 这里再加两道保险：文案要短（提示都是短句，长段落是正文）、
+     * 要么带当日语义、要么带投递/沟通语义。宁可漏判，让任务继续跑。</p>
+     */
+    private boolean isDailyLimitHint(String text) {
+        if (text == null) {
+            return false;
+        }
+        String s = text.trim();
+        if (s.isEmpty() || s.length() > 100) {
+            return false;
+        }
+        boolean quotaWord = s.contains("上限") || s.contains("已满") || s.contains("用完");
+        if (!quotaWord) {
+            return false;
+        }
+        return s.contains("今日") || s.contains("今天") || s.contains("明天")
+                || s.contains("投递") || s.contains("沟通") || s.contains("打招呼");
+    }
+
+    /**
+     * 构建新版搜索页地址：https://www.zhaopin.com/jobs/?jl=城市码&pageMode=search&kw=关键词
+     */
+    /**
+     * 解析配置里的城市码，支持多选（逗号分隔）。
+     * <p>"0" / 空 = 不限：只跑一轮全国，不做城市循环——否则会拿 "0" 和真实城市各跑一遍。</p>
+     */
+    private java.util.List<String> resolveCityCodes() {
+        java.util.List<String> codes = new java.util.ArrayList<>();
+        String raw = config.getCityCode();
+        if (raw != null) {
+            for (String part : raw.split(",")) {
+                String v = part.trim();
+                if (!v.isEmpty() && !codes.contains(v)) {
+                    codes.add(v);
+                }
+            }
+        }
+        if (codes.isEmpty() || codes.contains("0")) {
+            return java.util.List.of("0");
+        }
+        return codes;
+    }
+
+    private String buildSearchUrl(String keyword, String cityCode) {
+        StringBuilder url = new StringBuilder("https://www.zhaopin.com/jobs/?jl=");
+        url.append(cityCode);
+        url.append("&pageMode=search&kw=");
+        try {
+            url.append(java.net.URLEncoder.encode(keyword, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            url.append(keyword);
+        }
+        appendFilter(url, "el", DEGREE_CODES, config.getDegree());
+        appendFilter(url, "we", EXPERIENCE_CODES, config.getExperience());
+        appendFilter(url, "cs", COMPANY_SIZE_CODES, config.getCompanySize());
+        return url.toString();
+    }
+
+    /**
+     * 把某个筛选项拼到 URL 上。"不限"/空/未识别的值一律忽略。
+     */
+    private void appendFilter(StringBuilder url, String param, java.util.Map<String, String> codes, String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return;
+        }
+        // 支持多选：配置里存 "本科,硕士"，智联的 URL 也是逗号分隔（实测 el=4,3 生效）
+        java.util.List<String> picked = new java.util.ArrayList<>();
+        for (String part : value.split(",")) {
+            String v = part.trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            String code = codes.get(v);
+            if (code == null) {
+                log.warn("智联筛选项【{}】不在已知取值里，忽略该条件", v);
+                continue;
+            }
+            picked.add(code);
+        }
+        if (picked.isEmpty()) {
+            return;
+        }
+        url.append("&").append(param).append("=").append(String.join(",", picked));
+    }
+
+    /**
+     * 读取当前详情面板里"职位发布者"的活跃信号。
+     *
+     * 实测样本（2026-11，多个岗位）：
+     *   职位发布者 李红艳 在线 今日回复50+次 HR · xxx
+     *   职位发布者 唐奕竹 在线 今日活跃 人事经理 · xxx
+     * 对应 DOM：
+     *   .job-detail-publisher__online        → "在线"
+     *   .job-detail-publisher__activity-tag  → "今日活跃" / "今日回复50+次"
+     * 注意不要读整个面板，否则会混入"今日发布"（发布时间，不是活跃度）。
+     *
+     * @return 拼接后的活跃信号文本；读不到返回空串（调用方会放行，避免误杀）
+     */
+    private String readPublisherActivity() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Locator online = page.locator(".job-detail-publisher__online").first();
+            if (online.count() > 0) {
+                String t = safeText(online);
+                if (!t.isEmpty()) {
+                    sb.append(t);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Locator tags = page.locator(".job-detail-publisher__activity-tag");
+            int n = tags.count();
+            for (int i = 0; i < n; i++) {
+                String t = safeText(tags.nth(i));
+                if (!t.isEmpty()) {
+                    if (sb.length() > 0) {
+                        sb.append(' ');
+                    }
+                    sb.append(t);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return sb.toString();
+    }
+
+    /** 元素文本，失败返回空串 */
+    private String safeText(Locator locator) {
+        try {
+            if (locator.count() == 0) {
+                return "";
+            }
+            String t = locator.innerText();
+            return t == null ? "" : t.replaceAll("\\s+", " ").trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 发布者活跃度筛选：新版页面没有 URL 参数，只能在打开详情面板后读文案判断。
+     * 读不到文案时一律放行，避免误杀。
+     */
+    private boolean matchesActivityFilter(String activityText) {
+        String want = config.getActivity();
+        if (want == null || want.trim().isEmpty() || activityText == null || activityText.isEmpty()) {
+            return true;
+        }
+        // 多选：命中任意一个即可
+        for (String part : want.split(",")) {
+            String t = part.trim();
+            if (!t.isEmpty() && matchOneActivity(t, activityText)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 单个活跃度条件是否命中。
+     *
+     * activityText 来自 readPublisherActivity()，只包含发布者的真实活跃信号，
+     * 例如："在线 今日活跃"、"在线 今日回复50+次"、"在线 6分钟前回复 今日回复50+次"。
+     *
+     * 注意：智联目前只给出"在线 / 今日活跃 / 今日回复N次"这类**当日粒度**的信号，
+     * 并没有"3日内活跃 / 本周活跃"这种档位。因此：
+     * - 要求"在线" → 必须真的显示在线；
+     * - 要求"今日活跃" → 出现"今日活跃"或"今日回复"都算（回复过就说明今天活跃过）；
+     * - 要求更宽松的档位（3日/本周/2周）→ 只要有任一当日活跃信号就放行，
+     *   因为站点无法提供更细的区分，宁可多投也不误杀。
+     */
+    private boolean matchOneActivity(String want, String activityText) {
+        if (want.contains("在线")) {
+            return activityText.contains("在线");
+        }
+        // 今日粒度：今日活跃 / 今日回复N次 / N分钟前回复 都属于今日有动作
+        boolean todayActive = activityText.contains("今日活跃")
+                || activityText.contains("今日回复")
+                || activityText.contains("分钟前回复")
+                || activityText.contains("刚刚活跃")
+                || activityText.contains("在线");
+        if (want.contains("今日")) {
+            return todayActive;
+        }
+        if (want.contains("3日") || want.contains("三日")
+                || want.contains("2周") || want.contains("两周") || want.contains("周")) {
+            // 站点只提供当日粒度信号，无法区分 3日/本周/2周，有当日信号即放行
+            return todayActive;
+        }
+        // 未识别的档位：放行，避免误杀
+        return true;
+    }
+
+    /**
+     * 关闭投递后弹出的浮层（"已向对方发送简历和打招呼语"）。
+     * 不关掉的话，遮罩 .deliver-greeting-modal__mask 会拦截后续所有点击。
+     *
+     * 实测真实结构（2026-11 真机抓取）：
+     * <div class="deliver-greeting-modal" style="display:none">
+     *   <div class="deliver-greeting-modal__mask"></div>
+     *   <div class="deliver-greeting-modal__wrapper">
+     *     <div class="deliver-greeting-modal__box">
+     *       <button class="deliver-greeting-modal__close"><img class="...__close-icon"></button>
+     *       ...
+     *       <button class="...__btn ...__btn--secondary">留在此页</button>
+     *       <button class="...__btn ...__btn--primary">继续沟通</button>
+     *
+     * 两个关键点：
+     * 1. DOM 里弹窗**常驻**，只靠 style="display:none" 隐藏。所以不能拿 mask 的 count()>0
+     *    当作"弹窗出现"，必须判可见性，否则每投一个岗位都会白等一轮点击超时。
+     * 2. 关闭按钮的真实类名是 .deliver-greeting-modal__close（命中 [class*='close']，
+     *    原选择器可用）；但文案里没有"取消/关闭/知道了"，那三个 button:has-text 选择器
+     *    永远不会命中，属于无效兜底，"留在此页"才是真正该点的。
+     *
+     * <p><b>2026-11-24 真机日志定位到的真实根因（不是"没点关闭按钮"）：</b>
+     * 日志里同时出现三组数字 ——「检测到投递浮层」48 次、「投递浮层关闭失败」0 次，
+     * 却有 30 次 {@code __mask ... intercepts pointer events}。
+     * 判定说"关掉了"，遮罩却还在拦点击，只能是判可见那一步判错了。
+     *
+     * <p>原因是站点**每次投递都新建一个 Vue 弹窗实例**，页面上会累积多个
+     * {@code .deliver-greeting-modal}。旧代码用 {@code .first()} 取 DOM 里第一个，
+     * 而第一个往往是已经隐藏的旧实例 → {@code isDeliveryModalVisible()} 永远 false
+     * → 早退不点任何按钮 → 新实例的遮罩留在页面上
+     * → 下一张卡片 click 被拦截 → 白等 15 秒超时 → 该岗位判"投递失败"。
+     * （日志里那批 {@code Timeout 15000ms exceeded / subtree intercepts pointer events} 即此）
+     *
+     * <p>所以这里改成三步：
+     * <ol>
+     *   <li>用 JS 遍历**所有**实例判是否有可见的（不再用 .first()）；</li>
+     *   <li>有可见的就点「留在此页」正常关掉，让站点端状态干净；</li>
+     *   <li>不管关没关成功，最后都用 JS 把**所有**实例强制
+     *       {@code display:none + pointer-events:none} —— 自动化场景的硬兜底：
+     *       即使站点又弹一次，也绝不会再拦截下一次点击。</li>
+     * </ol>
+     *
+     * @param waitSecondsForAppear 最多等几秒让浮层出现（投递刚结束时传 >0，
+     *                             因为站点弹窗有 1~3 秒延迟；投递前清残留时传 0）
+     */
+    private void dismissDeliveryModal(int waitSecondsForAppear) {
+        // 页面已关闭时不要往下走：evaluate / click 都会抛 TargetClosedError，
+        // 收尾的 finally 里调用它等于又制造一次异常（而且每次要多等好几秒）。
+        if (page == null || page.isClosed()) {
+            return;
+        }
+        try {
+            // 先给站点一点时间把浮层弹出来（投递刚完成时它常晚 1~3 秒才渲染），
+            // 否则我们在"还没弹"的瞬间检查，判无浮层直接走人，浮层随后才盖上来。
+            if (waitSecondsForAppear > 0) {
+                for (int i = 0; i < waitSecondsForAppear; i++) {
+                    if (isDeliveryModalVisible()) {
+                        break;
+                    }
+                    PlaywrightUtil.sleep(1);
+                }
+            }
+
+            if (!isDeliveryModalVisible()) {
+                // 确实没有可见浮层：仍然做一次压制（清掉可能存在的透明残留），然后返回
+                suppressDeliveryModal();
+                return;
+            }
+
+            String modalText = "";
+            try {
+                modalText = page.locator("div.deliver-greeting-modal").last().innerText().replaceAll("\\s+", " ");
+            } catch (Exception ignored) {
+            }
+            log.info("检测到投递浮层：{}", modalText.length() > 80 ? modalText.substring(0, 80) : modalText);
+
+            // 正常关闭：「留在此页」= 留在搜索结果页继续投下一个，正是我们要的行为。
+            // 用 :visible 限定 + 遍历所有实例，避免点到已隐藏的旧实例。
+            String[] closeSelectors = {
+                "button.deliver-greeting-modal__close:visible",
+                ".deliver-greeting-modal__close:visible",
+                ".deliver-greeting-modal__btn--secondary:visible",   // "留在此页"
+                "button:has-text('留在此页'):visible"
+            };
+            for (String sel : closeSelectors) {
+                if (!isDeliveryModalVisible()) {
+                    break;
+                }
+                try {
+                    Locator b = page.locator(sel).last();
+                    if (b.count() > 0 && b.isVisible()) {
+                        b.click(new Locator.ClickOptions().setTimeout(3000));
+                        PlaywrightUtil.sleep(1);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            // ESC 兜底（有些实例的关闭按钮被遮挡时，ESC 仍能触发组件自身的 close）
+            if (isDeliveryModalVisible()) {
+                try {
+                    page.keyboard().press("Escape");
+                    PlaywrightUtil.sleep(1);
+                } catch (Exception ignored) {
+                }
+            }
+
+            // 硬兜底：JS 强制隐藏所有实例。到这一步无论前两步行不行，遮罩都不会再拦点击。
+            suppressDeliveryModal();
+
+            if (isDeliveryModalVisible()) {
+                log.warn("投递浮层视图仍未消失，已强制屏蔽其指针事件（不会影响后续投递）");
+            }
+        } catch (Exception e) {
+            log.debug("关闭投递浮层失败: {}", e.getMessage());
+            // 兜底也不能漏：即使上面抛异常，也要保证遮罩不拦点击
+            suppressDeliveryModal();
+        }
+    }
+
+    /**
+     * 投递浮层是否真的显示着（遍历**所有**实例，不只看第一个）。
+     *
+     * <p>弹窗 DOM 常驻且站点会累积多个实例，用 {@code .first()} / 单实例判断会漏判
+     * （见 {@link #dismissDeliveryModal(int)} 的根因说明）。这里用 JS 逐个检查
+     * computedStyle 和实际占位，只要有一个真的显示着就返回 true。
+     */
+    private boolean isDeliveryModalVisible() {
+        if (page == null || page.isClosed()) {
+            return false;
+        }
+        try {
+            Object r = page.evaluate(
+                    "() => {\n" +
+                    "  const nodes = document.querySelectorAll('.deliver-greeting-modal, .deliver-greeting-modal__mask');\n" +
+                    "  for (const el of nodes) {\n" +
+                    "    const s = window.getComputedStyle(el);\n" +
+                    "    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') continue;\n" +
+                    "    const rect = el.getBoundingClientRect();\n" +
+                    "    if (rect.width > 0 && rect.height > 0) return true;\n" +
+                    "  }\n" +
+                    "  return false;\n" +
+                    "}");
+            return Boolean.TRUE.equals(r);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 强制屏蔽所有投递浮层实例（硬兜底）。
+     *
+     * <p>为什么不靠"点按钮关"就够：站点每次投递新建一个实例，关掉当前这个，
+     * 下一次投递又弹一个新的；而且实例的显示有 1~3 秒延迟，我们的检查可能跑在
+     * 它渲染之前。直接把所有实例（含遮罩）的 {@code display} 与
+     * {@code pointer-events} 压成 none，是唯一能保证"绝不拦截下一次点击"的做法。
+     * 用 {@code important} 覆盖站点自己的内联样式优先级。
+     */
+    private void suppressDeliveryModal() {
+        if (page == null || page.isClosed()) {
+            return;
+        }
+        try {
+            page.evaluate(
+                    "() => {\n" +
+                    "  const nodes = document.querySelectorAll('.deliver-greeting-modal, .deliver-greeting-modal__mask');\n" +
+                    "  for (const el of nodes) {\n" +
+                    "    el.style.setProperty('display', 'none', 'important');\n" +
+                    "    el.style.setProperty('pointer-events', 'none', 'important');\n" +
+                    "  }\n" +
+                    "}");
+        } catch (Exception e) {
+            log.debug("压制投递浮层失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 黑名单命中判断：岗位名或公司名包含任一关键词即命中（忽略大小写）
+     */
+    private boolean hitBlacklist(String jobTitle, String companyName) {
+        java.util.List<String> black = effectiveBlacklist();
+        if (black.isEmpty()) {
+            return false;
+        }
+        String t = jobTitle == null ? "" : jobTitle.toLowerCase();
+        String c = companyName == null ? "" : companyName.toLowerCase();
+        for (String kw : black) {
+            if (kw == null || kw.trim().isEmpty()) {
+                continue;
+            }
+            String k = kw.trim().toLowerCase();
+            if (t.contains(k) || c.contains(k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 合并两个来源的黑名单关键词。
+     *
+     * <p>历史上智联的黑名单是配置表里的一个多行文本框（{@code config.blacklist}），
+     * 现在改成结构化独立表（与 Boss 共用 {@code boss_blacklist}，靠 platform 区分）。
+     * 老用户填过的词不能丢，所以取**并集**：新表（含自动拉黑写入的）+ 旧文本框。
+     *
+     * <p>结果在任务内缓存：一个任务要判定上千个岗位，每次都查库既慢也没必要
+     * （拉黑发生在任务收尾之后，运行期间黑名单不会变）。
+     */
+    private java.util.List<String> effectiveBlacklist() {
+        if (cachedBlacklist != null) {
+            return cachedBlacklist;
+        }
+
+        java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+
+        // 1) 新表：自动拉黑在这里
+        try {
+            if (blacklistService != null) {
+                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
+                        BlacklistService.TYPE_COMPANY));
+                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
+                        BlacklistService.TYPE_JOB));
+                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
+                        BlacklistService.TYPE_RECRUITER));
+            }
+        } catch (Exception e) {
+            log.warn("[智联] 读取黑名单表失败，仅使用配置里的关键词：{}", e.getMessage());
+        }
+
+        // 2) 旧文本框：老用户填过的词
+        if (config != null && config.getBlacklist() != null) {
+            for (String kw : config.getBlacklist()) {
+                if (kw != null && !kw.trim().isEmpty()) {
+                    merged.add(kw.trim());
+                }
+            }
+        }
+
+        cachedBlacklist = new java.util.ArrayList<>(merged);
+        log.info("[智联] 生效的黑名单关键词共 {} 条", cachedBlacklist.size());
+        return cachedBlacklist;
+    }
+
+    /** 本轮生效的黑名单关键词缓存（智联是 prototype 作用域，每轮重新取 Bean 自动刷新） */
+    private volatile java.util.List<String> cachedBlacklist = null;
+
+    /**
+     * 薪资是否在配置范围内。
+     * 规则：岗位薪资区间与配置区间有交集就投；页面文案解析不出来（如"面议"）时放行，避免误杀。
+     */
+    /** 卡片上可能出现的学历词：只有命中这些才当作"学历"来判断，避免把技能标签误判成学历 */
+    private static final java.util.List<String> DEGREE_WORDS = java.util.List.of(
+            "本科", "硕士", "博士", "大专", "专科", "中专", "高中", "初中", "学历不限", "不限");
+
+    /**
+     * 学历匹配：配置为空/不限 → 全放行；岗位未写学历或写"不限" → 放行；
+     * 岗位学历不是学历词（比如那个位置被技能标签占了）→ 放行，避免误杀。
+     */
+    private boolean matchesDegreeFilter(String jobDegree) {
+        java.util.List<String> selected = new java.util.ArrayList<>();
+        if (config.getDegree() != null) {
+            for (String part : config.getDegree().split(",")) {
+                String v = part.trim();
+                if (!v.isEmpty() && !"不限".equals(v)) {
+                    selected.add(v);
+                }
+            }
+        }
+        if (selected.isEmpty()) {
+            return true;
+        }
+        if (jobDegree == null || jobDegree.isBlank()) {
+            return true;
+        }
+        String d = jobDegree.replaceAll("\\s+", "");
+        boolean looksLikeDegree = false;
+        for (String word : DEGREE_WORDS) {
+            if (d.contains(word)) {
+                looksLikeDegree = true;
+                break;
+            }
+        }
+        if (!looksLikeDegree) {
+            return true;
+        }
+        if (d.contains("不限")) {
+            return true;
+        }
+        for (String s : selected) {
+            if (d.contains(s) || s.contains(d)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 薪资上限兜底倍数：岗位薪资上限超过"期望上限 × 这个倍数"就跳过。
+     * <p><b>2026-11-27 与猎聘、Boss 统一为 2 倍。</b>原来智联用的是最严的
+     * "整段落在期望内"口径（{@code job[0] >= cfg[0] && job[1] <= cfg[1]}），
+     * 配 10000-25000 时「1.5-3万」「2-3万」这类预算略高、实际完全可谈的岗位全被判掉 ——
+     * 实测一轮里 117 条薪资过滤，占智联总过滤量的大头。</p>
+     */
+    private static final double SALARY_UPPER_RATIO = 2.0;
+
+    /**
+     * 薪资是否在可接受范围内。
+     * <p>规则与猎聘、Boss 对齐（2026-11-27）：
+     * <ol>
+     *   <li>与配置区间<b>有交集</b>（下限正好等于期望上限也算有交集）；</li>
+     *   <li>上限不超过期望上限的 {@link #SALARY_UPPER_RATIO} 倍。</li>
+     * </ol>
+     * 旧口径要求整个区间落在期望内，把「1.5-3万」（期望 1-2.5万）这类
+     * 只超一头的岗位全部判掉，是 0 投递的主因之一。
+     */
+    private boolean matchesSalaryFilter(String salaryText) {
+        int[] cfg = parseConfigSalary(config.getSalary());
+        if (cfg == null) {
+            return true;
+        }
+        int[] job = parseJobSalary(salaryText);
+        if (job == null) {
+            return true;
+        }
+        // 1) 交集判定：区间完全错开才判掉
+        if (job[0] > cfg[1] || job[1] < cfg[0]) {
+            return false;
+        }
+        // 2) 上限兜底：预算明显高于期望上限的仍挡掉
+        return job[1] <= cfg[1] * SALARY_UPPER_RATIO;
+    }
+
+    /** "12000,50000" → {12000,50000}；"0"/"不限"/解析失败 → null */
+    private int[] parseConfigSalary(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        if (t.isEmpty() || "0".equals(t) || "-".equals(t) || "不限".equals(t)) {
+            return null;
+        }
+        String[] parts = t.split("[,，]");
+        if (parts.length < 2) {
+            return null;
+        }
+        try {
+            int min = Integer.parseInt(parts[0].replaceAll("[^0-9]", ""));
+            int max = Integer.parseInt(parts[1].replaceAll("[^0-9]", ""));
+            if (min <= 0 && max <= 0) {
+                return null;
+            }
+            return new int[]{Math.min(min, max), Math.max(min, max)};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 解析卡片薪资文案，如 "1.5-3万" / "1-2万" / "8000-12000元" / "5-8千"
+     * 解析不出来返回 null。
+     */
+    private int[] parseJobSalary(String salaryText) {
+        if (salaryText == null) {
+            return null;
+        }
+        String t = salaryText.replaceAll("\\s", "").replace("*", "");
+        if (t.isEmpty() || t.contains("面议") || t.contains("元/天") || t.contains("元/时")) {
+            return null;
+        }
+        double unit = 1;
+        if (t.contains("万")) {
+            unit = 10000;
+        } else if (t.contains("千")) {
+            unit = 1000;
+        } else if (t.contains("K") || t.contains("k")) {
+            unit = 1000;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(t);
+        java.util.List<Double> nums = new java.util.ArrayList<>();
+        while (m.find() && nums.size() < 2) {
+            nums.add(Double.parseDouble(m.group(1)));
+        }
+        if (nums.isEmpty()) {
+            return null;
+        }
+        // 智联卡片偶尔把 1.5-3万 渲染成 "15-3万"（小数点丢了）。
+        // 首个数字比第二个还大，且是"万"级、两位数以上，就按 1.5 处理。
+        if (unit == 10000 && nums.size() > 1 && nums.get(0) > nums.get(1) && nums.get(0) >= 10) {
+            nums.set(0, nums.get(0) / 10);
+        }
+        int lo = (int) Math.round(nums.get(0) * unit);
+        int hi = nums.size() > 1 ? (int) Math.round(nums.get(1) * unit) : lo;
+        if (lo <= 0 && hi <= 0) {
+            return null;
+        }
+        return new int[]{Math.min(lo, hi), Math.max(lo, hi)};
+    }
+
+    /**
+     * 采集岗位入库（同一 jobId 只入库一次）
+     */
+    private void collectJob(String jobId, String jobTitle, String jobLink, String salary,
+                            String location, String experience, String degree, String companyName) {
+        try {
+            String jid = jobId == null ? "" : jobId.trim();
+            String jtitle = jobTitle == null ? "" : jobTitle.trim();
+            if (jid.isEmpty() || jtitle.isEmpty()) {
+                log.debug("岗位缺少jobId或标题，跳过采集：title={}，company={}", jtitle, companyName);
+                return;
+            }
+            if (zhilianService.existsByJobId(jid)) {
+                log.info("jobId已存在，跳过采集：jobId={}，title={}", jid, jtitle);
+                return;
+            }
+            ZhilianJobDataEntity entity = new ZhilianJobDataEntity();
+            entity.setJobId(jid);
+            entity.setJobTitle(jtitle);
+            entity.setJobLink(jobLink);
+            entity.setSalary(salary);
+            entity.setLocation(location);
+            entity.setExperience(experience);
+            entity.setDegree(degree);
+            entity.setCompanyName(companyName);
+            entity.setDeliveryStatus("未投递");
+            zhilianService.insertJob(entity);
+            log.info("已保存岗位数据：jobId={}，title={}，company={}", jid, jtitle, companyName);
+        } catch (Exception ex) {
+            log.warn("保存岗位数据失败: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * 卡片层判断「这个岗位库里已投递过」。
+     *
+     * <p>键必须与 {@code ZhilianService#listDeliveredTitleCompanyKeys()} 生成的完全一致：
+     * 标题 + {@code \u0001} + 公司，且两边都去掉所有空白字符。
+     * 为什么要洗空白 —— 库里的 {@code company_name} 存的是
+     * {@code "\n        成都贝瑞光电科技股份有限公司\n      "}，
+     * 不洗的话拿卡片文本永远匹配不上（这也是当年日志被换行截断的同一个根因）。</p>
+     *
+     * <p>拿不到标题或公司时返回 false（宁可多扫一遍，也不要把没投过的岗位误判成已投）。</p>
+     */
+    private boolean isAlreadyDelivered(String jobTitle, String companyName) {
+        if (deliveredKeys == null || deliveredKeys.isEmpty()) return false;
+        String t = jobTitle == null ? "" : jobTitle.replaceAll("\\s+", "");
+        String c = companyName == null ? "" : companyName.replaceAll("\\s+", "");
+        if (t.isEmpty() || c.isEmpty()) return false;
+        return deliveredKeys.contains(t + "\u0001" + c);
+    }
+
+    /**
+     * 标记投递成功并计入本次结果
+     */
+    private void markDelivered(String jobId, String jobTitle, String companyName,
+                               String salary, String experience, String degree) {
+        try {
+            if (jobId != null && !jobId.trim().isEmpty()) {
+                zhilianService.markDeliveredByJobId(jobId.trim());
+                log.info("已标记投递：jobId={}，title={}，company={}", jobId, jobTitle, companyName);
+            } else if (jobTitle != null && !jobTitle.trim().isEmpty()
+                    && companyName != null && !companyName.trim().isEmpty()) {
+                zhilianService.markDeliveredByTitleAndCompany(jobTitle.trim(), companyName.trim());
+                log.info("已标记投递：title={}，company={}", jobTitle, companyName);
+            }
+            // 同步进内存去重集合：同一次运行里如果这个岗位又出现在别的城市/关键词结果里，
+            // 不该再重复扫一遍（也是唯一能覆盖"刚投完马上又刷出来"的关键点）
+            if (deliveredKeys != null && jobTitle != null && companyName != null) {
+                String t = jobTitle.replaceAll("\\s+", "");
+                String c = companyName.replaceAll("\\s+", "");
+                if (!t.isEmpty() && !c.isEmpty()) deliveredKeys.add(t + "\u0001" + c);
+            }
+            Job job = new Job();
+            job.setJobName(jobTitle);
+            job.setSalary(salary);
+            job.setCompanyName(companyName);
+            job.setJobInfo((experience == null ? "" : experience) + "·" + (degree == null ? "" : degree));
+            resultList.add(job);
+            // 日上限检查放在"真正投出去一个"之后：这里才是唯一成功出口，
+            // 被过滤的岗位根本不经过这一行，所以额度只对口投放计数。
+            checkDailyQuota();
+        } catch (Exception ex) {
+            log.warn("更新投递状态失败: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * 日投递量闸（2026-11-29 新增）。命中就置 {@link #isLimit}，让整个投递任务收尾。
+     *
+     * <p><b>判定方式（两段式，避免超投）：</b>
+     * <ol>
+     *   <li>每次投出去一个，本地 {@link #cachedTodayCount} 就 +1，逐次与
+     *       {@link #DAILY_DELIVERY_QUOTA} 比较 —— 保证一个都不会超；</li>
+     *   <li>每隔 {@link #DAILY_QUOTA_CHECK_INTERVAL} 个，从库里重新校准一次
+     *       （{@code ZhilianService#countDeliveredToday()}），
+     *       覆盖"多进程同时跑 / 手动改过库"这类本地计数看不到的情况。</li>
+     * </ol>
+     * 只查库不本地累加会超投 4~5 个；只本地累加又抓不住外部改动，所以两者都要。</p>
+     *
+     * <p>口径与用户要求一致：只数"方向对口且真投出去"的 ——
+     * 被过滤的岗位根本不走 {@code markDelivered}，不占额度。跨进程有效，重启不清零。</p>
+     */
+    private void checkDailyQuota() {
+        if (isLimit) return;
+        if (cachedTodayCount < 0) {
+            // 轮次开始后的第一次投递：先把库里的真实基数读出来（跨进程、跨重启都准）
+            cachedTodayCount = zhilianService.countDeliveredToday();
+        }
+        cachedTodayCount++;
+        // 每 N 个从库里校准一次，防止本地计数与库脱节
+        if (++quotaCheckCounter >= DAILY_QUOTA_CHECK_INTERVAL) {
+            quotaCheckCounter = 0;
+            long fromDb = zhilianService.countDeliveredToday();
+            if (fromDb > cachedTodayCount) {
+                log.info("智联今日投递数按库校准：本地 {} → 库 {}", cachedTodayCount, fromDb);
+                cachedTodayCount = fromDb;
+            }
+        }
+        if (cachedTodayCount >= DAILY_DELIVERY_QUOTA) {
+            log.warn("智联今日累计已投递 {} 个，达到日上限 {}，主动收尾（不依赖站点弹窗）",
+                    cachedTodayCount, DAILY_DELIVERY_QUOTA);
+            localQuotaHit = true;
+            isLimit = true;
+        }
+    }
+
+    private String extractJobIdFromLink(String link) {
+        if (link == null) return null;
+        try {
+            int i = link.indexOf("jobdetail/");
+            int j = link.lastIndexOf(".htm");
+            if (i >= 0 && j > i) {
+                return link.substring(i + "jobdetail/".length(), j);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * 取异常信息的首行，用于日志（Playwright 的异常带几十行 Call log，全打出来会把日志刷爆）
+     */
+    private String firstLine(String msg) {
+        if (msg == null) {
+            return "";
+        }
+        int idx = msg.indexOf('\n');
+        return idx < 0 ? msg : msg.substring(0, idx).trim();
+    }
+
+    /**
+     * 安全获取文本内容
+     */
+    private String safeGetText(Locator parent, String selector) {
+        try {
+            Locator element = parent.locator(selector);
+            if (element.count() > 0) {
+                return element.textContent();
+            }
+        } catch (Exception e) {
+            log.debug("获取文本失败: {}", e.getMessage());
+        }
+        return "";
+    }
+
+    /**
+     * 格式化时长
+     */
+    private String formatDuration(long millis) {
+        long seconds = millis / 1000;
+        long minutes = seconds / 60;
+        long hours = minutes / 60;
+
+        if (hours > 0) {
+            return String.format("%d小时%d分钟", hours, minutes % 60);
+        } else if (minutes > 0) {
+            return String.format("%d分钟%d秒", minutes, seconds % 60);
+        } else {
+            return String.format("%d秒", seconds);
+        }
+    }
+
+    /**
+     * 将当前页面内容保存到项目内 page.html，覆盖原文件
+     */
+    private void saveCurrentPageHtml() {
+        try {
+            String html = page.content();
+            java.nio.file.Path path = java.nio.file.Paths.get("src/main/java/com/offerpilot/worker/zhilian/page.html");
+            java.nio.file.Files.createDirectories(path.getParent());
+            java.nio.file.Files.write(path, html.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new RuntimeException("写入 page.html 失败", e);
+        }
+    }
+
+    /**
+     * 发送进度消息
+     */
+    private void sendProgress(String message, Integer current, Integer total) {
+        if (progressCallback != null) {
+            progressCallback.accept(message, current, total);
+        }
+    }
+
+    /**
+     * 当前搜索城市是否要启用 {@code areaFilter} 地域白名单。
+     *
+     * <p>用户实际是「北京 + 深圳 + 成都 + 杭州 + 容城县」这类多选。若只看
+     * {@code areaFilter} 非空就过滤，容城的白名单会把北京等城市的结果全部判掉
+     * （那些岗位的地域里当然没有"容城县"），表现为"加了个城市，其它城市全不投了"。
+     *
+     * <p>所以跟当前 {@code cityCode} 绑定：{@code areaFilterScope} 有值 → 只在范围内的
+     * 城市启用；为空（老配置/单城市）→ 退化成原来的全局行为。
+     */
+    private boolean areaFilterActive(String cityCode) {
+        if (config.getAreaFilter() == null || config.getAreaFilter().isEmpty()) {
+            return false;
+        }
+        java.util.List<String> scope = config.getAreaFilterScope();
+        if (scope == null || scope.isEmpty()) {
+            return true;
+        }
+        return cityCode != null && scope.contains(cityCode);
+    }
+
+    /**
+     * 检查是否应该停止
+     */
+    private boolean shouldStop() {
+        return shouldStopCallback != null && shouldStopCallback.get();
+    }
+
+    /** 浏览器页面是否已不可用（窗口被关掉 / Chrome 崩溃） */
+    private boolean isPageDead() {
+        try {
+            return page == null || page.isClosed();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * 页面失效时重建浏览器并刷新页面引用。
+     * <p><b>2026-11-26 补：</b>原来智联没有任何页面自愈能力 —— 浏览器一关，
+     * 每个关键词都抛 TargetClosedError 被 catch 吞掉，整轮在死页面上空转到结束，
+     * 表现为"任务跑一会儿就 0 投递收尾"。现在按猎聘同样的策略重建（最多 2 次）。</p>
+     *
+     * @return true 表示页面已恢复可用
+     */
+    private boolean recoverPageIfDead() {
+        if (playwrightManager == null) {
+            return false;
+        }
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            if (shouldStop()) {
+                return false;
+            }
+            try {
+                log.info("智联浏览器已关闭，正在重建（第{}/2次）", attempt);
+                playwrightManager.ensureReady("zhilian");
+                Page fresh = playwrightManager.getZhilianPage();
+                if (fresh != null && !fresh.isClosed()) {
+                    this.page = fresh;
+                    log.info("智联浏览器重建完成，继续投递");
+                    sendProgress("智联浏览器已恢复，继续投递", null, null);
+                    return true;
+                }
+            } catch (Exception e) {
+                log.warn("智联浏览器第 {} 次重建失败：{}", attempt, e.getMessage());
+            }
+            PlaywrightUtil.sleep(attempt == 1 ? 5 : 15);
+        }
+        return false;
+    }
+
+    /** 每个关键词开始前确认页面还活着；死了就重建。
+     *  @return true 表示页面可用（原本就好，或重建成功） */
+    private boolean ensurePageAlive() {
+        if (!isPageDead()) {
+            return true;
+        }
+        return recoverPageIfDead();
+    }
+}
