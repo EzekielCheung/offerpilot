@@ -44,12 +44,14 @@ public class JobController {
         playwrightManager.addLoginStatusListener(this::sendLoginStatusChange);
 
         emitter.onCompletion(() -> {
-            log.info("登录状态SSE连接已完成");
+            // 这是长连接的正常断开，页面每刷新一次就打一条 INFO 纯属噪音，
+            // 会把控制台里真正有用的投递日志挤掉。降级到 debug。
+            log.debug("登录状态SSE连接已完成");
             loginStatusEmitters.remove(emitter);
         });
 
         emitter.onTimeout(() -> {
-            log.info("登录状态SSE连接超时");
+            log.debug("登录状态SSE连接超时");
             loginStatusEmitters.remove(emitter);
         });
 

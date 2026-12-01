@@ -32,8 +32,23 @@ server:
 logging:
   level:
     root: INFO
+    # 启动期这几个框架 logger 各打一串 INFO，对使用者没有信息量，降级。
+    org.apache.catalina: WARN
+    org.springframework.web: WARN
+    org.mybatis.spring: WARN
   pattern:
-    console: "%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr([%thread]){magenta} %clr(%-5level){highlight} %clr(%logger{36}){cyan} %clr(-){faint} %msg%n"
+    # 控制台格式刻意做得比文件日志精简：
+    #   原来 "日期 + 线程名 + 完整类名" 前缀占了 75+ 字符，窗口宽度只剩 30 多个字符，
+    #   中文消息一长就被强行折行，看起来像"多出一条新日志"，非常难读。
+    #   - 去掉日期（同一天运行时无意义，日志文件里保留完整时间）
+    #   - 去掉线程名（playwright-thread-boss 这种标签占了 22 字符，排错时才需要）
+    #   - 类名只用简单名（%logger{0}）并左对齐填充到 26 字符：
+    #     带包名时 Boss 和 StaticResourceConfiguration 长度差 30 字符，
+    #     每条消息起始列都在变，纵向扫读要不断重新定位。
+    #     但注意**不能用 .26 截断**——Logback 从左截断会得到
+    #     "ot.OfferPilotApplication"、"ticResourceConfiguration" 这种残缺类名，
+    #     比不对齐更难认。这里只填充不截断，极少数超长类名溢出即可。
+    console: "%clr(%d{HH:mm:ss}){faint} %clr(%-5level){highlight} %clr(%-26logger{0}){cyan} %msg%n"
   file:
     name: ./target/logs/offerpilot.log
   logback:
