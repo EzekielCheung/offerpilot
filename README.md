@@ -60,13 +60,18 @@ cd offerpilot
 
 ### 2. 准备数据库（新用户必做）
 
-程序不会自动建表，**没有数据库文件无法启动**。仓库内不包含数据库，请下载空库模板：
+程序不会自动建表，**没有数据库文件无法启动**。仓库根目录内已附带空库模板：
 
-1. 从 Releases 页面下载 `offerpilot.db.template`
+1. 复制 `offerpilot.db.template`
 2. 重命名为 `offerpilot.db`
 3. 放到项目根目录的 `db/` 文件夹，最终路径为 `db/offerpilot.db`
 
-空库已包含各平台表结构与下拉框字典数据。首次启动时若配置为空，程序会从 `src/main/resources/defaults/page-config.json` 加载默认配置（含搜索条件、打招呼设置与黑名单）。
+```bash
+mkdir -p db
+cp offerpilot.db.template db/offerpilot.db
+```
+
+空库已包含各平台表结构与下拉框字典数据（Boss 580 条、猎聘 16 条、智联 43 条）。首次启动时若配置为空，程序会自动写入各平台配置，并从 `src/main/resources/defaults/page-config.json` 加载默认搜索条件。
 
 > 默认配置是一份示例快照（上海地区、Java/Python/大模型方向），**投递前请改成你自己的真实经历与目标岗位**。
 >

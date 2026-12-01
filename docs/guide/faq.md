@@ -7,10 +7,10 @@
 ## 一、环境与启动报错
 
 ### Q1: 启动时报错 `SQLite` 找不到表格或找不到数据库？
-- **原因**：由于安全合规原因，源码中不带预生成的数据库文件。
+- **原因**：仓库不附带可直接使用的数据库文件（避免把登录态提交上去），只提供空库模板。
 - **解决方案**：
-  1. 请到 [GitHub Release 页面](https://github.com/YOUR_GITHUB_USER/offerpilot/releases/latest) 下载 `offerpilot.db.template`。
-  2. 将其重命名为 `offerpilot.db`。
+  1. 在项目根目录找到 `offerpilot.db.template`。
+  2. 将其复制并重命名为 `offerpilot.db`。
   3. 放置到项目根目录下的 `db/` 文件夹中（即 `offerpilot/db/offerpilot.db`）。
 
 ---

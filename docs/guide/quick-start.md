@@ -35,21 +35,21 @@ cd offerpilot
 
 ## 3. 初始化数据库（新用户必做 ⭐）
 
-为了避免开发者将个人配置与私密登录态误上传至仓库，Git 仓库中**不包含预置的数据库实体文件**。
+为了避免开发者将个人配置与私密登录态误上传至仓库，Git 仓库中**不包含可用的数据库实体文件**，只附带一份空库模板。
 
 首次使用必须按以下步骤初始化 SQLite 数据库：
 
-1. 打开项目的 [GitHub Releases 最新发布页](https://github.com/YOUR_GITHUB_USER/offerpilot/releases/latest)。
-2. 下载资源文件中的 `offerpilot.db.template`。
-3. 将下载的文件**重命名为 `offerpilot.db`**。
-4. 在项目根目录下创建 `db` 文件夹，并将重命名后的 `offerpilot.db` 放入其中：
+1. 在项目根目录找到 `offerpilot.db.template`（随仓库提供）。
+2. 将其**复制并重命名为 `offerpilot.db`**。
+3. 在项目根目录下创建 `db` 文件夹，并将重命名后的文件放入其中：
    ```bash
    mkdir -p db
+   cp offerpilot.db.template db/offerpilot.db
    # 最终确认文件路径为: offerpilot/db/offerpilot.db
    ```
 
 ::: tip 💡 数据库结构说明
-该空库已预先建好 16 张核心业务数据表，并内置了全国主流城市、岗位类别、行业经验、学历等 670+ 条预设数据。你的 Cookie 与投递记录均会安全地保留在本地该文件中。
+该空库已预先建好 13 张核心业务数据表，并内置了全国主流城市、岗位类别、行业经验、学历等 639 条预设数据。你的 Cookie 与投递记录均会安全地保留在本地该文件中。
 
 **⚠️ 老用户更新注意**：升级拉取新代码时，切勿覆盖现有的 `db/offerpilot.db`，否则已保存的配置和登录态将被清空。
 :::
