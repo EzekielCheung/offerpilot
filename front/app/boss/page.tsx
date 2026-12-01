@@ -645,6 +645,24 @@ export default function BossPage() {
     return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分钟`
   })()
 
+  // 手动解除封禁冷却：封禁记录按平台记、不认账号，用户换号后需要这个入口。
+  // 清完立刻把本地状态归零，避免还要等下一次 5 秒轮询。
+  const handleClearBan = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/boss/clear-ban`, { method: 'POST' })
+      const data = await response.json()
+      if (data?.success) {
+        setBanRemainingMs(0)
+        setBanReason('')
+        setLoginTip('已解除封禁冷却，可以重新开始投递')
+      } else {
+        setSaveResult({ success: false, title: '解除封禁失败', message: data?.message || '未知错误' })
+      }
+    } catch (error) {
+      setSaveResult({ success: false, title: '解除封禁失败', message: String(error) })
+    }
+  }
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -704,6 +722,15 @@ export default function BossPage() {
           <div className="mt-1">
             约 {cooldownText}后自动解除，期间不会发起任何投递。请勿反复点击开始 ——
             冷却期内继续请求只会加重风控标记。
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <Button onClick={handleClearBan} size="sm"
+              className="rounded-full bg-amber-600 px-3 text-white shadow-sm transition-colors hover:bg-amber-700">
+              我已更换账号 · 解除封禁
+            </Button>
+            <span className="text-xs opacity-75">
+              仅当确实换了新账号时点，否则同一个号重投会立刻再撞 403。
+            </span>
           </div>
           {banReason && (
             <div className="mt-1 break-all text-xs opacity-75">原因：{banReason}</div>

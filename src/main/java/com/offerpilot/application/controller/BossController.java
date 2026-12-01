@@ -223,6 +223,32 @@ public class BossController {
         return ResponseEntity.ok(bossJobService.getStatus());
     }
 
+    /**
+     * 手动解除 Boss 的封禁冷却。
+     *
+     * <p>封禁记录按平台记、不认账号：换了新账号登录后，旧账号留下的 8 小时冷却
+     * 仍会拦住启动，界面显示"账号封禁 · 7 小时后解封"，用户会误以为登录失败。
+     * 这个接口让用户在确认已换号 / 限制已解除时自助清掉它。</p>
+     *
+     * <p>只清程序侧的冷却，站点那边的账号标记不受影响 —— 若仍是同一个账号，
+     * 立刻重投会再次 403 并重新记 8 小时，所以前端要提示用户先确认。</p>
+     */
+    @PostMapping("/clear-ban")
+    public ResponseEntity<Map<String, Object>> clearBanCooldown() {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            bossJobService.clearBanCooldown();
+            response.put("success", true);
+            response.put("message", "已解除封禁冷却，可以重新开始投递");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("解除Boss封禁冷却失败", e);
+            response.put("success", false);
+            response.put("message", "解除失败: " + e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
     private void sendBossProgress(JobProgressMessage message) {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : bossProgressEmitters) {

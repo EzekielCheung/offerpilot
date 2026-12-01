@@ -575,6 +575,25 @@ public class BossJobService implements JobPlatformService {
         return since == 0L ? 0L : System.currentTimeMillis() - since;
     }
 
+    /**
+     * 手动解除本平台的封禁冷却。
+     *
+     * <p><b>为什么需要这个入口：</b>封禁记录是按<b>平台</b>记的（{@code BAN_COOLDOWN_boss}），
+     * 不区分账号。用户换了一个新 Boss 账号重新登录（isLoggedIn 已经是 true），
+     * 但冷却记录还挂着，按钮一直显示"账号封禁 7 小时后解封"，点了也没反应 ——
+     * 实际挡他的不是登录，是那条属于旧账号的记录。</p>
+     *
+     * <p>必须走 {@link StartCooldown#clearBan} 而不是直接清库：冷却同时存在内存
+     * {@code banUntil} 和 config 表里，只清库的话内存值还会继续生效到进程重启。</p>
+     *
+     * <p>调用前提由用户自己确认：他真的换了账号，或者确认站点已经解除限制。
+     * 同一个账号在冷却期内反复请求只会加重风控，所以接口不做自动触发。</p>
+     */
+    public void clearBanCooldown() {
+        startCooldown.clearBan(PLATFORM);
+        log.info("[{}] 封禁冷却已被手动清除（用户确认已更换账号或站点限制已解除）", PLATFORM);
+    }
+
     @Override
     public Map<String, Object> getStatus() {
         Map<String, Object> status = new HashMap<>();
