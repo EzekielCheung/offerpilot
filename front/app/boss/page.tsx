@@ -105,6 +105,11 @@ export default function BossPage() {
   // 提示条自动消失的定时器句柄：组件卸载时必须清掉，否则会在已卸载组件上 setState
   const loginTipTimerRef = useRef<number | null>(null)
   const [isDelivering, setIsDelivering] = useState(false)
+  // 账号级封禁冷却：后端 /api/boss/status 早就返回了 banned / banRemainingMs / banReason，
+  // 但前端一直没消费 —— 结果 403 收尾后按钮无声变回「开始投递」，用户不知道为什么，
+  // 反复点开始（实测 13:18~13:35 连点 5 次全被拒）。这里把状态显式渲染出来。
+  const [banRemainingMs, setBanRemainingMs] = useState(0)
+  const [banReason, setBanReason] = useState('')
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
@@ -350,6 +355,11 @@ export default function BossPage() {
       if (data && typeof data.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
+      // 封禁冷却：用后端给的实时剩余毫秒，5 秒轮询一次自然就是倒计时。
+      // 只在 banned=true 时采信，避免后端字段缺失时把 0 当成解封。
+      const remaining = Number(data?.banRemainingMs) || 0
+      setBanRemainingMs(data?.banned ? remaining : 0)
+      setBanReason(data?.banned ? (data.banReason || '') : '')
       // 上次任务是被进程重启打断的：明确告诉用户，别让它无声地变回「开始投递」
       if (data?.interrupted) {
         setLoginTip('上次任务被进程重启打断，未正常收尾')
@@ -627,6 +637,14 @@ export default function BossPage() {
     return <div className="flex items-center justify-center h-screen">加载中...</div>
   }
 
+  // 封禁倒计时的展示文案：5 秒轮询刷新一次 banRemainingMs，精度足够
+  const cooldownText = (() => {
+    const totalMin = Math.ceil(banRemainingMs / 60000)
+    const h = Math.floor(totalMin / 60)
+    const m = totalMin % 60
+    return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分钟`
+  })()
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -644,6 +662,14 @@ export default function BossPage() {
             ) : !isLoggedIn ? (
               <Button size="sm" disabled className="rounded-full bg-gray-300 text-gray-600 cursor-not-allowed px-4 shadow">
                 <BiPlay className="mr-1" /> 请先登录Boss
+              </Button>
+            ) : banRemainingMs > 0 ? (
+              // 封禁优先于 isDelivering：点「开始」时前端会乐观置 true，
+              // 但后端拒绝启动，5 秒后轮询又翻回来，会出现"闪一下"的假象。
+              // 这里直接禁点并显示解封倒计时，用户不必再反复试。
+              <Button size="sm" disabled title={banReason || '账号被站点限制访问'}
+                className="rounded-full bg-gray-400 text-white cursor-not-allowed px-4 shadow">
+                <BiStop className="mr-1" /> 账号封禁 · {cooldownText}后解封
               </Button>
             ) : isDelivering ? (
               <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
@@ -670,6 +696,20 @@ export default function BossPage() {
           </div>
         }
       />
+
+      {/* 封禁期间常驻提示：解释按钮为什么是灰的，避免用户反复点「开始投递」 */}
+      {banRemainingMs > 0 && (
+        <div className="rounded-lg border border-amber-400/60 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="font-medium">Boss 账号已被站点限制访问（403）</div>
+          <div className="mt-1">
+            约 {cooldownText}后自动解除，期间不会发起任何投递。请勿反复点击开始 ——
+            冷却期内继续请求只会加重风控标记。
+          </div>
+          {banReason && (
+            <div className="mt-1 break-all text-xs opacity-75">原因：{banReason}</div>
+          )}
+        </div>
+      )}
 
       <Tabs defaultValue="config" className="w-full">
         <TabsContent value="config" className="space-y-6 mt-6">
