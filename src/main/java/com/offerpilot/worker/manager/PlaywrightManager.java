@@ -2036,7 +2036,18 @@ public class PlaywrightManager {
      * 检查任一平台会话是否已初始化（兼容旧调用语义：有可用浏览器即视为已初始化）
      */
     public boolean isInitialized() {
-        return sessions.values().stream().anyMatch(s -> s.started && !s.closed && s.page != null);
+        // 与 isInitialized(platform) 保持一致：必须真的有一页活着，
+        // 不能只看对象引用非空（详见带参版本的注释）
+        return sessions.values().stream().anyMatch(s -> {
+            if (!s.started || s.closed || s.page == null) {
+                return false;
+            }
+            try {
+                return !s.page.isClosed();
+            } catch (Exception e) {
+                return false;
+            }
+        });
     }
 
     /**
@@ -2142,7 +2153,24 @@ public class PlaywrightManager {
     /** 指定平台的会话是否可用 */
     public boolean isInitialized(String platform) {
         PlatformSession s = sessions.get(platform);
-        return s != null && s.started && !s.closed && s.page != null;
+        if (s == null || !s.started || s.closed || s.page == null) {
+            return false;
+        }
+        // 只判断 page != null 是不够的：浏览器窗口被用户关掉、进程崩溃、
+        // 或三个平台同时启动时某个实例挂掉，page 这个 Java 对象仍然非空，
+        // 但 isClosed() 已经是 true。
+        //
+        // 2026-12-01 的故障链就是这么来的：智联浏览器被关 → isInitialized 仍返回 true
+        // → ensureReady() 第一行 `if (isInitialized) return;` 直接跳过重建
+        // → getZhilianPage() 拿到一个已关闭的页面 → 抛"浏览器页面不可用且重建失败"，
+        // 连报 4 轮，最后被"连续 3 轮 0 投递"判死收尾。
+        // 重建逻辑本身没问题，是这道判活的门把它们挡在外面了。
+        try {
+            return !s.page.isClosed();
+        } catch (Exception e) {
+            // 页面对象背后连着的浏览器进程已经没了，访问属性可能直接抛错 —— 一律当不可用
+            return false;
+        }
     }
 
     /**
