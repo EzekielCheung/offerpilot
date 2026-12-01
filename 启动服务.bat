@@ -28,9 +28,9 @@ set "JAVA_HOME=%JDK_HOME%"
 set "PATH=%JAVA_HOME%\bin;%PATH%"
 
 rem ---- Check database ----
-rem 旧版本的库文件叫 getjobs.db。升级后程序会自动把它复制成 offerpilot.db，
-rem 所以这里两个文件有一个就算通过 —— 只认新名字会把老用户直接挡在门外，
-rem 连自动迁移的机会都没有。
+rem Legacy installs used getjobs.db; on startup the app copies it to
+rem offerpilot.db automatically. Accept either filename here -- checking
+rem only the new name would lock old users out before migration runs.
 if not exist "%~dp0db\offerpilot.db" (
     if not exist "%~dp0db\getjobs.db" (
         echo [ERROR] db\offerpilot.db not found.
