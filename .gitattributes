@@ -52,3 +52,11 @@
 
 .githooks/* text eol=lf
 .gitmessage text eol=lf
+
+# Windows 批处理与 ps1 脚本必须用 CRLF 换行：cmd.exe 解析不了纯 LF 的 .bat，
+# 会报 "'ut' is not recognized" 这类莫名其妙的错误。
+# 上面的 `* text=auto` 默认按 LF 存储，靠 core.autocrlf=true 才在本地转回 CRLF，
+# 但别人 clone（autocrlf=false）或从网页下载 zip 时拿到的就是 LF，直接跑不起来。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
