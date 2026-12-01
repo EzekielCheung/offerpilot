@@ -202,6 +202,19 @@ public class Boss {
     private static final int MAX_JOBS_PER_KEYWORD = 20;
 
     /**
+     * 扫描节流：连扫这么多个岗位就喘一口气（仅 Boss）。
+     *
+     * <p><b>为什么需要：</b>被黑名单/方向/薪资/H活跃度挡掉的岗位是纯读卡片，毫秒级完成，
+     * 而 {@code pauseBetweenJobs} 只在"真的要投"时才触发，管不到这一段。
+     * 2026-12-01 的封禁日志就是证据：13:02:58~13:03:19 这 21 秒扫过 20+ 个岗位，
+     * 平均每秒一个，紧接着 403（code=32）。这个请求密度人做不出来，是典型脚本特征。</p>
+     *
+     * <p>取 10：一屏 20 个岗位会遇到底部边界时停 1 次，把"每秒 1 个"压到约"每 1.5-2 秒 1 个"。
+     * 再小会明显拖慢扫描，再大就盖不住这个特征。</p>
+     */
+    private static final int SCAN_THROTTLE_EVERY = 10;
+
+    /**
      * HR 活跃度白名单：只有命中这里至少一档才算"联系得上"，其余一律过滤。
      * <p><b>2026-11-27 按用户要求改为白名单判定，只留「今日 / 一日内 / 三日内」。</b>
      * 原来是黑名单式粗判（{@code activeTimeDesc.contains("年")} 才算不活跃），
@@ -712,6 +725,12 @@ public class Boss {
             // 验证通过后重载列表的次数上限：防止"每次都撞验证→每次都从头扫描"死循环
             int verifyReloadCount = 0;
             for (int i = 0; i < count; i++) {
+                // 扫描节流（只有 Boss 生效，其余平台 RiskGuard 内部直接返回）：
+                // 被封前那 21 秒扫 20 个岗位的节奏太像脚本，投递间隔管不到这段。
+                if (i > 0 && i % SCAN_THROTTLE_EVERY == 0) {
+                    riskGuard.pauseBetweenScans(() -> shouldStopCallback != null
+                            && Boolean.TRUE.equals(shouldStopCallback.get()));
+                }
                 // 每处理一个岗位打一次进度心跳：卡死看门狗靠它区分"页面慢"和"线程卡死"
                 if (playwrightManager != null) {
                     playwrightManager.heartbeat("boss");

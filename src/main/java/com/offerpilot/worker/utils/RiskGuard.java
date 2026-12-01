@@ -132,9 +132,43 @@ public class RiskGuard {
     /** 停止指令回调：批次休整期间据此中断，避免"点了停止还要等十几分钟" */
     private volatile BooleanSupplier stopChecker;
 
+    /**
+     * 岗位间隔下限（实例值，构造时按平台定档）。
+     *
+     * <p><b>2026-12-01 从"全局 5-10 秒"改成按平台分档。</b>
+     * Boss 当天再次吃到 code=32 的账号级 403，翻封禁前的日志：
+     * 13:02:58~13:03:19 这 21 秒里扫过 20+ 个岗位（约每秒 1 个），
+     * 紧接着 13:03:13 / 13:03:17 连投 2 个，13:04:00 就被拦。
+     *
+     * <p>但猎聘和智联在同样节奏下一直没出事 —— 三家的风控强度根本不是一个量级。
+     * 如果直接把这组常量调大，等于让两个没问题的平台陪着 Boss 一起降速，
+     * 白白牺牲投递量。所以改成实例字段，只有 {@code platform=boss} 走保守档。
+     */
+    private final long jobWaitMinMs;
+    /** 岗位间隔上限（实例值，见 {@link #jobWaitMinMs}） */
+    private final long jobWaitMaxMs;
+    /** 一批投递量（实例值）：Boss 走保守档，其余平台沿用 {@link #BATCH_SIZE} */
+    private final int batchSize;
+    /** 扫描节流：每扫多少个岗位喘一次（实例值，0 表示不节流） */
+    private final long scanWaitMinMs;
+    private final long scanWaitMaxMs;
+
     public RiskGuard(String platform, String platformName) {
         this.platform = platform;
         this.platformName = platformName;
+
+        // Boss 是三个平台里唯一反复被封的：账号风险分一旦累积，
+        // 稍微快一点就越线，所以单独降速降量。
+        // 20-40 秒/岗位 = 一小时最多 180 个，实际远低于此；
+        // 批大小 8 = 连投 8 个就长休一次，避免"连续点击不喘气"这个风控特征。
+        boolean strict = "boss".equals(platform);
+        this.jobWaitMinMs = strict ? 20_000L : JOB_WAIT_MIN_MS;
+        this.jobWaitMaxMs = strict ? 40_000L : JOB_WAIT_MAX_MS;
+        this.batchSize = strict ? 8 : BATCH_SIZE;
+        // 只有 Boss 需要"扫描节流"：它封禁前那 21 秒扫 20 个的节奏太像脚本。
+        // 猎聘/智联的列表接口没这么敏感，加停顿只会拖慢它们。
+        this.scanWaitMinMs = strict ? 3_000L : 0L;
+        this.scanWaitMaxMs = strict ? 5_000L : 0L;
     }
 
     /** 设置心跳回调（各平台传入自己的 playwrightManager.heartbeat） */
@@ -189,7 +223,7 @@ public class RiskGuard {
      * @return 始终返回 true（任务不因数量自行终止）；保留布尔返回值只为兼容调用方写法
      */
     public boolean canDeliver() {
-        if (delivered >= BATCH_SIZE) {
+        if (delivered >= batchSize) {
             long restMs = randomBetween(BATCH_REST_MIN_MS, BATCH_REST_MAX_MS);
             log.info("[{}] 已投递 {} 个，进入批次休整 {} 秒（不结束任务，休整后自动继续）",
                     platform, delivered, restMs / 1000);
@@ -229,7 +263,24 @@ public class RiskGuard {
 
     /** 岗位之间的随机停顿 */
     public void pauseBetweenJobs(BooleanSupplier shouldStop) {
-        sleepInterruptible(randomBetween(JOB_WAIT_MIN_MS, JOB_WAIT_MAX_MS), shouldStop);
+        sleepInterruptible(randomBetween(jobWaitMinMs, jobWaitMaxMs), shouldStop);
+    }
+
+    /**
+     * 连续扫描（只看不投）若干岗位后的喘息停顿。
+     *
+     * <p><b>为什么需要这一档：</b>{@link #pauseBetweenJobs} 只在"通过全部过滤、真的要投"时
+     * 才会调用。而被黑名单/方向/薪资挡掉的岗位是纯读卡片，毫秒级 ——
+     * 封禁前的日志里 21 秒扫过 20+ 个岗位（约每秒 1 个），这个密度
+     * 人做不出来，是典型脚本特征。光靠拉长投递间隔治不了这一段。</p>
+     *
+     * <p>非 Boss 平台 {@code scanWaitMinMs=0}，直接返回，行为与改动前一致。</p>
+     */
+    public void pauseBetweenScans(BooleanSupplier shouldStop) {
+        if (scanWaitMaxMs <= 0) {
+            return;
+        }
+        sleepInterruptible(randomBetween(scanWaitMinMs, scanWaitMaxMs), shouldStop);
     }
 
     /** 翻页 / 滚动加载之间的随机停顿 */
