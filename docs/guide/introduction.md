@@ -54,7 +54,7 @@
 
 ## 源码地址
 
-- **GitHub 仓库**：[https://github.com/YOUR_GITHUB_USER/offerpilot](https://github.com/YOUR_GITHUB_USER/offerpilot)
+- **GitHub 仓库**：[https://github.com/EzekielCheung/offerpilot](https://github.com/EzekielCheung/offerpilot)
 
 ---
 

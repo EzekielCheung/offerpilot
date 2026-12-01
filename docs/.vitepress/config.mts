@@ -63,7 +63,7 @@ export default defineConfig({
       {
         text: '相关资源',
         items: [
-          { text: 'GitHub 仓库', link: 'https://github.com/YOUR_GITHUB_USER/offerpilot' },
+          { text: 'GitHub 仓库', link: 'https://github.com/EzekielCheung/offerpilot' },
           { text: '界面截图', link: '/guide/screenshots' },
           { text: '社区与贡献', link: '/guide/community' },
           { text: '更新日志', link: '/guide/changelog' }
@@ -99,7 +99,7 @@ export default defineConfig({
 
     // 编辑与更新配置
     editLink: {
-      pattern: 'https://github.com/YOUR_GITHUB_USER/offerpilot/edit/main/docs/:path',
+      pattern: 'https://github.com/EzekielCheung/offerpilot/edit/main/docs/:path',
       text: '在 GitHub 上编辑此页'
     },
     lastUpdated: {
@@ -112,7 +112,7 @@ export default defineConfig({
 
     // 社交链接
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/YOUR_GITHUB_USER/offerpilot' }
+      { icon: 'github', link: 'https://github.com/EzekielCheung/offerpilot' }
     ],
 
     // 页脚配置

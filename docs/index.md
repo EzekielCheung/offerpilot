@@ -11,7 +11,7 @@ hero:
       link: /guide/quick-start
     - theme: alt
       text: ⭐ GitHub
-      link: https://github.com/YOUR_GITHUB_USER/offerpilot
+      link: https://github.com/EzekielCheung/offerpilot
 
 features:
   - icon: 🌐
@@ -50,7 +50,7 @@ features:
 
 ```bash
 # 1. 克隆项目仓库
-git clone https://github.com/YOUR_GITHUB_USER/offerpilot.git
+git clone https://github.com/EzekielCheung/offerpilot.git
 cd offerpilot
 
 # 2. 放置空数据库文件（从 Release 下载 offerpilot.db.template 重命名为 offerpilot.db）

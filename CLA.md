@@ -1,6 +1,6 @@
 # 贡献者许可协议 / Contributor License Agreement
 
-**版本 1.0 · 适用项目：[OfferPilot 职航](https://github.com/YOUR_GITHUB_USER/offerpilot)**
+**版本 1.0 · 适用项目：[OfferPilot 职航](https://github.com/EzekielCheung/offerpilot)**
 
 感谢你愿意为 OfferPilot 职航 贡献代码。在合并你的 Pull Request 之前，我们需要你同意本协议。
 
@@ -54,7 +54,7 @@
 
 # Contributor License Agreement (English)
 
-**Version 1.0 · Project: [OfferPilot](https://github.com/YOUR_GITHUB_USER/offerpilot)**
+**Version 1.0 · Project: [OfferPilot](https://github.com/EzekielCheung/offerpilot)**
 
 Thank you for contributing to OfferPilot. We need your agreement to these terms before merging your Pull Request.
 

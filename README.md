@@ -32,7 +32,6 @@ OfferPilot 职航 是一个本地运行的求职自动化工具。后端基于 S
 | **Boss直聘** | 支持 | 投递上限约每日 150 次；建议仍以手动投递为主，本工具作为兜底 |
 | **猎聘** | 支持 | 默认打招呼无上限；需在猎聘 App 最新版设置打招呼语 |
 | **智联招聘** | 支持 | 投递上限约 100 次；需指定默认投递简历（在线或附件） |
-| 51job | 已移除 | 平台限制严格、活跃度低，代码已删除 |
 
 > 猎聘与智联均只支持微信扫码登录，请先绑定微信账号。
 
@@ -54,7 +53,7 @@ OfferPilot 职航 是一个本地运行的求职自动化工具。后端基于 S
 ### 1. 获取代码
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USER/offerpilot.git
+git clone https://github.com/EzekielCheung/offerpilot.git
 cd offerpilot
 ```
 

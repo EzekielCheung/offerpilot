@@ -4,8 +4,8 @@
 
 项目相关的使用问题、Bug 报告与功能建议，请优先通过仓库的 Issues 与 Discussions 提出：
 
-- [Issues](https://github.com/YOUR_GITHUB_USER/offerpilot/issues)：Bug 报告与功能请求
-- [Discussions](https://github.com/YOUR_GITHUB_USER/offerpilot/discussions)：使用经验与方案讨论
+- [Issues](https://github.com/EzekielCheung/offerpilot/issues)：Bug 报告与功能请求
+- [Discussions](https://github.com/EzekielCheung/offerpilot/discussions)：使用经验与方案讨论
 
 提问时请提供操作系统、版本、复现步骤和已脱敏日志。请勿公开 Cookie、API Key 或个人简历等敏感信息。
 
@@ -27,14 +27,14 @@
    - 本地可运行 `sh .githooks/setup.sh` 启用提交前检查和提交模板
 5. 等待管理员审核，验证无误后合并到 `main` 分支
 
-> 📑 本项目启用了[贡献者许可协议（CLA）](https://github.com/YOUR_GITHUB_USER/offerpilot/blob/main/CLA.md)，提交 PR 时需在模板中勾选同意。
+> 📑 本项目启用了[贡献者许可协议（CLA）](https://github.com/EzekielCheung/offerpilot/blob/main/CLA.md)，提交 PR 时需在模板中勾选同意。
 > 你的版权仍归你自己，CLA 只是让维护者能在保持项目非商业免费开放的同时对外授予商业许可。
 
 ---
 
 ## 感谢贡献者
 
-<a href="https://github.com/YOUR_GITHUB_USER/offerpilot/graphs/contributors"><img src="https://contrib.rocks/image?repo=YOUR_GITHUB_USER/offerpilot" alt="OfferPilot 职航 贡献者" /></a>
+<a href="https://github.com/EzekielCheung/offerpilot/graphs/contributors"><img src="https://contrib.rocks/image?repo=EzekielCheung/offerpilot" alt="OfferPilot 职航 贡献者" /></a>
 
 ::: tip 关于本项目
 OfferPilot 职航 是个人项目，非商业使用免费，不提供付费版本，也不接受任何形式的赞赏。

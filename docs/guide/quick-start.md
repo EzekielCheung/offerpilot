@@ -27,7 +27,7 @@
 使用 Git 克隆主仓库代码到本地：
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USER/offerpilot.git
+git clone https://github.com/EzekielCheung/offerpilot.git
 cd offerpilot
 ```
 

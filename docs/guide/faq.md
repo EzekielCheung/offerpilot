@@ -67,4 +67,4 @@
 
 如果以上方案仍未解决你的问题：
 - 欢迎通过 [社区与贡献](/guide/community) 加入 QQ 交流群；提问时说明版本、系统、复现步骤并附脱敏日志。
-- 如发现系统 Bug，欢迎在 GitHub 提交 [Issue](https://github.com/YOUR_GITHUB_USER/offerpilot/issues)。
+- 如发现系统 Bug，欢迎在 GitHub 提交 [Issue](https://github.com/EzekielCheung/offerpilot/issues)。
