@@ -167,8 +167,16 @@ public class RiskGuard {
         this.batchSize = strict ? 8 : BATCH_SIZE;
         // 只有 Boss 需要"扫描节流"：它封禁前那 21 秒扫 20 个的节奏太像脚本。
         // 猎聘/智联的列表接口没这么敏感，加停顿只会拖慢它们。
-        this.scanWaitMinMs = strict ? 3_000L : 0L;
-        this.scanWaitMaxMs = strict ? 5_000L : 0L;
+        //
+        // 2026-12-01 第二次封禁后从 3-5 秒加到 8-12 秒，并配合 Boss 侧
+        // SCAN_THROTTLE_EVERY=1（每处理一个岗位就停）。原因是实测数据：
+        // 14:04~14:59 这一小时扫了 772 个岗位、相邻间隔中位数 1.0 秒，
+        // 原来的"每 10 个停 3-5 秒"在 20 个岗位的窗口里只触发 1 次，
+        // 平均间隔只从 1.0 秒变成 1.15 秒 —— 等于没做。
+        // 现在每个岗位 1 秒处理 + 约 10 秒停顿 ≈ 11 秒/岗位 ≈ 每小时 300 个，
+        // 相比 772 个/小时降了约 60%，才勉强接近"人在翻列表"的密度。
+        this.scanWaitMinMs = strict ? 8_000L : 0L;
+        this.scanWaitMaxMs = strict ? 12_000L : 0L;
     }
 
     /** 设置心跳回调（各平台传入自己的 playwrightManager.heartbeat） */

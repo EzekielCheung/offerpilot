@@ -180,6 +180,8 @@ public class BossJobService implements JobPlatformService {
         boolean blockedHit = false;
         // 命中的 403 页面（去掉查询串），只用于日志和冷却原因
         String blockedDetail = null;
+        // 站点在 403 页面上给出的解封时刻（epoch 毫秒），0 = 没读到，回落默认冷却
+        long blockedUntil = 0L;
         /**
          * 最近一轮的 Boss 实例。Boss 是 prototype Bean，每轮都要重新取，
          * 所以不能在外面只留一个引用 —— 这里存的是"当前这一轮的实例"，
@@ -326,6 +328,7 @@ public class BossJobService implements JobPlatformService {
                     if (boss.isAccountBlocked()) {
                         blockedHit = true;
                         blockedDetail = boss.getAccountBlockedUrl();
+                        blockedUntil = boss.getAccountBlockedUntil();
                     }
                 } catch (Exception e) {
                     log.error("Boss第 {} 轮投递失败", roundsDone, e);
@@ -334,9 +337,10 @@ public class BossJobService implements JobPlatformService {
                     if (lastBoss != null && lastBoss.isAccountBlocked()) {
                         blockedHit = true;
                         blockedDetail = lastBoss.getAccountBlockedUrl();
+                        blockedUntil = lastBoss.getAccountBlockedUntil();
                         log.error("Boss第 {} 轮命中账号级封禁（403），停止整个任务，不再续跑", roundsDone);
                         progressCallback.accept(JobProgressMessage.error(PLATFORM,
-                                "Boss账号被限制访问（403），本次任务立即停止，请勿重启重试（已记 8 小时封禁冷却）"));
+                                "Boss账号被限制访问（403），本次任务立即停止，请勿重启重试"));
                         break;
                     }
                     progressCallback.accept(JobProgressMessage.error(PLATFORM,
@@ -424,15 +428,26 @@ public class BossJobService implements JobPlatformService {
                     ? String.format("（另跳过%d个已沟通岗位，未打开详情页）", totalPreSkipped)
                     : "";
             if (blockedHit) {
-                // 写封禁冷却：默认 8 小时，落 config 表（BAN_COOLDOWN_boss）。
-                // 内存标志扛不住"用户关掉程序重开"，而站点那边的账号标记还在，
-                // 所以必须持久化 —— 下次启动会在 acquireAndWait 里被直接拒绝并说明剩余时间。
+                // 写封禁冷却：优先用站点 403 页面上亲口给出的解封时刻，
+                // 读不到才回落默认 8 小时。
+                //
+                // 2026-12-01 的教训：页面写着「将于 16:59 恢复正常」，程序却按固定 8 小时
+                // 记成 22:59 —— 凭空多锁 6 小时，用户只能干等。站点给了准确时间就照它来。
                 String reason = "Boss账号级封禁（403）" + (blockedDetail == null ? "" : "：" + blockedDetail);
-                startCooldown.markBanned(PLATFORM, StartCooldown.BAN_COOLDOWN_MILLIS, reason);
+                long now = System.currentTimeMillis();
+                // 留 1 分钟缓冲：页面时间只精确到分钟，卡在整点前后容易被判定为"还没解封"
+                long cooldownMs = (blockedUntil > now + 60_000L)
+                        ? (blockedUntil - now)
+                        : StartCooldown.BAN_COOLDOWN_MILLIS;
+                startCooldown.markBanned(PLATFORM, cooldownMs, reason);
+                long hours = cooldownMs / 3_600_000L;
+                long mins = (cooldownMs / 60_000L) % 60;
+                String cooldownText = hours > 0 ? String.format("%d 小时 %d 分", hours, mins)
+                        : String.format("%d 分钟", mins);
                 deliveredSummary = String.format(
                         "Boss账号被限制访问（403），已停止（本次共 %d 轮、发起%d个聊天）；"
-                                + "已记 %d 小时封禁冷却，期间请勿重启重试",
-                        roundsDone, totalDelivered, StartCooldown.BAN_COOLDOWN_MILLIS / 3_600_000L);
+                                + "已记 %s 封禁冷却，期间请勿重启重试",
+                        roundsDone, totalDelivered, cooldownText);
             } else if (limitHit) {
                 // 站点弹的"今日沟通已达上限"和我们自己的日上限（150）都要收尾，
                 // 但原因不同必须分开说：站点满 = 今天真的投不了了；

@@ -26,11 +26,16 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.offerpilot.worker.boss.Locators.*;
 
@@ -86,6 +91,19 @@ public class Boss {
     private volatile boolean accountBlocked = false;
     /** 账号被封禁时的页面 URL，用于日志和冷却原因 */
     private volatile String accountBlockedUrl = "";
+    /**
+     * 站点在 403 页面上亲口给出的解封时刻（epoch 毫秒），0 表示没解析到。
+     *
+     * <p><b>为什么需要它：</b>2026-12-01 的 403 页面明确写着
+     * 「将于 2026-12-01 16:59 恢复正常」，而程序一直按固定 8 小时记冷却，
+     * 于是记成 22:59 —— <b>凭空多锁了 6 小时</b>，用户只能干等。
+     * 站点既然给了准确时间，就该照着它来。</p>
+     */
+    private volatile long accountBlockedUntil = 0L;
+
+    public long getAccountBlockedUntil() {
+        return accountBlockedUntil;
+    }
     /**
      * 本轮已确认的投递数（含跨关键词累加），用于"单轮/单日投递数到阈值主动收尾"。
      * <p>不依赖站点弹窗：Boss 的"今日沟通已达上限"提示并不总会出现
@@ -199,7 +217,15 @@ public class Boss {
      * 猎聘侧的日志已经证实这一点：第 2 轮翻出的 1252 个岗位被全部过滤、点击数为 0。
      * 改成只加载到 20 个（第 1 页）就停止滚动，直接进投递。</p>
      */
-    private static final int MAX_JOBS_PER_KEYWORD = 20;
+    /**
+     * 每个关键词最多扫多少个岗位（第 1 页的量）。
+     *
+     * <p><b>2026-12-01 从 20 降到 8。</b>第二次封禁前的实测：一小时扫 772 个岗位、
+     * 两轮加起来 0 投递 —— 也就是说绝大多数请求纯粹是风控暴露，没有任何收益。
+     * 缩到 8 个/关键词后，单轮最多 8 × 6 关键词 × 5 城市 = 240 个，
+     * 配合每个岗位约 11 秒的节奏，一轮约 45 分钟，一天跑几轮就够。</p>
+     */
+    private static final int MAX_JOBS_PER_KEYWORD = 8;
 
     /**
      * 扫描节流：连扫这么多个岗位就喘一口气（仅 Boss）。
@@ -209,10 +235,14 @@ public class Boss {
      * 2026-12-01 的封禁日志就是证据：13:02:58~13:03:19 这 21 秒扫过 20+ 个岗位，
      * 平均每秒一个，紧接着 403（code=32）。这个请求密度人做不出来，是典型脚本特征。</p>
      *
-     * <p>取 10：一屏 20 个岗位会遇到底部边界时停 1 次，把"每秒 1 个"压到约"每 1.5-2 秒 1 个"。
-     * 再小会明显拖慢扫描，再大就盖不住这个特征。</p>
+     * <p><b>2026-12-01 第二次封禁后从 10 改成 1。</b>取 10 时配合
+     * {@code MAX_JOBS_PER_KEYWORD=20}，一个关键词只在 i=10 时停一次，
+     * 平均间隔只从 1.0 秒变 1.15 秒。当天 14:04~14:59 的实测：
+     * 一小时仍扫了 772 个岗位、69% 的相邻间隔小于 2 秒 —— 换账号后一小时就又被封。
+     * 改成 1（每个岗位都停）+ RiskGuard 侧 8-12 秒停顿后，
+     * 密度降到约 300 个/小时，才谈得上"不像脚本"。</p>
      */
-    private static final int SCAN_THROTTLE_EVERY = 10;
+    private static final int SCAN_THROTTLE_EVERY = 1;
 
     /**
      * HR 活跃度白名单：只有命中这里至少一档才算"联系得上"，其余一律过滤。
@@ -393,6 +423,7 @@ public class Boss {
         // 但 accountBlocked 只在本轮内有效即可 —— service 会在轮结束后读它还原因。
         accountBlocked = false;
         accountBlockedUrl = "";
+        accountBlockedUntil = 0L;
         deliveredThisRun = 0;
         dailyLimitReached = false;
         localQuotaReached = false;
@@ -1698,12 +1729,58 @@ public class Boss {
     private void abortOnAccountBlocked(String keyword, String url) {
         accountBlocked = true;
         accountBlockedUrl = url == null ? "" : url;
+        // 顺手把站点给的解封时刻读出来，供上层按真实时间记冷却（读不到就保持 0，回落 8 小时）
+        accountBlockedUntil = parseRestoreTimeFromBlockPage();
         String shortUrl = url == null ? "?" : url.replaceAll("\\?.*", "");
         log.error("【{}】命中Boss账号级封禁（403），立即停止整轮，不再换关键词重试：{}", keyword, shortUrl);
+        if (accountBlockedUntil > 0) {
+            log.warn("站点页面给出的解封时间：{}（冷却将按此设置，而非固定 8 小时）",
+                    java.time.LocalDateTime.ofInstant(
+                            java.time.Instant.ofEpochMilli(accountBlockedUntil), ZoneId.systemDefault()));
+        }
         if (progressCallback != null) {
             progressCallback.accept("Boss账号已被限制访问（403），本次任务立即停止，请勿重启重试", 0, 0);
         }
         throw new IllegalStateException("Boss账号级封禁（403），立即停止：" + shortUrl);
+    }
+
+    /**
+     * 从 403 拦截页读取站点给出的解封时刻。
+     *
+     * <p>页面原文形如：</p>
+     * <pre>您的账户存在异常行为，已暂时被限制访问！
+     * 将于 2026-12-01 16:59 恢复正常</pre>
+     *
+     * <p>用宽松正则匹配（全角/半角冒号、多余空格都容错），解析失败一律返回 0，
+     * 由调用方回落到默认冷却时长 —— 宁可多等，不能因为页面改版就把冷却写没了。</p>
+     *
+     * @return 解封时刻的 epoch 毫秒；解析不到返回 0
+     */
+    private long parseRestoreTimeFromBlockPage() {
+        try {
+            if (page == null) {
+                return 0L;
+            }
+            String text = page.locator("body").innerText();
+            if (text == null || text.isEmpty()) {
+                return 0L;
+            }
+            Matcher m = Pattern.compile(
+                    "将于\\s*(\\d{4})-(\\d{1,2})-(\\d{1,2})\\s+(\\d{1,2})[:：](\\d{2})\\s*恢复")
+                    .matcher(text);
+            if (!m.find()) {
+                return 0L;
+            }
+            LocalDateTime until = LocalDateTime.of(
+                    Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3)),
+                    Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)));
+            long epochMs = until.atZone(ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+            // 站点给的时间应当在未来；若明显是过去（页面残留/时区错乱），不采信
+            return epochMs > System.currentTimeMillis() ? epochMs : 0L;
+        } catch (Exception e) {
+            log.debug("解析 403 页面解封时间失败（回落默认冷却）：{}", e.getMessage());
+            return 0L;
+        }
     }
 
     /**
