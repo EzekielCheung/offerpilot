@@ -1,20 +1,18 @@
 package com.offerpilot.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.offerpilot.application.service.SseEmitterRegistry;
 import com.offerpilot.worker.manager.PlaywrightManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.catalina.connector.ClientAbortException;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 登录状态推送控制器。
@@ -32,33 +30,15 @@ public class JobController {
 
     private final PlaywrightManager playwrightManager;
 
-    /** 登录状态 SSE 连接池 */
-    private final List<SseEmitter> loginStatusEmitters = new CopyOnWriteArrayList<>();
+    /** 登录状态 SSE 连接池：断连判定与心跳由公共组件负责 */
+    private final SseEmitterRegistry loginStatusEmitters = new SseEmitterRegistry("login-status");
 
     /** SSE - 登录状态变化推送（三平台共用） */
     @GetMapping(value = "/jobs/login-status/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamLoginStatus() {
-        SseEmitter emitter = new SseEmitter(0L); // 0 = 永不超时
-        loginStatusEmitters.add(emitter);
+        SseEmitter emitter = loginStatusEmitters.create();
 
         playwrightManager.addLoginStatusListener(this::sendLoginStatusChange);
-
-        emitter.onCompletion(() -> {
-            // 这是长连接的正常断开，页面每刷新一次就打一条 INFO 纯属噪音，
-            // 会把控制台里真正有用的投递日志挤掉。降级到 debug。
-            log.debug("登录状态SSE连接已完成");
-            loginStatusEmitters.remove(emitter);
-        });
-
-        emitter.onTimeout(() -> {
-            log.debug("登录状态SSE连接超时");
-            loginStatusEmitters.remove(emitter);
-        });
-
-        emitter.onError(e -> {
-            log.error("登录状态SSE连接错误", e);
-            loginStatusEmitters.remove(emitter);
-        });
 
         try {
             boolean bossLoggedIn = playwrightManager.isLoggedIn("boss");
@@ -81,53 +61,20 @@ public class JobController {
     }
 
     private void sendLoginStatusChange(PlaywrightManager.LoginStatusChange change) {
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
-        for (SseEmitter emitter : loginStatusEmitters) {
-            try {
-                emitter.send(SseEmitter.event()
-                        .name("login-status")
-                        .data(objectMapper.writeValueAsString(Map.of(
-                                "platform", change.platform(),
-                                "isLoggedIn", change.isLoggedIn(),
-                                "timestamp", change.timestamp()
-                        ))));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("登录状态 SSE 客户端已断开，移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送登录状态消息失败", e);
-                }
-                deadEmitters.add(emitter);
-            }
+        try {
+            String json = objectMapper.writeValueAsString(Map.of(
+                    "platform", change.platform(),
+                    "isLoggedIn", change.isLoggedIn(),
+                    "timestamp", change.timestamp()));
+            loginStatusEmitters.broadcast("login-status", json);
+        } catch (Exception e) {
+            log.error("序列化登录状态消息失败", e);
         }
-        loginStatusEmitters.removeAll(deadEmitters);
     }
 
     /** 心跳 - 登录状态 SSE */
     @Scheduled(fixedRate = 30000)
     public void heartbeatLoginStatus() {
-        if (loginStatusEmitters.isEmpty()) return;
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
-        for (SseEmitter emitter : loginStatusEmitters) {
-            try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("登录状态 SSE 客户端已断开（心跳），移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送登录状态心跳失败", e);
-                }
-                deadEmitters.add(emitter);
-            }
-        }
-        loginStatusEmitters.removeAll(deadEmitters);
+        loginStatusEmitters.heartbeat();
     }
 }

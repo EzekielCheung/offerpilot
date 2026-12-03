@@ -1,38 +1,34 @@
 package com.offerpilot.worker.service;
 
-import com.offerpilot.application.service.ConfigService;
+import com.offerpilot.application.service.PlatformStateStore;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 任务运行状态持久化。
+ * 任务运行状态持久化（公共 API 稳定，内部改走结构化表）。
  *
  * <p><b>要解决的问题：</b>各平台 service 的 {@code isRunning} 是纯内存的
  * {@code volatile boolean}，进程一重启必然归 false。而前端按钮是按
- * {@code /status} 返回的 isRunning 渲染的——于是"停掉服务再起来"、
- * "改完配置重启"这些操作之后，按钮会无声地变回「开始投递」，
- * 用户完全不知道上次任务是正常跑完、被风控中断、还是被进程重启打断。
- * 实测 2026-11-26 一天里进程重启了 7 次，这种"按钮自己变回来"的感受主要来自这里。</p>
+ * {@code /status} 返回的 isRunning 渲染的——"停掉服务再起来"之后按钮会无声变回
+ * 「开始投递」，用户不知道上次是正常跑完、被风控中断、还是被进程重启打断。</p>
  *
- * <p><b>做法：</b>把每个平台最近一次运行的状态写进 config 表（键 {@code TASK_STATE_<platform>}），
- * 应用启动时若发现上次停在 {@code running}，说明是进程异常退出打断的，
- * 改写为 {@code interrupted} 并保留时间戳。前端读 {@code /status} 时就能拿到
- * "上次任务是 X 点被中断的"，而不是干巴巴一个"未运行"。</p>
+ * <p><b>做法：</b>把每个平台最近一次运行的状态落进 {@code platform_run_state} 表
+ * （2026-12-03 从通用 config 表的管道字符串迁来，字段独立、reason 不再转义）。
+ * 应用启动时若发现上次停在 {@code running}，改判为 {@code interrupted} 并保留时间戳。</p>
  *
- * <p>存的是 config 表而不是新建表：这个仓库的建表脚本是 {@code sql.init.mode=never}
- * （库文件带表结构、不自动迁移），新增表在老库上会直接不存在；
- * config 表本身支持 upsert，零迁移成本。</p>
+ * <p>本类保留全部原有公共方法签名与 {@link RunState} 结构，调用方零改动。</p>
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class TaskStateStore {
 
-    private final ConfigService configService;
+    private final PlatformStateStore store;
 
     /** 状态：正在运行 */
     public static final String STATE_RUNNING = "running";
@@ -43,18 +39,12 @@ public class TaskStateStore {
     /** 状态：被进程重启等异常方式打断 */
     public static final String STATE_INTERRUPTED = "interrupted";
 
-    private static final String KEY_PREFIX = "TASK_STATE_";
-    /** 已知平台，启动自检时逐个扫一遍 */
     private static final String[] PLATFORMS = {"boss", "liepin", "zhilian"};
 
     /** 各平台本次运行是否已被启动自检标记为"上次是中断"（每个进程只提示一次） */
-    private final Map<String, Boolean> interruptedNotified = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Boolean> interruptedNotified = new ConcurrentHashMap<>();
 
-    /**
-     * 启动自检：把上次残留的 {@code running} 改判为 {@code interrupted}。
-     * <p>能在 {@code @PostConstruct} 里做，是因为前端轮询 {@code /status} 之前
-     * 一定先经过了这里，不会出现"先报 running 再改口"的闪动。</p>
-     */
+    /** 启动自检：把上次残留的 running 改判为 interrupted */
     @PostConstruct
     public void recoverStaleRunningState() {
         for (String platform : PLATFORMS) {
@@ -68,7 +58,6 @@ public class TaskStateStore {
                         "上次任务被进程重启打断");
                 interruptedNotified.put(platform, Boolean.TRUE);
             } catch (Exception e) {
-                // 启动自检失败绝不能影响应用启动
                 log.debug("[{}] 启动自检读取任务状态失败：{}", platform, e.getMessage());
             }
         }
@@ -84,38 +73,23 @@ public class TaskStateStore {
         }
     }
 
-    /** 任务结束：标记 finished 并记录收尾原因（截断，避免 config_value 过长） */
+    /** 任务结束：标记 finished 并记录收尾原因 */
     public void markFinished(String platform, String reason) {
         markFinished(platform, STATE_FINISHED, reason);
     }
 
-    /**
-     * 任务结束，并显式指定收尾状态。
-     *
-     * <p><b>为什么要区分（2026-11-28）：</b>以前"自然跑完"和"用户点停止"都落成
-     * {@code finished}，前端只看到 {@code isRunning=false}，一律渲染成「开始投递」。
-     * 猎聘池子小、一轮 6 分钟就跑完，按钮每 6 分钟翻一次绿，
-     * 用户完全分不清是"跑完了"还是"被停了"——这正是"经常停止投递"这个观感的来源。
-     * 现在把 {@link #STATE_STOPPED} 单独记下来，前端就能显示第三种状态。</p>
-     */
+    /** 任务结束，并显式指定收尾状态（区分自然跑完 / 手动停止） */
     public void markFinished(String platform, String state, String reason) {
         try {
             RunState st = read(platform);
             long startedAt = st != null && st.startedAt > 0 ? st.startedAt : System.currentTimeMillis();
-            String r = reason == null ? "" : reason;
-            if (r.length() > 120) {
-                r = r.substring(0, 120);
-            }
-            write(platform, state, startedAt, System.currentTimeMillis(), r);
+            write(platform, state, startedAt, System.currentTimeMillis(), reason);
         } catch (Exception e) {
             log.debug("[{}] 写入结束状态失败：{}", platform, e.getMessage());
         }
     }
 
-    /**
-     * 本次进程启动后，该平台的上次运行是否属于"被打断"。
-     * <p>只返回一次 true（读取后即消费），避免前端每 5 秒轮询都弹一次提示。</p>
-     */
+    /** 本次进程启动后，该平台的上次运行是否属于"被打断"（读取后即消费，只返回一次 true） */
     public boolean consumeInterruptedFlag(String platform) {
         return Boolean.TRUE.equals(interruptedNotified.remove(platform));
     }
@@ -129,36 +103,26 @@ public class TaskStateStore {
         }
     }
 
-    // ===== 内部：<state>|<startedAt>|<finishedAt>|<reason> 的简单序列化 =====
+    // ===== 内部：委托结构化存储 =====
 
     private void write(String platform, String state, long startedAt, long finishedAt, String reason) {
-        String value = state + "|" + startedAt + "|" + finishedAt + "|" + (reason == null ? "" : reason);
-        configService.updateConfig(KEY_PREFIX + platform, value);
+        store.saveRunState(platform, state, startedAt, finishedAt, reason);
     }
 
     private RunState read(String platform) {
-        var entity = configService.getConfigByKey(KEY_PREFIX + platform);
-        if (entity == null || entity.getConfigValue() == null || entity.getConfigValue().isBlank()) {
+        PlatformStateStore.RunState src = store.readRunState(platform);
+        if (src == null) {
             return null;
         }
-        String[] parts = entity.getConfigValue().split("\\|", 4);
         RunState st = new RunState();
-        st.state = parts.length > 0 ? parts[0] : "";
-        st.startedAt = parts.length > 1 ? parseLong(parts[1]) : 0L;
-        st.finishedAt = parts.length > 2 ? parseLong(parts[2]) : 0L;
-        st.reason = parts.length > 3 ? parts[3] : "";
+        st.state = src.state;
+        st.startedAt = src.startedAt;
+        st.finishedAt = src.finishedAt;
+        st.reason = src.reason;
         return st;
     }
 
-    private static long parseLong(String s) {
-        try {
-            return Long.parseLong(s.trim());
-        } catch (Exception e) {
-            return 0L;
-        }
-    }
-
-    /** 一次运行的快照 */
+    /** 一次运行的快照（保持原有结构） */
     public static class RunState {
         public String state;
         public long startedAt;

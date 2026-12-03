@@ -105,7 +105,10 @@ public class Liepin {
     @Autowired
     private PlaywrightManager playwrightManager;
     /** 统一风控：岗位间隔、单次上限、验证页识别、失败退避 */
-    private final RiskGuard riskGuard = new RiskGuard("liepin", "猎聘");
+    private RiskGuard riskGuard = new RiskGuard("liepin", "猎聘");
+    /** 风控参数配置：每轮 prepare 时按最新 config 表重建 riskGuard */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.offerpilot.worker.utils.RiskConfig riskConfig;
 
     /**
      * 账号级封禁（403 / 访问受限）状态。
@@ -254,6 +257,10 @@ public class Liepin {
      */
 
     public void prepare() {
+        // 每轮用 config 表最新值重建风控参数，下一轮自动生效
+        if (riskConfig != null) {
+            riskGuard = new RiskGuard("liepin", "猎聘", riskConfig.snapshot());
+        }
         this.startDate = new Date();
         this.resultList.clear();
         // 复位扫描计数：Liepin 是单例 Bean，不清零会累加上一轮的数字

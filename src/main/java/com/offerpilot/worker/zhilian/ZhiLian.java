@@ -246,7 +246,10 @@ public class ZhiLian {
     /** 心跳打点：让卡死看门狗能区分"页面慢"和"线程卡死" */
     private final PlaywrightManager playwrightManager;
     /** 统一风控：岗位间隔、单次上限、验证页识别、失败退避 */
-    private final RiskGuard riskGuard = new RiskGuard("zhilian", "智联招聘");
+    private RiskGuard riskGuard = new RiskGuard("zhilian", "智联招聘");
+    /** 风控参数配置：每轮 prepare 时按最新 config 表重建 riskGuard */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.offerpilot.worker.utils.RiskConfig riskConfig;
 
     /**
      * 账号级封禁（403 / 访问受限）状态。
@@ -351,6 +354,10 @@ public class ZhiLian {
      * 准备工作：加载配置、初始化数据
      */
     public void prepare() {
+        // 每轮用 config 表最新值重建风控参数，下一轮自动生效
+        if (riskConfig != null) {
+            riskGuard = new RiskGuard("zhilian", "智联招聘", riskConfig.snapshot());
+        }
         log.info("智联招聘准备工作开始...");
         resultList.clear();
         isLimit = false;

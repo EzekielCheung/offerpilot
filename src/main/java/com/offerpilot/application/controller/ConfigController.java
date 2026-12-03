@@ -48,6 +48,22 @@ public class ConfigController {
     }
 
     /**
+     * 查看风控参数当前值（含代码默认值兜底）。
+     * 修改走通用的 PUT /api/config 即可，下一轮投递自动生效。
+     */
+    @Autowired
+    private com.offerpilot.worker.utils.RiskConfig riskConfig;
+
+    @GetMapping("/risk")
+    public ResponseEntity<Map<String, Object>> getRiskConfig() {
+        Map<String, Object> response = new HashMap<>();
+        response.put("success", true);
+        response.put("data", riskConfig.currentValues());
+        response.put("message", "下一轮投递自动生效；修改用 PUT /api/config");
+        return ResponseEntity.ok(response);
+    }
+
+    /**
      * 根据配置键获取单个配置
      * @param key 配置键
      * @return 配置值

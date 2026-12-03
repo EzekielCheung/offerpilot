@@ -73,7 +73,10 @@ public class Boss {
     /** 心跳打点：让卡死看门狗能区分"页面慢"和"线程卡死" */
     private final PlaywrightManager playwrightManager;
     /** 统一风控：单次上限、失败退避（岗位间隔沿用下面的 wait_time 随机停顿） */
-    private final RiskGuard riskGuard = new RiskGuard("boss", "Boss直聘");
+    private RiskGuard riskGuard = new RiskGuard("boss", "Boss直聘");
+    /** 风控参数配置：每轮 prepare 时按最新 config 表重建 riskGuard，实现热更新 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.offerpilot.worker.utils.RiskConfig riskConfig;
     /**
      * 安全验证没通过（超时/无人处理）时置位，让整轮任务停下来。
      * <p>以前是"跳过当前关键词继续下一个"，结果一路换关键词反复撞验证页，
@@ -334,6 +337,11 @@ public class Boss {
     // 通过 Lombok @RequiredArgsConstructor 使用构造器注入 bossService 与 playwrightManager
 
     public void prepare() {
+        // 每轮用 config 表最新值重建风控参数：下一轮自动热更新，
+        // 正在跑的这一轮不中途变节奏（避开"投一半规则变了"的排查噩梦）
+        if (riskConfig != null) {
+            riskGuard = new RiskGuard("boss", "Boss直聘", riskConfig.snapshot());
+        }
         // 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         riskGuard.setHeartbeat(() -> {
             if (playwrightManager != null) {

@@ -1,6 +1,7 @@
 package com.offerpilot.worker.service;
 
 import com.offerpilot.application.service.ConfigService;
+import com.offerpilot.application.service.PlatformStateStore;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -63,6 +64,8 @@ public class StartCooldown {
     private static final String BAN_KEY_PREFIX = "BAN_COOLDOWN_";
 
     private final ConfigService configService;
+    /** 封禁冷却改走结构化表（2026-12-03），configService 仅保留给兼容读取 */
+    private final PlatformStateStore platformStateStore;
 
     private final Map<String, Long> lastStartAt = new ConcurrentHashMap<>();
     /** 上次任务结束时间（收尾时写入），用于拦"刚结束就重启" */
@@ -198,14 +201,9 @@ public class StartCooldown {
     public void markBanned(String platform, long durationMs, String reason) {
         long ms = durationMs > 0 ? durationMs : BAN_COOLDOWN_MILLIS;
         long until = System.currentTimeMillis() + ms;
-        String value = until + "|" + (reason == null ? "" : reason.replace("|", "/"));
-        try {
-            configService.updateConfig(BAN_KEY_PREFIX + platform, value);
-            log.warn("[{}] 已记录封禁冷却：{} 小时后解除（原因：{}）",
-                    platform, ms / 3_600_000L, reason);
-        } catch (Exception e) {
-            log.error("[{}] 写入封禁冷却失败（本次仍会在内存里生效）：{}", platform, e.getMessage());
-        }
+        platformStateStore.saveBan(platform, until, reason);
+        log.warn("[{}] 已记录封禁冷却：{} 小时后解除（原因：{}）",
+                platform, ms / 3_600_000L, reason);
         // 内存兜底：即使写库失败，本次进程内也要拦住
         banUntil.put(platform, until);
     }
@@ -220,17 +218,15 @@ public class StartCooldown {
             }
             banUntil.remove(platform);
         }
-        // 内存没有就查库：覆盖"上次进程写了封禁、这次重启进来"的情况
+        // 内存没有就查结构化表：覆盖"上次进程写了封禁、这次重启进来"的情况
         try {
-            var entity = configService.getConfigByKey(BAN_KEY_PREFIX + platform);
-            if (entity == null || entity.getConfigValue() == null || entity.getConfigValue().isBlank()) {
+            PlatformStateStore.BanState st = platformStateStore.readBan(platform);
+            if (st == null || st.untilTs <= 0) {
                 return 0L;
             }
-            String[] parts = entity.getConfigValue().split("\\|", 2);
-            long until = Long.parseLong(parts[0].trim());
-            long remain = until - System.currentTimeMillis();
+            long remain = st.untilTs - System.currentTimeMillis();
             if (remain > 0) {
-                banUntil.put(platform, until);
+                banUntil.put(platform, st.untilTs);
                 return remain;
             }
             return 0L;
@@ -243,12 +239,8 @@ public class StartCooldown {
     /** 当前封禁冷却的原因（没有则返回 null），仅用于界面提示 */
     public String banReason(String platform) {
         try {
-            var entity = configService.getConfigByKey(BAN_KEY_PREFIX + platform);
-            if (entity == null || entity.getConfigValue() == null || entity.getConfigValue().isBlank()) {
-                return null;
-            }
-            String[] parts = entity.getConfigValue().split("\\|", 2);
-            return parts.length > 1 ? parts[1] : "";
+            PlatformStateStore.BanState st = platformStateStore.readBan(platform);
+            return st == null ? null : st.reason;
         } catch (Exception e) {
             return null;
         }
@@ -257,12 +249,8 @@ public class StartCooldown {
     /** 手动解除封禁冷却（用户确认站点已经恢复时可调） */
     public void clearBan(String platform) {
         banUntil.remove(platform);
-        try {
-            configService.updateConfig(BAN_KEY_PREFIX + platform, "");
-            log.info("[{}] 封禁冷却已手动解除", platform);
-        } catch (Exception e) {
-            log.debug("[{}] 清除封禁冷却失败：{}", platform, e.getMessage());
-        }
+        platformStateStore.clearBan(platform);
+        log.info("[{}] 封禁冷却已手动解除", platform);
     }
 
     /**

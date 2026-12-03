@@ -5,6 +5,7 @@ import com.microsoft.playwright.Page;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -76,6 +77,17 @@ public class RiskGuard {
     public static final long BATCH_REST_MIN_MS = 12 * 60 * 1000L;
     /** 一批投满后的休整上限 */
     public static final long BATCH_REST_MAX_MS = 20 * 60 * 1000L;
+
+    /** Boss 专属岗位间隔下限（strict 档默认值，可被 RISK_STRICT_JOB_WAIT_MIN_MS 覆盖） */
+    public static final long STRICT_JOB_WAIT_MIN_MS = 20_000L;
+    /** Boss 专属岗位间隔上限 */
+    public static final long STRICT_JOB_WAIT_MAX_MS = 40_000L;
+    /** Boss 专属批大小默认值 */
+    public static final int STRICT_BATCH_SIZE = 8;
+    /** Boss 专属扫描节流下限默认值 */
+    public static final long STRICT_SCAN_WAIT_MIN_MS = 8_000L;
+    /** Boss 专属扫描节流上限默认值 */
+    public static final long STRICT_SCAN_WAIT_MAX_MS = 12_000L;
 
     /** 连续失败多少次触发退避 */
     public static final int FAIL_BACKOFF_THRESHOLD = 5;
@@ -153,18 +165,56 @@ public class RiskGuard {
     private final long scanWaitMinMs;
     private final long scanWaitMaxMs;
 
+    /** 实例值：岗位间 / 翻页 / 换词 / 休整 / 失败退避，均可在 config 表热更新 */
+    private final long jobWaitMin;
+    private final long jobWaitMax;
+    private final long pageWaitMin;
+    private final long pageWaitMax;
+    private final long keywordWaitMin;
+    private final long keywordWaitMax;
+    private final long batchRestMin;
+    private final long batchRestMax;
+    private final int failBackoffThreshold;
+    private final long failBackoffMs;
+
+    /** 兼容旧签名：不传配置时全部用代码默认值 */
     public RiskGuard(String platform, String platformName) {
+        this(platform, platformName, Map.of());
+    }
+
+    /**
+     * 带配置快照的构造。worker 是 prototype，每轮 new 一次 RiskGuard 时传入
+     * {@link RiskConfig#snapshot()}，于是参数改动在下一轮自动生效。
+     */
+    public RiskGuard(String platform, String platformName, Map<String, String> cfg) {
         this.platform = platform;
         this.platformName = platformName;
+
+        this.jobWaitMin = RiskConfig.longFrom(cfg, RiskConfig.KEY_JOB_WAIT_MIN, JOB_WAIT_MIN_MS);
+        this.jobWaitMax = RiskConfig.longFrom(cfg, RiskConfig.KEY_JOB_WAIT_MAX, JOB_WAIT_MAX_MS);
+        this.pageWaitMin = RiskConfig.longFrom(cfg, RiskConfig.KEY_PAGE_WAIT_MIN, PAGE_WAIT_MIN_MS);
+        this.pageWaitMax = RiskConfig.longFrom(cfg, RiskConfig.KEY_PAGE_WAIT_MAX, PAGE_WAIT_MAX_MS);
+        this.keywordWaitMin = RiskConfig.longFrom(cfg, RiskConfig.KEY_KEYWORD_WAIT_MIN, KEYWORD_WAIT_MIN_MS);
+        this.keywordWaitMax = RiskConfig.longFrom(cfg, RiskConfig.KEY_KEYWORD_WAIT_MAX, KEYWORD_WAIT_MAX_MS);
+        this.batchRestMin = RiskConfig.longFrom(cfg, RiskConfig.KEY_BATCH_REST_MIN, BATCH_REST_MIN_MS);
+        this.batchRestMax = RiskConfig.longFrom(cfg, RiskConfig.KEY_BATCH_REST_MAX, BATCH_REST_MAX_MS);
+        this.failBackoffThreshold = RiskConfig.intFrom(cfg, RiskConfig.KEY_FAIL_THRESHOLD, FAIL_BACKOFF_THRESHOLD);
+        this.failBackoffMs = RiskConfig.longFrom(cfg, RiskConfig.KEY_FAIL_BACKOFF_MS, FAIL_BACKOFF_MS);
 
         // Boss 是三个平台里唯一反复被封的：账号风险分一旦累积，
         // 稍微快一点就越线，所以单独降速降量。
         // 20-40 秒/岗位 = 一小时最多 180 个，实际远低于此；
         // 批大小 8 = 连投 8 个就长休一次，避免"连续点击不喘气"这个风控特征。
         boolean strict = "boss".equals(platform);
-        this.jobWaitMinMs = strict ? 20_000L : JOB_WAIT_MIN_MS;
-        this.jobWaitMaxMs = strict ? 40_000L : JOB_WAIT_MAX_MS;
-        this.batchSize = strict ? 8 : BATCH_SIZE;
+        this.jobWaitMinMs = strict
+                ? RiskConfig.longFrom(cfg, RiskConfig.KEY_STRICT_JOB_MIN, STRICT_JOB_WAIT_MIN_MS)
+                : this.jobWaitMin;
+        this.jobWaitMaxMs = strict
+                ? RiskConfig.longFrom(cfg, RiskConfig.KEY_STRICT_JOB_MAX, STRICT_JOB_WAIT_MAX_MS)
+                : this.jobWaitMax;
+        this.batchSize = strict
+                ? RiskConfig.intFrom(cfg, RiskConfig.KEY_STRICT_BATCH_SIZE, STRICT_BATCH_SIZE)
+                : RiskConfig.intFrom(cfg, RiskConfig.KEY_BATCH_SIZE, BATCH_SIZE);
         // 只有 Boss 需要"扫描节流"：它封禁前那 21 秒扫 20 个的节奏太像脚本。
         // 猎聘/智联的列表接口没这么敏感，加停顿只会拖慢它们。
         //
@@ -175,8 +225,10 @@ public class RiskGuard {
         // 平均间隔只从 1.0 秒变成 1.15 秒 —— 等于没做。
         // 现在每个岗位 1 秒处理 + 约 10 秒停顿 ≈ 11 秒/岗位 ≈ 每小时 300 个，
         // 相比 772 个/小时降了约 60%，才勉强接近"人在翻列表"的密度。
-        this.scanWaitMinMs = strict ? 8_000L : 0L;
-        this.scanWaitMaxMs = strict ? 12_000L : 0L;
+        this.scanWaitMinMs = strict
+                ? RiskConfig.longFrom(cfg, RiskConfig.KEY_SCAN_MIN, STRICT_SCAN_WAIT_MIN_MS) : 0L;
+        this.scanWaitMaxMs = strict
+                ? RiskConfig.longFrom(cfg, RiskConfig.KEY_SCAN_MAX, STRICT_SCAN_WAIT_MAX_MS) : 0L;
     }
 
     /** 设置心跳回调（各平台传入自己的 playwrightManager.heartbeat） */
@@ -232,7 +284,7 @@ public class RiskGuard {
      */
     public boolean canDeliver() {
         if (delivered >= batchSize) {
-            long restMs = randomBetween(BATCH_REST_MIN_MS, BATCH_REST_MAX_MS);
+            long restMs = randomBetween(batchRestMin, batchRestMax);
             log.info("[{}] 已投递 {} 个，进入批次休整 {} 秒（不结束任务，休整后自动继续）",
                     platform, delivered, restMs / 1000);
             // 休整期间必须响应停止指令：否则用户点了停止，还要等十几分钟才真正停下
@@ -261,10 +313,10 @@ public class RiskGuard {
      */
     public void onFailure(BooleanSupplier shouldStop) {
         consecutiveFailures++;
-        if (consecutiveFailures >= FAIL_BACKOFF_THRESHOLD) {
+        if (consecutiveFailures >= failBackoffThreshold) {
             log.warn("[{}] 连续 {} 次投递失败，判定可能已被限流，退避 {} 秒",
-                    platform, consecutiveFailures, FAIL_BACKOFF_MS / 1000);
-            sleepInterruptible(FAIL_BACKOFF_MS, shouldStop);
+                    platform, consecutiveFailures, failBackoffMs / 1000);
+            sleepInterruptible(failBackoffMs, shouldStop);
             consecutiveFailures = 0;
         }
     }
@@ -293,7 +345,7 @@ public class RiskGuard {
 
     /** 翻页 / 滚动加载之间的随机停顿 */
     public void pauseBetweenPages(BooleanSupplier shouldStop) {
-        sleepInterruptible(randomBetween(PAGE_WAIT_MIN_MS, PAGE_WAIT_MAX_MS), shouldStop);
+        sleepInterruptible(randomBetween(pageWaitMin, pageWaitMax), shouldStop);
     }
 
     /**
@@ -301,7 +353,7 @@ public class RiskGuard {
      * <p>注意是"换个关键词就停"，不是"翻一页就停"—— 后者在每词只取 1 页时根本执行不到。</p>
      */
     public void pauseBetweenKeywords(BooleanSupplier shouldStop) {
-        sleepInterruptible(randomBetween(KEYWORD_WAIT_MIN_MS, KEYWORD_WAIT_MAX_MS), shouldStop);
+        sleepInterruptible(randomBetween(keywordWaitMin, keywordWaitMax), shouldStop);
     }
 
     private static long randomBetween(long minMs, long maxMs) {

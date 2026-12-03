@@ -8,20 +8,16 @@ import com.offerpilot.worker.service.BossJobService;
 import com.offerpilot.worker.service.LiveActivityStore;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.catalina.connector.ClientAbortException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Boss 平台控制器（单平台合并版）：进度 SSE 与任务接口
@@ -39,29 +35,17 @@ public class BossController {
     private final CookieService cookieService;
     private final LiveActivityStore liveActivityStore;
 
-    private final List<SseEmitter> bossProgressEmitters = new CopyOnWriteArrayList<>();
+    /** 进度推送连接池：断连判定与心跳由公共组件负责 */
+    private final com.offerpilot.application.service.SseEmitterRegistry progressEmitters =
+            new com.offerpilot.application.service.SseEmitterRegistry("boss-progress");
 
     /** SSE - Boss投递任务进度推送 */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamBossProgress() {
-        SseEmitter emitter = new SseEmitter(0L); // 永不超时
-        bossProgressEmitters.add(emitter);
-
-        emitter.onCompletion(() -> {
-            log.info("Boss进度SSE连接已完成");
-            bossProgressEmitters.remove(emitter);
-        });
-        emitter.onTimeout(() -> {
-            log.info("Boss进度SSE连接超时");
-            bossProgressEmitters.remove(emitter);
-        });
-        emitter.onError(e -> {
-            log.error("Boss进度SSE连接错误", e);
-            bossProgressEmitters.remove(emitter);
-        });
-
+        SseEmitter emitter = progressEmitters.create();
         try {
-            emitter.send(SseEmitter.event().name("connected").data(Map.of("message", "已连接到Boss投递进度推送")));
+            emitter.send(SseEmitter.event().name("connected")
+                    .data(Map.of("message", "已连接到Boss投递进度推送")));
         } catch (IOException e) {
             log.error("发送SSE连接消息失败", e);
         }
@@ -280,47 +264,16 @@ public class BossController {
     private void sendBossProgress(JobProgressMessage message) {
         // 仪表盘的「当前状态」框跟着最新一条进度走，和 SSE 用的是同一份消息
         liveActivityStore.record(message);
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
-        for (SseEmitter emitter : bossProgressEmitters) {
-            try {
-                emitter.send(SseEmitter.event().name("progress").data(objectMapper.writeValueAsString(message)));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("Boss进度 SSE 客户端已断开，移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送Boss进度消息失败", e);
-                }
-                deadEmitters.add(emitter);
-            }
+        try {
+            progressEmitters.broadcast("progress", objectMapper.writeValueAsString(message));
+        } catch (Exception e) {
+            log.error("序列化Boss进度消息失败", e);
         }
-        bossProgressEmitters.removeAll(deadEmitters);
     }
 
     /** 心跳 - Boss进度 SSE */
     @Scheduled(fixedRate = 30000)
     public void heartbeatBossProgress() {
-        if (bossProgressEmitters.isEmpty()) return;
-        List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
-        for (SseEmitter emitter : bossProgressEmitters) {
-            try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("Boss进度 SSE 客户端已断开（心跳），移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送Boss进度心跳失败", e);
-                }
-                deadEmitters.add(emitter);
-            }
-        }
-        bossProgressEmitters.removeAll(deadEmitters);
+        progressEmitters.heartbeat();
     }
 }
