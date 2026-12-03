@@ -3,6 +3,7 @@
 import "./globals.css";
 import TopNav from "./components/TopNav";
 import ContentArea from "./components/ContentArea";
+import DeliveryOverview from "./components/DeliveryOverview";
 import { ThemeProvider } from "next-themes";
 
 export default function RootLayout({
@@ -26,6 +27,7 @@ export default function RootLayout({
           <div className="min-h-screen flex flex-col">
             <TopNav />
             <ContentArea>
+              <DeliveryOverview />
               {children}
             </ContentArea>
           </div>
