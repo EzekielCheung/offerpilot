@@ -7,6 +7,7 @@ import com.offerpilot.application.service.CookieService;
 import com.offerpilot.application.service.LiepinService;
 import com.offerpilot.worker.manager.PlaywrightManager;
 import com.offerpilot.worker.service.LiepinJobService;
+import com.offerpilot.worker.service.LiveActivityStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,6 +40,9 @@ public class LiepinController {
 
     @Autowired
     private LiepinService liepinService;
+
+    @Autowired
+    private LiveActivityStore liveActivityStore;
 
     /**
      * 检查登录状态
@@ -114,6 +118,7 @@ public class LiepinController {
             // 异步启动新任务
             CompletableFuture.runAsync(() -> {
                 liepinJobService.executeDelivery(progressMessage -> {
+                    liveActivityStore.record(progressMessage);
                     log.info("[{}] {}", progressMessage.getPlatform(), progressMessage.getMessage());
                 });
             });

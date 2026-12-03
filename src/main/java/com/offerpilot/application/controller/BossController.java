@@ -5,6 +5,7 @@ import com.offerpilot.application.service.CookieService;
 import com.offerpilot.worker.dto.JobProgressMessage;
 import com.offerpilot.worker.manager.PlaywrightManager;
 import com.offerpilot.worker.service.BossJobService;
+import com.offerpilot.worker.service.LiveActivityStore;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.catalina.connector.ClientAbortException;
@@ -36,6 +37,7 @@ public class BossController {
     private final BossJobService bossJobService;
     private final PlaywrightManager playwrightManager;
     private final CookieService cookieService;
+    private final LiveActivityStore liveActivityStore;
 
     private final List<SseEmitter> bossProgressEmitters = new CopyOnWriteArrayList<>();
 
@@ -250,6 +252,8 @@ public class BossController {
     }
 
     private void sendBossProgress(JobProgressMessage message) {
+        // 仪表盘的「当前状态」框跟着最新一条进度走，和 SSE 用的是同一份消息
+        liveActivityStore.record(message);
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : bossProgressEmitters) {
             try {

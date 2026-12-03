@@ -6,6 +6,7 @@ import com.offerpilot.application.service.CookieService;
 import com.offerpilot.application.service.ZhilianService;
 import com.offerpilot.worker.manager.PlaywrightManager;
 import com.offerpilot.worker.service.ZhilianJobService;
+import com.offerpilot.worker.service.LiveActivityStore;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
@@ -38,6 +39,9 @@ public class ZhilianController {
 
     @Autowired
     private ZhilianJobService zhilianJobService;
+
+    @Autowired
+    private LiveActivityStore liveActivityStore;
 
     // ==================== 配置管理相关接口 ====================
 
@@ -251,6 +255,7 @@ public class ZhilianController {
             // 异步启动新任务
             CompletableFuture.runAsync(() -> {
                 zhilianJobService.executeDelivery(progressMessage -> {
+                    liveActivityStore.record(progressMessage);
                     log.info("[{}] {}", progressMessage.getPlatform(), progressMessage.getMessage());
                 });
             });
