@@ -5,6 +5,8 @@ import com.offerpilot.application.service.ZhilianService;
 import com.offerpilot.application.service.BlacklistService;
 import com.offerpilot.worker.service.RejectPhrases;
 import com.offerpilot.worker.manager.PlaywrightManager;
+import com.offerpilot.worker.utils.AccountBlockGuard;
+import com.offerpilot.worker.utils.AccountBlockedException;
 import com.offerpilot.worker.utils.Job;
 import com.offerpilot.worker.utils.RiskGuard;
 import com.offerpilot.worker.utils.JobRelevance;
@@ -238,6 +240,86 @@ public class ZhiLian {
     /** 统一风控：岗位间隔、单次上限、验证页识别、失败退避 */
     private final RiskGuard riskGuard = new RiskGuard("zhilian", "智联招聘");
 
+    /**
+     * 账号级封禁（403 / 访问受限）状态。
+     *
+     * <p><b>为什么补这一套（2026-12-03）：</b>智联原来只认「验证页」，
+     * 撞上账号级拦截时表现为「列表没渲染出来 → 记一条 warn → 换关键词继续」，
+     * 而账号此刻正被站点拒绝，每多发一条请求都是在加深标记。
+     * 判定和解封时间解析统一走 {@link AccountBlockGuard}。</p>
+     *
+     * <p>只在本轮内有效：{@link #prepare()} 复位，service 在轮结束后读它还原因，
+     * 真正的冷却由 {@code StartCooldown.markBanned} 落库（扛进程重启）。</p>
+     */
+    private volatile boolean accountBlocked = false;
+    /** 命中封禁时的页面 URL，用于日志与冷却原因 */
+    private volatile String accountBlockedUrl = "";
+    /** 站点在拦截页上给出的解封时刻（epoch 毫秒），0 表示没解析到、回落默认冷却 */
+    private volatile long accountBlockedUntil = 0L;
+
+    /** 本次运行是否命中账号级封禁（供 JobService 决定是否记账 + 停止续跑） */
+    public boolean isAccountBlocked() {
+        return accountBlocked;
+    }
+
+    /** 命中封禁的页面 URL（未命中返回空串） */
+    public String getAccountBlockedUrl() {
+        return accountBlockedUrl;
+    }
+
+    /** 站点给出的解封时刻（epoch 毫秒），0 表示没读到 */
+    public long getAccountBlockedUntil() {
+        return accountBlockedUntil;
+    }
+
+    /**
+     * 复核当前页面是不是账号级拦截页；命中就置位并抛 {@link AccountBlockedException}。
+     *
+     * <p>抛异常而不是「返回 true 让调用方跳过」：跳过等于换关键词继续发请求，
+     * 而账号此刻是被站点拒绝的状态。异常能穿透各层的兜底 catch，
+     * 一路传到 {@link #execute()} 的最外层，那里才真正结束整轮。</p>
+     *
+     * @param scene 日志用的场景名（搜索结果页 / 岗位列表 / 投递后 …）
+     */
+    private void checkAccountBlocked(String scene) {
+        if (detectAccountBlocked(scene)) {
+            throw new AccountBlockedException("zhilian", accountBlockedUrl);
+        }
+    }
+
+    /**
+     * 只判定并置位，不抛异常。
+     *
+     * <p>给「兜底 catch」用的：页面可能在某个操作<b>进行期间</b>才被换成拦截页
+     * （典型是等岗位列表超时之后才发现是 403），此时异常本身只是一个 TimeoutError，
+     * 光看异常类型根本看不出是封禁。兜底分支里补这一次静默判定，才不会把它
+     * 当成「这个关键词没结果」跳过（2026-12-03）。</p>
+     *
+     * @return true 表示当前页面就是拦截页（并且状态已置位）
+     */
+    private boolean detectAccountBlocked(String scene) {
+        if (accountBlocked) {
+            return true;
+        }
+        if (!AccountBlockGuard.isBlockedPage("zhilian", page)) {
+            return false;
+        }
+        String url = AccountBlockGuard.safeUrl(page);
+        accountBlocked = true;
+        accountBlockedUrl = url;
+        accountBlockedUntil = AccountBlockGuard.parseRestoreTime(page);
+        log.error("[智联] 在【{}】命中账号级封禁（403），立即停止整轮，不再换关键词重试：{}",
+                scene, AccountBlockGuard.shortUrl(url));
+        if (accountBlockedUntil > 0) {
+            log.warn("[智联] 站点页面给出的解封时间：{}（冷却将按此设置，而非固定 8 小时）",
+                    java.time.LocalDateTime.ofInstant(
+                            java.time.Instant.ofEpochMilli(accountBlockedUntil),
+                            java.time.ZoneId.systemDefault()));
+        }
+        sendProgress("智联账号被限制访问（403），本次任务立即停止，请勿重启重试", null, null);
+        return true;
+    }
+
     /** 每处理多少个岗位复核一次验证页 */
     private static final int VERIFY_PROBE_INTERVAL = 5;
     private int verifyProbeCounter = 0;
@@ -266,6 +348,10 @@ public class ZhiLian {
         isLimit = false;
         localQuotaHit = false;
         quotaCheckCounter = 0;
+        // 封禁状态按轮复位：上一轮撞过 403，这里不清掉的话本轮第一个检查点就会直接抛
+        accountBlocked = false;
+        accountBlockedUrl = "";
+        accountBlockedUntil = 0L;
         // -1 = 下一轮第一次投递时重新从库里读基数（不要沿用上一轮的值）
         cachedTodayCount = -1L;
         // 去重集合的加载：本类是 prototype 作用域，每轮都是新实例，
@@ -366,6 +452,11 @@ public class ZhiLian {
                 log.info("未投递新的岗位...");
             }
 
+        } catch (AccountBlockedException blocked) {
+            // 账号级封禁不是「投递出现异常」：不重试、不续跑，直接结束整轮，
+            // 由 ZhilianJobService 记账并写封禁冷却（2026-12-03）
+            log.error("智联命中账号级封禁（403），本次任务立即停止", blocked);
+            sendProgress("智联账号被限制访问（403），本次任务立即停止，请勿重启重试", null, null);
         } catch (Exception e) {
             log.error("智联招聘投递过程出现异常", e);
             sendProgress("投递出现异常: " + e.getMessage(), null, null);
@@ -524,11 +615,18 @@ public class ZhiLian {
             page.navigate(searchUrl);
             PlaywrightUtil.sleep(3);
 
+            // 账号级封禁必须先于「列表没出来」的兜底逻辑判断：
+            // 403 页面上当然没有岗位卡片，按旧逻辑会被当成「搜索无结果」跳过，
+            // 然后换下一个关键词继续发请求（2026-12-03 前的行为）。
+            checkAccountBlocked("搜索结果页");
+
             try {
                 page.waitForSelector(CARD_SELECTOR, new Page.WaitForSelectorOptions().setTimeout(15000));
             } catch (Exception e) {
                 // 列表没出来有两种可能：真的没结果，或者被弹到了人机验证页。
                 // 后者必须先让人工过验证，否则后面每个关键词都会这样失败。
+                // 封禁是第三种：它既不是「没结果」也不是「过验证」，必须硬停。
+                checkAccountBlocked("搜索结果页（列表未渲染）");
                 if (riskGuard.isVerifyPage(page)) {
                     boolean passed = riskGuard.waitForVerify(page, this::shouldStop,
                             msg -> sendProgress(msg, null, null));
@@ -536,6 +634,8 @@ public class ZhiLian {
                         // 验证过了，重新加载搜索页再试一次
                         page.navigate(searchUrl);
                         PlaywrightUtil.sleep(3);
+                        // 过完验证的这次重载也可能直接落到拦截页（验证通过≠账号恢复）
+                        checkAccountBlocked("验证后重载");
                         try {
                             page.waitForSelector(CARD_SELECTOR, new Page.WaitForSelectorOptions().setTimeout(15000));
                         } catch (Exception retryErr) {
@@ -637,7 +737,15 @@ public class ZhiLian {
             }
 
             log.info("关键词【{}】投递完成", keyword);
+        } catch (AccountBlockedException blocked) {
+            // 封禁不能被「这个关键词失败就跳过」的逻辑吞掉：换词只会继续给风控加证据
+            throw blocked;
         } catch (Exception e) {
+            // 页面上可能在这段时间才变成拦截页（等列表超时后才发现），
+            // 异常本身只是超时 —— 兜底补一次静默判定，避免被当成「搜索无结果」跳过
+            if (detectAccountBlocked("关键词异常兜底")) {
+                throw new AccountBlockedException("zhilian", accountBlockedUrl);
+            }
             String msg = e.getMessage() == null ? "" : e.getMessage();
             if (msg.contains("重建失败")) {
                 // 进来时已经试过重建且失败，不再重复尝试（否则会出现"2次+2次"的白等）
@@ -991,6 +1099,9 @@ public class ZhiLian {
                     deliveredThisRange++;
                     // 投递成功 = 这一屏是有产出的，连续未命中归零，继续老老实实扫剩下的卡片
                     missStreak[0] = 0;
+                } catch (AccountBlockedException blocked) {
+                    // 封禁不是「这个岗位没投成」：继续下一个岗位就是在给风控加证据
+                    throw blocked;
                 } catch (Exception clickEx) {
                     // 注意：这里<b>不</b>计入 missStreak。抛异常代表"命中了对口岗位但投递过程失败"，
                     // 恰恰说明这一屏的岗位质量是对的，不该因为投递失败就判定"这屏没货"而放弃。
@@ -1010,6 +1121,8 @@ public class ZhiLian {
                 // 每隔几个岗位复核一次是否被弹到验证页（读正文有 1.5 秒开销，不逐岗做）
                 if (++verifyProbeCounter >= VERIFY_PROBE_INTERVAL) {
                     verifyProbeCounter = 0;
+                    // 先分封禁（硬停）再分验证页（等人工）：403 用「等验证」去处理会一直空转
+                    checkAccountBlocked("岗位列表");
                     if (riskGuard.isVerifyPage(page)) {
                         boolean passed = riskGuard.waitForVerify(page,
                                 this::shouldStop,
@@ -1027,7 +1140,16 @@ public class ZhiLian {
             }
 
             return next;
+        } catch (AccountBlockedException blocked) {
+            // 透传给 execute()：这条不能被下面的「保存页面并返回 -1」吞掉，
+            // 否则封禁会被降级成「本屏失败，滚下一屏」（2026-12-03）
+            throw blocked;
         } catch (Exception e) {
+            // 同上的兜底：投递过程中页面被换成拦截页时，异常只是一次点击超时，
+            // 不补判定就会被记成「本屏失败，滚下一屏」继续发请求
+            if (detectAccountBlocked("投递异常兜底")) {
+                throw new AccountBlockedException("zhilian", accountBlockedUrl);
+            }
             log.error("投递当前页面失败", e);
             try {
                 saveCurrentPageHtml();

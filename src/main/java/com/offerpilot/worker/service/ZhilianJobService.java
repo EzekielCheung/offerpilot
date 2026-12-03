@@ -136,6 +136,15 @@ public class ZhilianJobService implements JobPlatformService {
         boolean idleHit = false;
         // 连续整轮抛异常的轮数（2026-11-29 新增，见 MAX_CONSECUTIVE_FAILS）
         int consecutiveFails = 0;
+        // 本轮有没有命中账号级封禁（403 / 访问受限）。
+        // 一旦命中就**不能再续跑**：账号此刻被站点拒绝，重启一轮只是在加深标记。
+        boolean blockedHit = false;
+        // 命中的拦截页 URL，只用于日志与冷却原因
+        String blockedDetail = null;
+        // 站点在拦截页上给出的解封时刻（epoch 毫秒），0 = 没读到，回落默认 8 小时
+        long blockedUntil = 0L;
+        // 镜像到循环外：403 走的是异常路径，catch 里也要能读到它的状态
+        ZhiLian lastZhilian = null;
         try {
             // 浏览器可能已被手动关闭 / 崩溃，先确保可用，必要时重新拉起
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
@@ -235,6 +244,8 @@ public class ZhilianJobService implements JobPlatformService {
                     // 每轮都必须重新取 Bean：ZhiLian 是 prototype 作用域，
                     // 复用同一个实例会让 resultList 跨轮累加
                     ZhiLian zhilian = zhilianProvider.getObject();
+                    // 镜像到循环外：下面 catch 里要靠它判断「这轮是不是被封了」
+                    lastZhilian = zhilian;
                     zhilian.setPage(page);
                     zhilian.setConfig(config);
                     zhilian.setProgressCallback(zhilianCallback);
@@ -248,7 +259,25 @@ public class ZhilianJobService implements JobPlatformService {
                     reachLocalQuota = zhilian.isLocalQuotaReached();
                     // 去重跳过数累加（跨轮），收尾时要能说明"为什么投递 0 个"
                     duplicateSkips += zhilian.getAlreadyDeliveredSkips();
+                    // execute() 内部把封禁异常消化掉之后是「正常返回」的，
+                    // 所以这里必须再读一次标志，不能只靠 catch（2026-12-03）
+                    if (zhilian.isAccountBlocked()) {
+                        blockedHit = true;
+                        blockedDetail = zhilian.getAccountBlockedUrl();
+                        blockedUntil = zhilian.getAccountBlockedUntil();
+                    }
                 } catch (Exception e) {
+                    // 账号级封禁优先判：这类失败**不能**算普通失败、不能续跑。
+                    // 旧逻辑会把它当「第 N 轮投递失败」重试 3 次，每次都是在撞同一堵墙。
+                    if (lastZhilian != null && lastZhilian.isAccountBlocked()) {
+                        blockedHit = true;
+                        blockedDetail = lastZhilian.getAccountBlockedUrl();
+                        blockedUntil = lastZhilian.getAccountBlockedUntil();
+                        log.error("智联第 {} 轮命中账号级封禁（403），停止整个任务，不再续跑", roundsDone);
+                        progressCallback.accept(JobProgressMessage.error(PLATFORM,
+                                "智联账号被限制访问（403），本次任务立即停止，请勿重启重试"));
+                        break;
+                    }
                     log.error("智联第 {} 轮投递失败", roundsDone, e);
                     progressCallback.accept(JobProgressMessage.error(PLATFORM,
                             String.format("第 %d 轮投递失败: %s", roundsDone, e.getMessage())));
@@ -269,6 +298,12 @@ public class ZhilianJobService implements JobPlatformService {
                 totalDelivered += (deliveredCount > 0 ? deliveredCount : 0);
                 // 这一轮没抛异常 → 环境是好的，连续失败计数归零
                 consecutiveFails = 0;
+
+                // 账号级封禁：立刻收尾，不进入"是否续跑"的判断。
+                // 放在"今日上限/停止/空转"之前：撞了封禁就不该再看这些常规条件（2026-12-03）
+                if (blockedHit) {
+                    break;
+                }
 
                 String roundMsg = buildRoundMessage(deliveredCount, reachedLimit);
                 log.info("智联第 {} 轮结束：{}", roundsDone, roundMsg);
@@ -325,8 +360,28 @@ public class ZhilianJobService implements JobPlatformService {
                 }
             }
 
-            // 收尾文案：区分"今日上限（站点/本地两种）"、"被停止"、"连续空转"、"有产出"四种情况
-            if (limitHit) {
+            // 收尾文案：区分"账号被封"、"今日上限（站点/本地两种）"、"被停止"、"连续空转"、"有产出"
+            if (blockedHit) {
+                // 写封禁冷却：优先用拦截页上站点给出的解封时刻，读不到才回落 8 小时。
+                // 键是 BAN_COOLDOWN_<platform>，与 Boss/猎聘共用一张 config 表，
+                // 所以进程重启后依然拦得住（2026-12-03）。
+                String reason = "智联账号级封禁（403）"
+                        + (blockedDetail == null || blockedDetail.isBlank() ? "" : "：" + blockedDetail);
+                long now = System.currentTimeMillis();
+                // 留 1 分钟缓冲：页面时间只精确到分钟，卡在整点前后容易被判成"还没解封"
+                long cooldownMs = (blockedUntil > now + 60_000L)
+                        ? (blockedUntil - now)
+                        : StartCooldown.BAN_COOLDOWN_MILLIS;
+                startCooldown.markBanned(PLATFORM, cooldownMs, reason);
+                long hours = cooldownMs / 3_600_000L;
+                long mins = (cooldownMs / 60_000L) % 60;
+                String cooldownText = hours > 0 ? String.format("%d 小时 %d 分", hours, mins)
+                        : String.format("%d 分钟", mins);
+                deliveredSummary = String.format(
+                        "智联账号被限制访问（403），已停止（本次共 %d 轮、投递%d个职位）；"
+                                + "已记 %s 封禁冷却，期间请勿重启重试",
+                        roundsDone, totalDelivered, cooldownText);
+            } else if (limitHit) {
                 // 站点弹的"今日已达上限"和我们的日上限（100）都要收尾，但原因完全不同，
                 // 必须分开说 —— 站点满 = 今天真的投不了了；本地满 = 到设定为止，站点还有额度。
                 deliveredSummary = reachLocalQuota
@@ -353,24 +408,43 @@ public class ZhilianJobService implements JobPlatformService {
                                 roundsDone, totalDelivered, duplicateSkips)
                         : String.format("投递任务完成，共 %d 轮、共投递%d个职位", roundsDone, totalDelivered);
             }
-            progressCallback.accept(JobProgressMessage.success(PLATFORM, deliveredSummary));
+            if (blockedHit) {
+                // 封禁是失败态收尾，不能用 success：否则前端颜色和文案都会说"完成了"
+                progressCallback.accept(JobProgressMessage.warning(PLATFORM, deliveredSummary));
+            } else {
+                progressCallback.accept(JobProgressMessage.success(PLATFORM, deliveredSummary));
+            }
 
             // 投递收尾后整理黑名单：智联消息中心有平台自带的「不合适」分类，
             // 直接读那个分类最准。全程吞异常——拉黑失败不能让一次成功的投递变成失败。
-            try {
-                ZhiLian scanner = zhilianProvider.getObject();
-                scanner.setPage(page);
-                scanner.setProgressCallback(zhilianCallback);
-                scanner.setShouldStopCallback(() -> false);
-                int newBlack = playwrightManager.callOnPlaywright("zhilian", scanner::syncBlacklistFromChats);
-                if (newBlack > 0) {
-                    progressCallback.accept(JobProgressMessage.info(PLATFORM,
-                            String.format("已自动加入黑名单：%d 家公司", newBlack)));
+            // 封禁时不扫：它要导航到消息中心，账号正被拒绝时每多发一个请求都在加深标记。
+            if (blockedHit) {
+                log.info("智联账号处于封禁状态，跳过聊天记录扫描（不再发额外请求）");
+            } else {
+                try {
+                    ZhiLian scanner = zhilianProvider.getObject();
+                    scanner.setPage(page);
+                    scanner.setProgressCallback(zhilianCallback);
+                    scanner.setShouldStopCallback(() -> false);
+                    int newBlack = playwrightManager.callOnPlaywright("zhilian", scanner::syncBlacklistFromChats);
+                    if (newBlack > 0) {
+                        progressCallback.accept(JobProgressMessage.info(PLATFORM,
+                                String.format("已自动加入黑名单：%d 家公司", newBlack)));
+                    }
+                } catch (Exception e) {
+                    log.warn("智联黑名单同步失败（不影响投递结果）: {}", e.getMessage());
                 }
-            } catch (Exception e) {
-                log.warn("智联黑名单同步失败（不影响投递结果）: {}", e.getMessage());
             }
         } catch (Exception e) {
+            // 兜底：封禁的异常如果在循环外被抛出（例如收尾阶段又触发一次导航），
+            // 也要写冷却，否则用户下次启动会立刻再撞一次
+            if (blockedHit || (lastZhilian != null && lastZhilian.isAccountBlocked())) {
+                String detail = blockedDetail != null ? blockedDetail
+                        : (lastZhilian == null ? "" : lastZhilian.getAccountBlockedUrl());
+                startCooldown.markBanned(PLATFORM, StartCooldown.BAN_COOLDOWN_MILLIS,
+                        "智联账号级封禁（403）"
+                                + (detail == null || detail.isBlank() ? "" : "：" + detail));
+            }
             log.error("智联招聘投递任务执行失败", e);
             deliveredSummary = "投递失败: " + e.getMessage();
             progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + e.getMessage()));
