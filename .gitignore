@@ -79,3 +79,9 @@ docs/.vitepress/dist/
 .timing.py
 tmp_analyze.py
 *.lnk
+
+# Electron 客户端：依赖、编译产物、装配出的运行时与安装包
+electron/node_modules/
+electron/dist/
+electron/runtime/
+release/

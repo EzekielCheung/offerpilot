@@ -1,0 +1,57 @@
+# electron-builder 打包配置（Windows NSIS 安装包）
+#
+# 三块额外资源通过 extraResources 放进安装目录的 resources/runtime 下，
+# 主进程用 process.resourcesPath 直接定位，所以安装包不需要写任何绝对路径：
+#   runtime/offerpilot.jar   后端
+#   runtime/jre              jlink 裁剪的 JRE（约 45 MB）
+#   runtime/node/node.exe    patchright driver 的 node 运行时
+#   runtime/patchright-driver 反检测浏览器驱动（约 27 MB）
+#
+# 用户装完后机器上不需要 JDK、不需要 Node.js、不需要 Edge 之外的任何东西。
+
+appId: com.offerpilot.desktop
+productName: OfferPilot
+copyright: Copyright © 2026 OfferPilot
+
+directories:
+  output: ../release
+  buildResources: assets
+
+files:
+  - dist/**/*
+  - assets/**/*
+  - package.json
+  - "!**/*.map"
+
+asar: true
+
+extraResources:
+  - from: runtime
+    to: runtime
+  - from: ../build/patchright-driver
+    to: runtime/patchright-driver
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icon.png
+  # 允许用户在安装时改目录；perMachine=false 装到当前用户，免 UAC
+  requestedExecutionLevel: asInvoker
+  artifactName: OfferPilot-${version}-${arch}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: OfferPilot 职航
+  uninstallDisplayName: OfferPilot 职航
+  installerLanguages:
+    - zh_CN
+  language: "2052"
+  # 卸载时保留 %APPDATA%\OfferPilot，登录态与投递记录不该被误删
+  deleteAppDataOnUninstall: false

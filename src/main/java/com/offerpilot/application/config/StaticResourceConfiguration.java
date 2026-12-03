@@ -37,7 +37,14 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
         boolean hasDistResources = Files.exists(distPath);
         boolean hasStaticResources = Files.exists(staticPath);
 
-        if (hasDistResources || hasStaticResources) {
+        // 打包成桌面客户端后，工作目录是 %APPDATA%\<产品名>\runtime（必须可写，数据库和
+        // 浏览器 profile 都写在那儿），里面不可能有 src/main/resources/dist。此时管理页面
+        // 只在 jar 的 classpath:/dist/ 里，如果继续用"磁盘上有 dist 才注册处理器"的判断，
+        // 静态资源映射会整体不注册，客户端打开就是 Whitelabel Error Page。
+        // 所以这里把 classpath 也算作有效来源之一。
+        boolean hasClasspathDist = StaticResourceConfiguration.class.getResource("/dist/index.html") != null;
+
+        if (hasDistResources || hasStaticResources || hasClasspathDist) {
             log.info("配置静态资源服务:");
 
             // 根据前端服务运行状态输出不同日志
@@ -49,6 +56,9 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
                 }
                 if (hasStaticResources) {
                     log.info("使用 static 目录: {}", staticPath.toAbsolutePath());
+                }
+                if (hasClasspathDist && !hasDistResources && !hasStaticResources) {
+                    log.info("使用 classpath:/dist/（打包在 jar 内的前端产物）");
                 }
             }
 

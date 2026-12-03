@@ -1,0 +1,26 @@
+{
+  "name": "offerpilot-client",
+  "productName": "OfferPilot",
+  "version": "2.1.0",
+  "private": true,
+  "description": "OfferPilot 职航 桌面客户端（Electron 外壳 + 本地后端 sidecar）",
+  "author": "OfferPilot",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "dev": "npm run build && electron .",
+    "start": "electron .",
+    "icon": "electron scripts/make-icon.mjs",
+    "runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-runtime.ps1",
+    "pack": "npm run build && npm run runtime && electron-builder --win --x64 --dir",
+    "dist": "npm run build && npm run runtime && electron-builder --win --x64"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2"
+  }
+}

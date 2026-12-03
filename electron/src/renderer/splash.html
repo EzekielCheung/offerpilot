@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>OfferPilot 职航</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1220;
+        --card: #111b2e;
+        --text: #e6edf7;
+        --muted: #8b9cb6;
+        --brand: #0d9488;
+        --brand-light: #5eead4;
+        --danger: #f87171;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(120% 100% at 12% 0%, #14243d 0%, var(--bg) 58%);
+        color: var(--text);
+        font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+        overflow: hidden;
+        -webkit-app-region: drag;
+        user-select: none;
+      }
+
+      .card {
+        width: 100%;
+        padding: 26px 30px 22px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .brand h1 {
+        margin: 0;
+        font-size: 19px;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+      }
+
+      .brand p {
+        margin: 3px 0 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 13px;
+        color: #cbd8ea;
+        min-height: 20px;
+      }
+
+      .spinner {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid rgba(94, 234, 212, 0.28);
+        border-top-color: var(--brand-light);
+        animation: spin 0.9s linear infinite;
+        flex: none;
+      }
+
+      .spinner.hidden {
+        display: none;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .bar {
+        position: relative;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.16);
+        overflow: hidden;
+      }
+
+      .bar::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        width: 38%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, transparent, var(--brand-light), transparent);
+        animation: slide 1.4s ease-in-out infinite;
+      }
+
+      @keyframes slide {
+        0% {
+          transform: translateX(-120%);
+        }
+        100% {
+          transform: translateX(320%);
+        }
+      }
+
+      .hint {
+        font-size: 11.5px;
+        line-height: 1.7;
+        color: var(--muted);
+      }
+
+      .error {
+        display: none;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .error.show {
+        display: flex;
+      }
+
+      .error-text {
+        font-size: 12.5px;
+        line-height: 1.65;
+        color: var(--danger);
+      }
+
+      .error-tail {
+        max-height: 76px;
+        overflow: hidden;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(248, 113, 113, 0.22);
+        font-family: Consolas, "Courier New", monospace;
+        font-size: 10.5px;
+        line-height: 1.6;
+        color: #c7d2e4;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+
+      .actions {
+        display: none;
+        gap: 8px;
+      }
+
+      .actions.show {
+        display: flex;
+      }
+
+      button {
+        -webkit-app-region: no-drag;
+        flex: 1;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: rgba(148, 163, 184, 0.1);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+
+      button:hover {
+        background: rgba(148, 163, 184, 0.18);
+        border-color: rgba(94, 234, 212, 0.4);
+      }
+
+      button.primary {
+        background: rgba(13, 148, 136, 0.9);
+        border-color: transparent;
+      }
+
+      button.primary:hover {
+        background: rgba(13, 148, 136, 1);
+      }
+
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: #64748b;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="brand">
+        <svg width="38" height="38" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+          <rect width="48" height="48" rx="11" fill="#0D9488" />
+          <path d="M15 15 L25 24 L15 33" stroke="#ECFEFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="miter" />
+          <path d="M26 15 L36 24 L26 33" stroke="#5EEAD4" stroke-width="4" stroke-linecap="round" stroke-linejoin="miter" />
+        </svg>
+        <div>
+          <h1>OfferPilot 职航</h1>
+          <p>三平台自动投递 · 桌面客户端</p>
+        </div>
+      </div>
+
+      <div class="status">
+        <span class="spinner" id="spinner"></span>
+        <span id="status-text">正在启动本地服务…</span>
+      </div>
+
+      <div class="bar" id="bar"></div>
+
+      <div class="error" id="error">
+        <div class="error-text" id="error-text"></div>
+        <div class="error-tail" id="error-tail"></div>
+      </div>
+
+      <div class="actions" id="actions">
+        <button id="btn-retry" class="primary">重试</button>
+        <button id="btn-log">查看日志</button>
+        <button id="btn-quit">退出</button>
+      </div>
+
+      <div class="hint" id="hint">
+        首次启动需要初始化浏览器环境，通常 10–40 秒。登录态与数据全部保存在本机。
+      </div>
+
+      <div class="footer">
+        <span id="version">v—</span>
+        <span>本地端口 <span id="port">—</span></span>
+      </div>
+    </div>
+
+    <script>
+      const api = window.offerpilot
+      const el = {
+        spinner: document.getElementById('spinner'),
+        status: document.getElementById('status-text'),
+        bar: document.getElementById('bar'),
+        error: document.getElementById('error'),
+        errorText: document.getElementById('error-text'),
+        errorTail: document.getElementById('error-tail'),
+        actions: document.getElementById('actions'),
+        hint: document.getElementById('hint'),
+        version: document.getElementById('version'),
+        port: document.getElementById('port'),
+      }
+
+      function render(snapshot) {
+        if (!snapshot) return
+        el.status.textContent = snapshot.message || ''
+        el.port.textContent = snapshot.port ?? '—'
+
+        const failed = snapshot.phase === 'failed'
+        el.error.classList.toggle('show', failed)
+        el.actions.classList.toggle('show', failed)
+        el.spinner.classList.toggle('hidden', failed)
+        el.bar.style.display = failed ? 'none' : 'block'
+        el.hint.style.display = failed ? 'none' : 'block'
+
+        if (failed) {
+          el.errorText.textContent = snapshot.message || '启动失败'
+          el.errorTail.textContent = snapshot.error || ''
+          el.errorTail.style.display = snapshot.error ? 'block' : 'none'
+        }
+      }
+
+      api.getStatus().then(render)
+      api.onBootstrap(render)
+      api.info().then((info) => {
+        el.version.textContent = 'v' + info.version
+      })
+
+      document.getElementById('btn-retry').addEventListener('click', async () => {
+        el.status.textContent = '正在重试…'
+        const result = await api.restart()
+        if (!result.ok) el.errorText.textContent = result.error || '重试失败'
+      })
+      document.getElementById('btn-log').addEventListener('click', () => api.openBackendLog())
+      document.getElementById('btn-quit').addEventListener('click', () => api.quit())
+    </script>
+  </body>
+</html>

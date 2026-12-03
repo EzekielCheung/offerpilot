@@ -1,0 +1,132 @@
+# OfferPilot 桌面客户端（Electron）
+
+这是 `electron-client` 分支的客户端工程。
+
+`lightweight-launcher` 分支的做法是：`javaw` 后台起 jar → 等端口 → 用 Edge 应用模式打开页面。
+本质还是"一个浏览器窗口套着网页"，用户能在任务管理器里看到 Edge 进程、窗口没有自己的图标、
+关掉浏览器也不代表程序退出。
+
+这里的做法是 **Electron 主进程做宿主，Java 后端作为 sidecar 子进程**：
+
+```
+┌─────────────────────────────────────────────────┐
+│ Electron 主进程                                  │
+│  · 单实例锁 / 托盘 / 窗口状态                    │
+│  · spawn java.exe（windowsHide，stdout 接管）    │
+│  · 轮询 /actuator/health 直到就绪                │
+│  · 退出时 taskkill /T 清理整棵进程树             │
+│         │                                        │
+│         ├── Java 后端（jar + jlink JRE）         │
+│         │     └── patchright driver（node.exe）  │
+│         └── BrowserWindow ──► localhost:9527     │
+└─────────────────────────────────────────────────┘
+```
+
+选择 sidecar 而不是纯 Node 重写的原因写在 `docs/` 之外的一次性权衡里，一句话：
+三平台投递引擎是 8000 行 Patchright 逻辑，重写的行为漂移风险远高于收益，
+而客户端要解决的问题（无黑框、有图标、托盘、单实例、装完即用）主进程就能解决。
+
+## 目录
+
+```
+electron/
+├── src/main/           主进程
+│   ├── index.ts        生命周期编排：遮罩 → 起后端 → 开主窗口
+│   ├── backend.ts      后端进程管理（启动/健康检查/停止/崩溃感知）
+│   ├── windows.ts      主窗口 + 启动遮罩 + 窗口位置持久化
+│   ├── tray.ts         托盘菜单
+│   ├── ipc.ts          渲染进程可调用的能力
+│   ├── paths.ts        resources / 数据目录 / JDK / Node / jar 定位
+│   └── logger.ts       客户端日志（后端 stdout 也汇到这里）
+├── src/preload/        contextBridge 暴露面（sandbox 开启）
+├── src/renderer/       splash.html
+├── assets/             图标（icon.svg → icon.png → 由 builder 转 ico）
+├── scripts/            资源拷贝、图标生成、运行时装配
+├── runtime/            打包用的 JRE / node / jar（构建生成，不进仓库）
+└── electron-builder.yml
+```
+
+## 开发态运行
+
+前置：JDK 21、Node.js 20+、`build/libs/offerpilot-*.jar`、`build/patchright-driver/`。
+
+```bash
+# 仓库根目录
+./gradlew bootJar
+# 客户端
+cd electron
+npm install
+npm run dev          # tsc → electron .
+```
+
+开发态的"工作目录"直接指向仓库根目录，所以 `db/`、`browser-data-*-edge/`、
+`target/logs/` 的布局和 `启动服务.bat` 跑出来的一模一样；想清空重来就删掉这些目录。
+主进程和后端的日志都写到 `%APPDATA%\OfferPilot\logs\client.log`。
+
+F12 / Ctrl+Shift+I 可开开发者工具（仅开发态生效）。
+
+## 打包
+
+```bash
+cd electron
+npm run dist        # 先装配 runtime，再出 NSIS 安装包到 ../release
+```
+
+`npm run runtime` 会：
+
+1. 用 `jdeps` 分析 jar 的真实模块依赖，并上一份固定兜底清单；
+2. `jlink` 裁出 `runtime/jre`（约 45 MB，含 java.naming / java.sql / jdk.unsupported 等 Spring 必需模块）；
+3. 复制本机 `node.exe` 到 `runtime/node/`；
+4. 把 `build/libs/offerpilot-*.jar` 复制成 `runtime/offerpilot.jar`（去掉版本号）。
+
+装完后用户机器上**不需要 JDK、不需要 Node.js**，只需要一个 Edge（或改 `-Dofferpilot.browser.channel=chrome`
+用 Chrome；都没有时退回 Playwright 自带 Chromium）。
+
+### 打包踩坑：winCodeSign 符号链接
+
+electron-builder 改 exe 图标 / 写版本信息前要解压 `winCodeSign`，包里有两条 macOS 的
+`.dylib` 符号链接。Windows 上创建符号链接需要特权，普通账户会直接失败：
+
+```
+ERROR: Cannot create symbolic link : 客户端没有所需的特权。
+```
+
+两种解法，任选其一：
+
+1. **开启「开发者模式」**（设置 → 系统 → 开发者选项），或**用管理员身份**跑一次打包。之后
+   `npm run dist` 直接可用，exe 带自己的图标和版本信息。
+2. **跳过 exe 改写**，在当前账户下也能出包：
+
+   ```bash
+   npx electron-builder --win --x64 -c.win.signAndEditExecutable=false
+   ```
+
+   代价是 exe 仍用 Electron 默认图标，任务栏/开始菜单里显示的是 Electron 的图标。
+
+调试时想打开渲染进程的控制台，打包版需要显式加调试端口：
+
+```bash
+./OfferPilot.exe --remote-debugging-port=9555
+```
+
+> 注意：如果环境里存在 `ELECTRON_RUN_AS_NODE=1`（某些工具链会设），exe 会被当成 node 执行并
+> 立刻退出，命令行还会报 `bad option: --remote-debugging-port=...`。启动前把它清掉即可。
+
+## 路径约定
+
+| 场景 | 只读资源 | 可写工作目录 |
+| :--- | :--- | :--- |
+| 开发态 | 仓库根目录 | 仓库根目录 |
+| 安装包 | `resources/runtime` | `%APPDATA%\OfferPilot\runtime` |
+
+后端用相对路径写 `db/offerpilot.db`、`target/logs/`、`browser-data-*`，所以它的 cwd
+必须指向可写目录；安装目录在 Program Files 下时是只读的，这一点不能搞错。
+
+## 与后端的分工
+
+- 主进程不碰业务数据，只做"进程 + 窗口 + 系统集成"。
+- 界面完全由后端返回的静态产物渲染，接口仍是 `http://localhost:9527/api/**`，与浏览器版一致。
+- 窗口加载 `http://localhost:9527`（不是 127.0.0.1）：前端产物里的 `API_BASE` 是 `localhost`，
+  换 host 会让所有接口变成跨域。
+- 遮罩窗口通过 `window.offerpilot` 拿到启动状态，业务页面不使用这套 API；
+  页面里可以用 `window.offerpilot?.isDesktop` 判断自己跑在客户端里。
