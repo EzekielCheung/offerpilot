@@ -4,6 +4,7 @@ import com.offerpilot.application.service.BossService;
 import com.offerpilot.application.service.BlacklistService;
 import com.offerpilot.worker.service.RejectPhrases;
 import com.offerpilot.worker.manager.PlaywrightManager;
+import com.offerpilot.worker.utils.AccountBlockGuard;
 import com.offerpilot.worker.utils.Job;
 import com.offerpilot.worker.utils.JobRelevance;
 import com.offerpilot.worker.utils.JobUtils;
@@ -2500,12 +2501,9 @@ public class Boss {
      * 只剩 {@code ?code=32}，光比路径会漏。</p>
      */
     private static boolean isAccountBlockedUrl(String url) {
-        if (url == null) {
-            return false;
-        }
-        return url.contains("/web/passport/zp/403")
-                || url.contains("403.html")
-                || url.contains("code=32");
+        // 判定规则统一收到 AccountBlockGuard，三个平台共用一份：猎聘/智联的封禁识别
+        // 就是照着这里的路径来的，散在各处改一处漏两处（2026-12-03）。
+        return AccountBlockGuard.isBlockedUrl("boss", url);
     }
 
     /**
