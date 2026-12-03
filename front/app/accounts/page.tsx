@@ -141,7 +141,7 @@ export default function AccountsPage() {
         }
       />
 
-      <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-200/90 leading-relaxed">
+      <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 leading-relaxed dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
         多账号在同一 IP 下切换属于高风险操作：平台可能按 IP 与行为关联账号。请错开时段、降低频率，
         被封的账号等冷却结束再用；系统不会在被封后自动切到下一个账号。
       </div>
