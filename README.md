@@ -86,7 +86,19 @@ cd offerpilot
 
 ### 3. 启动
 
-**Windows 推荐**：双击根目录的 `启动服务.bat`。脚本会依次做：
+**第一次使用（推荐先跑一次）**：双击根目录的 `配置环境.bat`。它会自动检测并安装所需环境，已就绪的步骤会跳过：
+
+1. 找 JDK 21（依次查 `JAVA_HOME`、常见安装路径、Gradle toolchain 目录；都没有则尝试 winget 安装）
+2. 找 Node.js 20+ / npm / corepack（同样支持 winget 安装）
+3. 从模板创建 `db/offerpilot.db`
+4. 安装前端依赖（`corepack pnpm install`）
+5. 安装 Patchright driver
+6. 构建管理页面
+7. 编译验证
+
+跑完显示"环境配置完成"即可。脚本可重复运行，缺什么补什么。没有 winget 时会给出手动安装地址和指引。
+
+**Windows 启动**：双击根目录的 `启动服务.bat`。脚本会依次做：
 
 1. 切控制台为 UTF-8（否则中文日志乱码）
 2. 找 JDK 21：依次检查 `JAVA_HOME`、`D:\tools\JDK21`、`E:\Git_doc\jdk-21`、`C:\Program Files\Java\jdk-21`
