@@ -103,32 +103,6 @@ cd offerpilot
 >
 > 老版本用的是 `db/getjobs.db`，启动时会检测并自动迁移到 `offerpilot.db`。
 
-**手动启动**：
-
-```bash
-./gradlew bootRun -PrebuildFrontend
-```
-
-`bootRun` 会自动执行两个前置任务：
-
-- `installPatchrightDriver`：下载 `patchright-core@1.62.1` 装配到 `build/patchright-driver/`，让 Java 客户端用上打过反检测补丁的 driver（已装配则跳过）。
-- `buildFrontend`：检查 `front/node_modules`，缺就用 corepack 跑 pnpm install；然后 `next build` 并把产物复制到 `src/main/resources/dist`（已有产物且没加 `-PrebuildFrontend` 时跳过）。
-
-> **改过前端代码后必须加 `-PrebuildFrontend`** 强制重建，否则跑的还是上次的旧页面。
->
-> 前端构建失败但已有旧产物时，程序会沿用旧页面继续启动并在日志里告警，不会直接起不来。
-
-其他启动方式：
-
-```powershell
-# PowerShell 启动脚本（不强制重建前端）
-./start-local.ps1
-
-# 打成可运行 jar
-./gradlew bootJar
-java -jar build/libs/offerpilot-2.0.1.jar
-```
-
 ### 3. 运行时目录与端口
 
 | 路径 / 端口 | 说明 |
