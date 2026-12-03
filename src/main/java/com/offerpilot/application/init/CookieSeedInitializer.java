@@ -31,7 +31,7 @@ public class CookieSeedInitializer implements CommandLineRunner {
             try {
                 CookieEntity existing = cookieService.getCookieByPlatform(platform);
                 if (existing == null) {
-                    boolean created = cookieService.saveOrUpdateCookie(platform, "", "seed");
+                    boolean created = cookieService.saveOrUpdateCookie(platform, "", "初始化");
                     if (created) {
                         log.info("已为平台 {} 创建 Cookie 种子记录", platform);
                     } else {

@@ -66,7 +66,7 @@ public class CookieController {
     @PostMapping("/save")
     public ResponseEntity<Map<String, Object>> saveCookie(
             @RequestParam("platform") String platform,
-            @RequestParam(value = "remark", defaultValue = "manual save") String remark
+            @RequestParam(value = "remark", defaultValue = "手动保存") String remark
     ) {
         Map<String, Object> response = new HashMap<>();
         try {

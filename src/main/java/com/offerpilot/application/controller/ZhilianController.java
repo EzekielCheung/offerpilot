@@ -155,7 +155,7 @@ public class ZhilianController {
             playwrightManager.setLoginStatus("zhilian", false);
 
             // 清空数据库中 智联招聘 平台的所有 Cookie 值
-            cookieService.clearCookieByPlatform("zhilian", "manual logout");
+            cookieService.clearCookieByPlatform("zhilian", "手动退出");
 
             // 清理运行中的上下文Cookie
             try {
@@ -214,7 +214,7 @@ public class ZhilianController {
     public ResponseEntity<Map<String, Object>> saveZhilianCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            playwrightManager.saveZhilianCookiesToDb("manual save");
+            playwrightManager.saveZhilianCookiesToDb("手动保存");
             response.put("success", true);
             response.put("message", "已主动保存智联招聘Cookie到数据库");
             return ResponseEntity.ok(response);

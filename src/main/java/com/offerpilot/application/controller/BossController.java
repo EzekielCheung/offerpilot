@@ -215,7 +215,7 @@ public class BossController {
         Map<String, Object> response = new HashMap<>();
         try {
             playwrightManager.setLoginStatus("boss", false);
-            cookieService.clearCookieByPlatform("boss", "manual logout");
+            cookieService.clearCookieByPlatform("boss", "手动退出");
             try { 
                 playwrightManager.clearBossCookies(); 
             } catch (Exception e) { 

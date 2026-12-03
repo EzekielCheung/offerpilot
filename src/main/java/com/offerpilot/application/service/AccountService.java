@@ -105,7 +105,7 @@ public class AccountService {
                             return a;
                         }, platform);
                 String cookieValue = legacy.isEmpty() ? "" : nullToEmpty(legacy.get(0).getCookieValue());
-                String remark = legacy.isEmpty() ? "migrated from cookie" : nullToEmpty(legacy.get(0).getRemark());
+                String remark = legacy.isEmpty() ? "从旧登录态迁移" : nullToEmpty(legacy.get(0).getRemark());
                 jdbc.update("INSERT INTO account(platform,name,cookie_value,remark,is_active,profile_dir,status,"
                                 + "created_at,updated_at) VALUES(?,?,?,?,1,'','unknown',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
                         platform, DEFAULT_NAME, cookieValue, remark);

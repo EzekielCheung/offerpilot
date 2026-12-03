@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
-import { Tabs, TabsContent } from '@/components/ui/tabs'
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import { API_BASE } from '@/lib/api'
@@ -789,7 +789,14 @@ export default function BossPage() {
       )}
 
       <Tabs defaultValue="config" className="w-full">
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
+          <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
+          <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
+          <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
+          <TabsTrigger value="blacklist" className="flex-1 text-xs sm:text-sm">黑名单管理</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="config" className="space-y-6 mt-4">
           {/* 搜索配置 */}
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>
@@ -894,7 +901,9 @@ export default function BossPage() {
               </div>
             </CardContent>
         </Card>
+        </TabsContent>
 
+        <TabsContent value="salary" className="space-y-6 mt-4">
         {/* 薪资和经验 */}
         <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
           <CardHeader>
@@ -928,7 +937,9 @@ export default function BossPage() {
             </div>
           </CardContent>
         </Card>
+        </TabsContent>
 
+        <TabsContent value="company" className="space-y-6 mt-4">
         {/* 公司要求 */}
         <Card className="animate-in fade-in slide-in-from-bottom-7 duration-700">
           <CardHeader>
@@ -972,7 +983,9 @@ export default function BossPage() {
             </div>
           </CardContent>
         </Card>
+        </TabsContent>
 
+        <TabsContent value="blacklist" className="space-y-6 mt-4">
         {/* 黑名单管理 */}
         <Card className="animate-in fade-in slide-in-from-bottom-8 duration-700">
           <CardHeader>

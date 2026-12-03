@@ -2,12 +2,12 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiLogIn, BiLogOut, BiSave, BiBriefcase, BiPlay, BiPause, BiStop } from 'react-icons/bi'
+import { BiLogIn, BiLogOut, BiSave, BiBriefcase, BiPlay, BiPause, BiStop, BiMoney, BiBuilding } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Tabs, TabsContent } from '@/components/ui/tabs'
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
@@ -444,107 +444,145 @@ export default function ZhilianPage() {
       <ActiveAccountChip platform="zhilian" />
 
       <Tabs defaultValue="config" className="w-full">
-        <TabsContent value="config" className="space-y-6 mt-6">
-          {/* 配置表单 */}
+        <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
+          <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
+          <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
+          <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
+          <TabsTrigger value="blacklist" className="flex-1 text-xs sm:text-sm">黑名单管理</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="config" className="space-y-6 mt-4">
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <BiBriefcase className="text-primary" />
-                配置参数
+                搜索配置
               </CardTitle>
+              <CardDescription>设置职位搜索关键词和目标城市</CardDescription>
             </CardHeader>
             <CardContent>
-              {loadingConfig ? (
-                <p className="text-sm text-muted-foreground">配置加载中...</p>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <Label>搜索关键词（逗号分隔）</Label>
-                    <Input
-                      placeholder="如：Java, 后端, Spring"
-                      value={config.keywords || ''}
-                      onChange={(e) => setConfig((c) => ({ ...c, keywords: e.target.value }))}
-                    />
-                  </div>
-                  <div className="space-y-2 md:col-span-2">
-                    <Label>城市（可多选）</Label>
-                    <div className="flex flex-wrap gap-2 max-h-40 overflow-auto rounded-lg border border-input p-3">
-                      {options.city.map((o) => {
-                        const picked = (config.cityCode || '').split(',').map((x) => x.trim()).filter(Boolean)
-                        const active = o.code === '0' ? picked.length === 0 || picked.includes('0') : picked.includes(o.code)
-                        return (
-                          <button
-                            key={o.code}
-                            type="button"
-                            onClick={() => toggleCity(o.code)}
-                            className={
-                              'rounded-full px-3 py-1 text-xs transition-colors border ' +
-                              (active
-                                ? 'bg-teal-500 text-white border-teal-500'
-                                : 'bg-transparent text-muted-foreground border-input hover:border-teal-400')
-                            }
-                          >
-                            {o.name}
-                          </button>
-                        )
-                      })}
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮
-                    </p>
-                  </div>
-                  <div className="space-y-2">
-                    <Label>薪资范围（最低和最高工资，用逗号分割）</Label>
-                    <Input
-                      placeholder="如：12000, 20000 或 不限"
-                      value={config.salary || ''}
-                      onChange={(e) => setConfig((c) => ({ ...c, salary: e.target.value }))}
-                    />
-                  </div>
-                  <div className="md:col-span-2 space-y-2">
-                    <ChipGroup
-                      label="工作年限（可多选）"
-                      options={['1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
-                      value={config.experience}
-                      onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-                      hint="不选 = 不限"
-                    />
-                  </div>
-                  <div className="md:col-span-2 space-y-2">
-                    <ChipGroup
-                      label="学历要求（可多选）"
-                      options={['大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
-                      value={config.degree}
-                      onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
-                      hint="不选 = 不限；选本科+硕士会同时返回两个学历的岗位"
-                    />
-                  </div>
-                  <div className="md:col-span-2 space-y-2">
-                    <ChipGroup
-                      label="公司人数（可多选）"
-                      options={['20人以下', '20-99人', '100-299人', '300-499人', '500-999人', '1000-9999人', '10000人以上']}
-                      value={config.companySize}
-                      onChange={(v) => setConfig((c) => ({ ...c, companySize: v }))}
-                      hint="不选 = 不限"
-                    />
-                  </div>
-                  <div className="md:col-span-2 space-y-2">
-                    <ChipGroup
-                      label="岗位活跃度（发布者最近活跃，可多选）"
-                      options={['在线', '今日活跃', '3日内活跃', '本周内活跃', '2周内活跃']}
-                      value={config.activity}
-                      onChange={(v) => setConfig((c) => ({ ...c, activity: v }))}
-                      hint="不选 = 不限。选得越严，可投岗位越少（每个岗位要多开一次详情面板判断，会慢一些）"
-                    />
-                  </div>
+              {loadingConfig && <p className="mb-3 text-sm text-muted-foreground">配置加载中...</p>}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>搜索关键词（逗号分隔）</Label>
+                  <Input
+                    placeholder="如：Java, 后端, Spring"
+                    value={config.keywords || ''}
+                    onChange={(e) => setConfig((c) => ({ ...c, keywords: e.target.value }))}
+                  />
                 </div>
-              )}
+                <div className="space-y-2 md:col-span-2">
+                  <Label>城市（可多选）</Label>
+                  <div className="flex flex-wrap gap-2 max-h-40 overflow-auto rounded-lg border border-input p-3">
+                    {options.city.map((o) => {
+                      const picked = (config.cityCode || '').split(',').map((x) => x.trim()).filter(Boolean)
+                      const active = o.code === '0' ? picked.length === 0 || picked.includes('0') : picked.includes(o.code)
+                      return (
+                        <button
+                          key={o.code}
+                          type="button"
+                          onClick={() => toggleCity(o.code)}
+                          className={
+                            'rounded-full px-3 py-1 text-xs transition-colors border ' +
+                            (active
+                              ? 'bg-teal-500 text-white border-teal-500'
+                              : 'bg-transparent text-muted-foreground border-input hover:border-teal-400')
+                          }
+                        >
+                          {o.name}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮
+                  </p>
+                </div>
+              </div>
             </CardContent>
           </Card>
+        </TabsContent>
 
+        <TabsContent value="salary" className="space-y-6 mt-4">
+          <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <BiMoney className="text-primary" />
+                薪资与经验
+              </CardTitle>
+              <CardDescription>设置期望薪资范围与工作年限</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>薪资范围（最低和最高工资，用逗号分割）</Label>
+                  <Input
+                    placeholder="如：12000, 20000 或 不限"
+                    value={config.salary || ''}
+                    onChange={(e) => setConfig((c) => ({ ...c, salary: e.target.value }))}
+                  />
+                </div>
+                <div className="md:col-span-2 space-y-2">
+                  <ChipGroup
+                    label="工作年限（可多选）"
+                    options={['1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
+                    value={config.experience}
+                    onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
+                    hint="不选 = 不限"
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="company" className="space-y-6 mt-4">
+          <Card className="animate-in fade-in slide-in-from-bottom-7 duration-700">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <BiBuilding className="text-primary" />
+                公司要求
+              </CardTitle>
+              <CardDescription>设置目标公司的学历要求、规模与活跃度</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="md:col-span-2 space-y-2">
+                  <ChipGroup
+                    label="学历要求（可多选）"
+                    options={['大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
+                    value={config.degree}
+                    onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
+                    hint="不选 = 不限；选本科+硕士会同时返回两个学历的岗位"
+                  />
+                </div>
+                <div className="md:col-span-2 space-y-2">
+                  <ChipGroup
+                    label="公司人数（可多选）"
+                    options={['20人以下', '20-99人', '100-299人', '300-499人', '500-999人', '1000-9999人', '10000人以上']}
+                    value={config.companySize}
+                    onChange={(v) => setConfig((c) => ({ ...c, companySize: v }))}
+                    hint="不选 = 不限"
+                  />
+                </div>
+                <div className="md:col-span-2 space-y-2">
+                  <ChipGroup
+                    label="岗位活跃度（发布者最近活跃，可多选）"
+                    options={['在线', '今日活跃', '3日内活跃', '本周内活跃', '2周内活跃']}
+                    value={config.activity}
+                    onChange={(v) => setConfig((c) => ({ ...c, activity: v }))}
+                    hint="不选 = 不限。选得越严，可投岗位越少（每个岗位要多开一次详情面板判断，会慢一些）"
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+          <TabsContent value="blacklist" className="space-y-6 mt-4">
           {/* 黑名单：结构化面板，与 Boss 一致（公司/岗位/HR 分组 + 单条增删） */}
           <BlacklistPanel platform="zhilian" title="黑名单管理" />
-        </TabsContent>
+          </TabsContent>
       </Tabs>
 
       {/* 退出确认弹框 */}

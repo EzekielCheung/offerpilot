@@ -45,11 +45,11 @@ export default function ActiveAccountChip({ platform }: { platform: string }) {
     <Link
       href="/accounts"
       title="点击前往账号管理"
-      className="inline-flex items-center gap-1.5 rounded-full border border-teal-500/25 bg-teal-500/5 px-3 py-1 text-xs text-teal-200 hover:bg-teal-500/10 transition-colors"
+      className="inline-flex items-center gap-2 rounded-full border border-teal-500/40 bg-teal-500/10 px-3.5 py-1.5 text-sm font-medium text-teal-800 hover:bg-teal-500/20 transition-colors dark:border-teal-400/40 dark:bg-teal-400/10 dark:text-teal-200"
     >
-      <BiUserCircle className="text-sm" />
+      <BiUserCircle className="text-base" />
       <span>当前账号：{account ? account.name : '加载中…'}</span>
-      {banned && <span className="ml-1 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">封禁中</span>}
+      {banned && <span className="ml-1 rounded bg-rose-500/20 px-1.5 py-0.5 text-xs text-rose-700 dark:text-rose-300">封禁中</span>}
     </Link>
   )
 }

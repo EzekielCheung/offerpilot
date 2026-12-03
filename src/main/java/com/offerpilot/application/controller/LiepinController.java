@@ -339,7 +339,7 @@ public class LiepinController {
             playwrightManager.setLoginStatus("liepin", false);
 
             // 清空数据库中猎聘平台的所有 Cookie 值
-            cookieService.clearCookieByPlatform("liepin", "manual logout");
+            cookieService.clearCookieByPlatform("liepin", "手动退出");
 
             // 清理运行中的上下文Cookie
             try {
@@ -366,7 +366,7 @@ public class LiepinController {
     public ResponseEntity<Map<String, Object>> saveLiepinCookie() {
         Map<String, Object> response = new HashMap<>();
         try {
-            playwrightManager.saveLiepinCookiesToDb("manual save");
+            playwrightManager.saveLiepinCookiesToDb("手动保存");
             response.put("success", true);
             response.put("message", "已主动保存猎聘Cookie到数据库");
             return ResponseEntity.ok(response);

@@ -2,12 +2,12 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiMoney, BiTime, BiBarChart, BiPlay, BiPause, BiStop, BiLogOut } from 'react-icons/bi'
+import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiMoney, BiTime, BiBarChart, BiPlay, BiPause, BiStop, BiLogOut, BiBuilding } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Tabs, TabsContent } from '@/components/ui/tabs'
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
@@ -544,7 +544,14 @@ export default function LiepinPage() {
       <ActiveAccountChip platform="liepin" />
 
       <Tabs defaultValue="config" className="w-full">
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
+          <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
+          <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
+          <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
+          <TabsTrigger value="blacklist" className="flex-1 text-xs sm:text-sm">黑名单管理</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="config" className="space-y-6 mt-4">
         {/* 搜索配置 */}
         <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
           <CardHeader>
@@ -623,13 +630,15 @@ export default function LiepinPage() {
             </div>
           </CardContent>
         </Card>
+        </TabsContent>
 
-        {/* 筛选条件 */}
+        <TabsContent value="company" className="space-y-6 mt-4">
+        {/* 公司要求 */}
         <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <BiSearch className="text-primary" />
-              筛选条件
+              <BiBuilding className="text-primary" />
+              公司要求
             </CardTitle>
             <CardDescription>
               筛选项支持多选，选中任意一档即命中；全不选表示不限
@@ -637,14 +646,6 @@ export default function LiepinPage() {
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <ChipGroup
-                label="工作年限"
-                options={['应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']}
-                value={config.experience}
-                onChange={(v) => setConfig({ ...config, experience: v })}
-                hint="可多选；全不选表示不限"
-              />
-
               <ChipGroup
                 label="学历要求"
                 options={['博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下']}
@@ -671,18 +672,20 @@ export default function LiepinPage() {
             </div>
           </CardContent>
         </Card>
+        </TabsContent>
 
-        {/* 薪资配置 */}
+        <TabsContent value="salary" className="space-y-6 mt-4">
+        {/* 薪资与经验 */}
         <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <BiMoney className="text-primary" />
-              薪资筛选
+              薪资与经验
             </CardTitle>
-            <CardDescription>设置期望薪资范围</CardDescription>
+            <CardDescription>设置期望薪资范围与工作年限</CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="grid grid-cols-1 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
                 <Label htmlFor="salaryCode">薪资范围</Label>
                 <Input
@@ -693,10 +696,19 @@ export default function LiepinPage() {
                 />
                 <p className="text-xs text-muted-foreground">薪资范围码（例如：15$30表示15k-30k）</p>
               </div>
+              <ChipGroup
+                label="工作年限"
+                options={['应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']}
+                value={config.experience}
+                onChange={(v) => setConfig({ ...config, experience: v })}
+                hint="可多选；全不选表示不限"
+              />
             </div>
           </CardContent>
         </Card>
+        </TabsContent>
 
+        <TabsContent value="blacklist" className="space-y-6 mt-4">
         {/* 黑名单：结构化面板，与 Boss 一致（公司/岗位/HR 分组 + 单条增删） */}
         <BlacklistPanel platform="liepin" title="黑名单管理" />
 

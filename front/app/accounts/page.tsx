@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import { API_BASE } from '@/lib/api'
 
@@ -149,18 +150,28 @@ export default function AccountsPage() {
       {result && (
         <div className={`flex items-center gap-2 rounded-lg border px-4 py-3 text-sm ${
           result.success
-            ? 'border-teal-500/30 bg-teal-500/5 text-teal-200'
-            : 'border-rose-500/30 bg-rose-500/5 text-rose-200'
+            ? 'border-teal-300 bg-teal-50 text-teal-900 dark:border-teal-500/30 dark:bg-teal-500/10 dark:text-teal-200'
+            : 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200'
         }`}>
           {result.success ? <BiCheckCircle /> : <BiErrorCircle />}
           <span>{result.message}</span>
         </div>
       )}
 
-      {PLATFORMS.map((platform) => {
+      <Tabs defaultValue="boss" className="w-full">
+        <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
+          {PLATFORMS.map((p) => (
+            <TabsTrigger key={p.id} value={p.id} className="flex-1 text-xs sm:text-sm">
+              {p.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+
+        {PLATFORMS.map((platform) => {
         const list = accounts.filter((a) => a.platform === platform.id)
         return (
-          <Card key={platform.id} className="bg-white/60 dark:bg-[#121A1D]/80">
+          <TabsContent key={platform.id} value={platform.id} className="mt-4">
+          <Card className="bg-white/60 dark:bg-[#121A1D]/80">
             <CardHeader className="pb-3">
               <CardTitle className="flex items-center justify-between text-base">
                 <span>{platform.label}</span>
@@ -180,24 +191,24 @@ export default function AccountsPage() {
                       : 'border-slate-200 dark:border-white/10 bg-white/40 dark:bg-white/[0.02]'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-sm">{account.name}</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                    <span className="font-semibold text-base text-slate-900 dark:text-white">{account.name}</span>
                     {account.active && (
-                      <span className="rounded-full bg-teal-500/20 px-2 py-0.5 text-[10px] text-teal-300">当前账号</span>
+                      <span className="rounded-full bg-teal-600 px-2.5 py-1 text-xs font-semibold text-white dark:bg-teal-500">当前账号</span>
                     )}
-                    <span className="text-[11px] text-slate-400">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
                       {account.status === 'logged_in' ? '已登录' : account.status === 'logged_out' ? '未登录' : '状态未知'}
                     </span>
-                    <span className="text-[11px] text-slate-400">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
                       {account.hasCookie ? '登录态已保存' : '无登录态'}
                     </span>
                     {account.banRemainingMs > 0 && (
-                      <span className="rounded-full bg-rose-500/20 px-2 py-0.5 text-[10px] text-rose-300">
+                      <span className="rounded-full bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white">
                         封禁剩余 {formatTime(account.banRemainingMs)}
                       </span>
                     )}
                   </div>
-                  {account.remark && <p className="mt-1 text-[11px] text-slate-400">{account.remark}</p>}
+                  {account.remark && <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300">{account.remark}</p>}
                   <div className="mt-3 flex flex-wrap gap-2">
                     {!account.active && (
                       <Button size="sm" disabled={busy} onClick={() => call(`/api/accounts/${account.id}/activate`, { method: 'POST' })}>
@@ -232,8 +243,10 @@ export default function AccountsPage() {
               />
             </CardContent>
           </Card>
+          </TabsContent>
         )
-      })}
+        })}
+      </Tabs>
     </div>
   )
 }

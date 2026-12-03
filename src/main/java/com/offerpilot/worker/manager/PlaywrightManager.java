@@ -1714,7 +1714,7 @@ public class PlaywrightManager {
         setLoginStatus("zhilian", true);
 
         // 登录成功时保存 Cookie 到数据库
-        saveZhilianCookiesToDatabase("login success");
+        saveZhilianCookiesToDatabase("登录成功");
     }
 
     /**
@@ -1847,7 +1847,7 @@ public class PlaywrightManager {
         setLoginStatus("liepin", true);
 
         // 登录成功时保存 Cookie 到数据库
-        saveLiepinCookiesToDatabase("login success");
+        saveLiepinCookiesToDatabase("登录成功");
     }
 
     /**
@@ -1963,7 +1963,7 @@ public class PlaywrightManager {
 
         // 登录成功时保存 Cookie 到数据库（仅 boss 平台）
         if ("boss".equals(platform)) {
-            saveBossCookiesToDatabase("login success");
+            saveBossCookiesToDatabase("登录成功");
         }
     }
 

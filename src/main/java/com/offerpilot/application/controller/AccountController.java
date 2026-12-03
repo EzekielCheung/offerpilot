@@ -194,7 +194,7 @@ public class AccountController {
             if (!a.isActive()) {
                 return ResponseEntity.ok(Map.of("success", false, "message", "只能保存当前账号的 Cookie"));
             }
-            playwrightManager.saveCookiesToDb(a.getPlatform(), "account save");
+            playwrightManager.saveCookiesToDb(a.getPlatform(), "手动保存");
             return ResponseEntity.ok(Map.of("success", true, "message", "登录态已保存到「" + a.getName() + "」"));
         } catch (Exception e) {
             return bad(e.getMessage());
@@ -217,7 +217,7 @@ public class AccountController {
                 case "zhilian" -> playwrightManager.clearZhilianCookies();
                 default -> throw new IllegalArgumentException("不支持的平台: " + a.getPlatform());
             }
-            accountService.clearCookie(a.getPlatform(), "manual logout");
+            accountService.clearCookie(a.getPlatform(), "手动退出");
             accountService.markStatus(id, "logged_out");
             return ResponseEntity.ok(Map.of("success", true, "message", "已退出「" + a.getName() + "」"));
         } catch (Exception e) {
@@ -230,7 +230,7 @@ public class AccountController {
         m.put("id", a.getId());
         m.put("platform", a.getPlatform());
         m.put("name", a.getName());
-        m.put("remark", a.getRemark());
+        m.put("remark", localizeRemark(a.getRemark()));
         m.put("active", a.isActive());
         m.put("status", a.getStatus());
         m.put("hasCookie", a.getCookieValue() != null && !a.getCookieValue().isBlank());
@@ -241,6 +241,21 @@ public class AccountController {
         m.put("createdAt", a.getCreatedAt());
         m.put("updatedAt", a.getUpdatedAt());
         return m;
+    }
+
+    /** 历史库里存的是英文备注，展示时映射成中文，不必改数据库 */
+    private static String localizeRemark(String remark) {
+        if (remark == null) {
+            return "";
+        }
+        return switch (remark.trim()) {
+            case "manual save", "account save" -> "手动保存";
+            case "manual logout" -> "手动退出";
+            case "login success" -> "登录成功";
+            case "seed" -> "初始化";
+            case "migrated from cookie" -> "从旧登录态迁移";
+            default -> remark;
+        };
     }
 
     private Long currentActiveId(String platform) {
