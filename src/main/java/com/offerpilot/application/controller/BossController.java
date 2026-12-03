@@ -149,6 +149,32 @@ public class BossController {
     }
 
     /**
+     * 暂停投递（断点续跑）：任务保持运行中，worker 停在最近的检查点等待，
+     * 页面/进度/去重集合都保留；回消息后调 /resume 从断点接着投。
+     */
+    @PostMapping("/pause")
+    public ResponseEntity<Map<String, Object>> pauseBoss() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = bossJobService.pauseDelivery();
+        response.put("success", ok);
+        response.put("paused", true);
+        response.put("message", ok ? "投递已暂停，回消息后点「继续投递」从断点接着跑"
+                : "没有正在运行的Boss任务，无需暂停");
+        return ResponseEntity.ok(response);
+    }
+
+    /** 恢复投递：worker 在下一个检查点自然继续，无需重新点开始 */
+    @PostMapping("/resume")
+    public ResponseEntity<Map<String, Object>> resumeBoss() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = bossJobService.resumeDelivery();
+        response.put("success", ok);
+        response.put("paused", !ok);
+        response.put("message", ok ? "投递已恢复，从断点继续" : "任务当前不在暂停状态");
+        return ResponseEntity.ok(response);
+    }
+
+    /**
      * 开/关自动续跑。
      * <p>语义：一轮跑完后自动等 3 分钟再开下一轮，最多 6 轮。<b>不做 0 投递刹车</b>。
      * 终止条件只有三个：用户点停止、Boss 提示今日沟通上限、跑满 6 轮。

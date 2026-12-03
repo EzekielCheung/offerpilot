@@ -33,8 +33,13 @@ public class LiepinJobService implements JobPlatformService {
     private final ObjectProvider<Liepin> liepinProvider;
     private final StartCooldown startCooldown;
     private final TaskStateStore taskStateStore;
+    /** 断点续跑：暂停闸门 */
+    private final DeliveryPauseGate pauseGate;
     /** 读取"已投递"岗位，作为跨轮去重集合的初始值 */
     private final com.offerpilot.application.service.LiepinService liepinService;
+
+    /** 本次任务的进度回调引用，供 pause/resume 时主动推一条状态消息给前端 */
+    private volatile Consumer<JobProgressMessage> progressCallbackRef;
 
     // 运行状态标志
     private volatile boolean isRunning = false;
@@ -129,6 +134,9 @@ public class LiepinJobService implements JobPlatformService {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务正在启动中，请勿重复点击"));
             return;
         }
+        progressCallbackRef = progressCallback;
+        // 新一轮开始：清掉上一轮可能残留的暂停态
+        pauseGate.clear(PLATFORM);
 
         // 收尾原因：写进 taskStateStore，供"上次任务是怎么结束的"这条线索使用
         String deliveredSummary = "已结束";
@@ -285,7 +293,13 @@ public class LiepinJobService implements JobPlatformService {
                     liepin.setJudgedJobIds(judgedJobIds);
                     liepin.setConfig(config);
                     liepin.setProgressCallback(cb);
-                    liepin.setShouldStopCallback(this::shouldStop);
+                    // 断点续跑：暂停时原地阻塞在检查点，恢复后返回原始 shouldStop 接着走
+                    java.util.function.BooleanSupplier rawStop = this::shouldStop;
+                    liepin.setShouldStopCallback(() -> {
+                        pauseGate.awaitIfPaused(PLATFORM, rawStop,
+                                () -> playwrightManager.heartbeat(PLATFORM));
+                        return shouldStop();
+                    });
 
                     // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
                     deliveredCount = playwrightManager.callOnPlaywright("liepin", liepin::execute);
@@ -472,6 +486,9 @@ public class LiepinJobService implements JobPlatformService {
             autoContinueCountdown = 0;
             isRunning = false;
             shouldStop = false;
+            // 任务收尾：清掉暂停态与回调引用，别让"暂停"残留到下一轮
+            pauseGate.clear(PLATFORM);
+            progressCallbackRef = null;
             // 释放启动门：必须是最后一步，保证"任务真的结束了"才允许下一次启动
             startGuard.set(false);
             // 记录收尾时刻：拦住"刚结束就重启"，这是最容易被站点判定为机器行为的一种
@@ -505,9 +522,16 @@ public class LiepinJobService implements JobPlatformService {
     private boolean sleepForAutoContinue(long millis) {
         long deadline = System.currentTimeMillis() + millis;
         while (System.currentTimeMillis() < deadline) {
+            // 暂停期间倒计时冻结，并持续打心跳避免看门狗误判卡死
+            pauseGate.awaitIfPaused(PLATFORM, this::shouldStop,
+                    () -> playwrightManager.heartbeat(PLATFORM));
             if (shouldStop()) {
                 autoContinueCountdown = 0;
                 return false;
+            }
+            // 暂停跨越了整个休整窗口：恢复后直接进入下一轮，不再补等
+            if (System.currentTimeMillis() >= deadline) {
+                break;
             }
             int remainSec = (int) ((deadline - System.currentTimeMillis()) / 1000);
             autoContinueCountdown = Math.max(0, remainSec);
@@ -523,6 +547,34 @@ public class LiepinJobService implements JobPlatformService {
         return true;
     }
 
+    /** 暂停投递：任务保持运行中，只让 worker 停在最近检查点等待恢复 */
+    public boolean pauseDelivery() {
+        if (!isRunning) {
+            log.info("[{}] 没有运行中的任务，暂停请求忽略", PLATFORM);
+            return false;
+        }
+        pauseGate.pause(PLATFORM);
+        Consumer<JobProgressMessage> cb = progressCallbackRef;
+        if (cb != null) {
+            cb.accept(JobProgressMessage.warning(PLATFORM,
+                    "投递已暂停，任务停在最近的检查点等待恢复；期间不会重新导航、不会重复投递"));
+        }
+        return true;
+    }
+
+    /** 恢复投递：worker 在下一个检查点自然继续 */
+    public boolean resumeDelivery() {
+        if (!pauseGate.isPaused(PLATFORM)) {
+            return false;
+        }
+        pauseGate.resume(PLATFORM);
+        Consumer<JobProgressMessage> cb = progressCallbackRef;
+        if (cb != null) {
+            cb.accept(JobProgressMessage.success(PLATFORM, "投递已恢复，从断点继续"));
+        }
+        return true;
+    }
+
     @Override
     public void stopDelivery() {
         if (!isRunning) {
@@ -530,6 +582,8 @@ public class LiepinJobService implements JobPlatformService {
             return;
         }
         log.info("收到停止猎聘任务请求");
+        // 停止要能打断暂停：先解除暂停，否则 worker 卡在闸门里看不到 shouldStop
+        pauseGate.resume(PLATFORM);
         // 单独记一笔：finally 里靠它区分"被停止"与"自然跑完"，不要和 shouldStop 复用一个变量
         // —— shouldStop 会在收尾时被重置，而这里要保留到落库那一刻
         stopRequested = true;
@@ -553,6 +607,9 @@ public class LiepinJobService implements JobPlatformService {
         status.put("platform", PLATFORM);
         status.put("isRunning", isRunning);
         status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
+        // 断点续跑：暂停中仍算"运行中"，前端据此把按钮切成「继续投递」
+        status.put("paused", pauseGate.isPaused(PLATFORM));
+        status.put("pausedForMillis", pauseGate.pausedForMillis(PLATFORM));
         // 上次任务的落库快照：进程重启后前端仍能显示"上次跑到哪、怎么结束的"
         TaskStateStore.RunState last = taskStateStore.lastRun(PLATFORM);
         if (last != null) {

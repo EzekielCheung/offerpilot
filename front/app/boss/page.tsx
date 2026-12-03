@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
-import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
+import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiPause, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -105,6 +105,8 @@ export default function BossPage() {
   // 提示条自动消失的定时器句柄：组件卸载时必须清掉，否则会在已卸载组件上 setState
   const loginTipTimerRef = useRef<number | null>(null)
   const [isDelivering, setIsDelivering] = useState(false)
+  // 断点续跑：暂停中仍算"运行中"（isDelivering=true），用这个字段单独区分按钮该显示「暂停」还是「继续」
+  const [isPaused, setIsPaused] = useState(false)
   // 账号级封禁冷却：后端 /api/boss/status 早就返回了 banned / banRemainingMs / banReason，
   // 但前端一直没消费 —— 结果 403 收尾后按钮无声变回「开始投递」，用户不知道为什么，
   // 反复点开始（实测 13:18~13:35 连点 5 次全被拒）。这里把状态显式渲染出来。
@@ -355,6 +357,8 @@ export default function BossPage() {
       if (data && typeof data.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
+      // 断点续跑：同步暂停态，页面刷新后按钮也能正确显示「继续投递」
+      setIsPaused(data?.paused === true)
       // 封禁冷却：用后端给的实时剩余毫秒，5 秒轮询一次自然就是倒计时。
       // 只在 banned=true 时采信，避免后端字段缺失时把 0 当成解封。
       const remaining = Number(data?.banRemainingMs) || 0
@@ -534,6 +538,7 @@ export default function BossPage() {
   const handleStartDelivery = async () => {
     try {
       setIsDelivering(true)
+      setIsPaused(false)
       const response = await fetch(`${API_BASE}/api/boss/start`, {
         method: 'POST',
       })
@@ -562,8 +567,38 @@ export default function BossPage() {
     }
   }
 
+  const handlePauseDelivery = async () => {
+    try {
+      setIsPaused(true)
+      const response = await fetch(`${API_BASE}/api/boss/pause`, { method: 'POST' })
+      const data = await response.json()
+      if (!data.success) {
+        setIsPaused(false)
+        console.warn('暂停失败：', data.message)
+      }
+    } catch (error) {
+      setIsPaused(false)
+      console.error('Failed to pause delivery:', error)
+    }
+  }
+
+  const handleResumeDelivery = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/boss/resume`, { method: 'POST' })
+      const data = await response.json()
+      if (data.success) {
+        setIsPaused(false)
+      } else {
+        console.warn('恢复失败：', data.message)
+      }
+    } catch (error) {
+      console.error('Failed to resume delivery:', error)
+    }
+  }
+
   const handleStopDelivery = async () => {
     try {
+      setIsPaused(false)
       const response = await fetch(`${API_BASE}/api/boss/stop`, {
         method: 'POST',
       })
@@ -690,9 +725,21 @@ export default function BossPage() {
                 <BiStop className="mr-1" /> 账号封禁 · {cooldownText}后解封
               </Button>
             ) : isDelivering ? (
-              <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiStop className="mr-1" /> 停止投递
-              </Button>
+              <>
+                {/* 断点续跑：暂停/继续与停止并列；暂停时任务仍在运行，只是停在检查点等待 */}
+                {isPaused ? (
+                  <Button onClick={handleResumeDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPlay className="mr-1" /> 继续投递
+                  </Button>
+                ) : (
+                  <Button onClick={handlePauseDelivery} size="sm" className="rounded-full bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPause className="mr-1" /> 暂停投递
+                  </Button>
+                )}
+                <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                  <BiStop className="mr-1" /> 停止投递
+                </Button>
+              </>
             ) : (
               <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
                 <BiPlay className="mr-1" /> 开始投递

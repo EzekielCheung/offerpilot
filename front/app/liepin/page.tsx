@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiMoney, BiTime, BiBarChart, BiPlay, BiStop, BiLogOut } from 'react-icons/bi'
+import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiMoney, BiTime, BiBarChart, BiPlay, BiPause, BiStop, BiLogOut } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -103,6 +103,8 @@ export default function LiepinPage() {
   const [isCustomCity, setIsCustomCity] = useState(false) // 是否手动输入城市
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
+  // 断点续跑：暂停中仍算"运行中"，用这个字段区分按钮显示「暂停」还是「继续」
+  const [isPaused, setIsPaused] = useState(false)
   // 第三态：上一轮任务已经自己跑完了（不是被停的）。
   // 没有这个状态时，"跑完"和"被停"都只是 isDelivering=false，
   // 按钮一律翻成「开始投递」，用户分不清，就会觉得"又被取消了"。
@@ -260,6 +262,8 @@ export default function LiepinPage() {
       const data = await response.json()
       if (data && typeof data.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
+        // 断点续跑：同步暂停态，页面刷新后按钮也能正确显示「继续投递」
+        setIsPaused(data?.paused === true)
         // 运行中不显示"上一轮跑完"的提示，避免两条信息互相打断
         if (data.isRunning) {
           setLastRunDone(null)
@@ -354,6 +358,7 @@ export default function LiepinPage() {
   const handleStartDelivery = async () => {
     try {
       setIsDelivering(true)
+      setIsPaused(false)
       // 点了开始就把"上轮跑完了"的标记清掉：新一轮已经在跑，旧的结论不该留着
       setLastRunDone(null)
       setStartGuard(true)
@@ -377,10 +382,41 @@ export default function LiepinPage() {
     }
   }
 
+  const handlePauseDelivery = async () => {
+    if (startGuard) return
+    try {
+      setIsPaused(true)
+      const response = await fetch(`${API_BASE}/api/liepin/pause`, { method: 'POST' })
+      const data = await response.json()
+      if (!data.success) {
+        setIsPaused(false)
+        console.warn('暂停失败：', data.message)
+      }
+    } catch (error) {
+      setIsPaused(false)
+      console.error('Failed to pause delivery:', error)
+    }
+  }
+
+  const handleResumeDelivery = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/liepin/resume`, { method: 'POST' })
+      const data = await response.json()
+      if (data.success) {
+        setIsPaused(false)
+      } else {
+        console.warn('恢复失败：', data.message)
+      }
+    } catch (error) {
+      console.error('Failed to resume delivery:', error)
+    }
+  }
+
   const handleStopDelivery = async () => {
     // 刚点完「开始投递」的 2.5 秒内不响应，避免双击误停
     if (startGuard) return
     try {
+      setIsPaused(false)
       const response = await fetch(`${API_BASE}/api/liepin/stop`, {
         method: 'POST',
       })
@@ -467,9 +503,21 @@ export default function LiepinPage() {
                 <BiPlay className="mr-1" /> 请先登录猎聘
               </Button>
             ) : isDelivering ? (
-              <Button onClick={handleStopDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiStop className="mr-1" /> {startGuard ? '启动中...' : '停止投递'}
-              </Button>
+              <>
+                {/* 断点续跑：暂停/继续与停止并列 */}
+                {isPaused ? (
+                  <Button onClick={handleResumeDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPlay className="mr-1" /> 继续投递
+                  </Button>
+                ) : (
+                  <Button onClick={handlePauseDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPause className="mr-1" /> 暂停投递
+                  </Button>
+                )}
+                <Button onClick={handleStopDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                  <BiStop className="mr-1" /> {startGuard ? '启动中...' : '停止投递'}
+                </Button>
+              </>
             ) : (
               <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
                 <BiPlay className="mr-1" /> 开始投递

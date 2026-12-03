@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiLogIn, BiLogOut, BiSave, BiBriefcase, BiPlay, BiStop } from 'react-icons/bi'
+import { BiLogIn, BiLogOut, BiSave, BiBriefcase, BiPlay, BiPause, BiStop } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -72,6 +72,8 @@ interface ZhilianOptions { city: Option[] }
 export default function ZhilianPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
+  // 断点续跑：暂停中仍算"运行中"，用这个字段区分按钮显示「暂停」还是「继续」
+  const [isPaused, setIsPaused] = useState(false)
   // 启动后的短暂保护期：防止双击「开始投递」时，第二下点在刚切换出来的「停止」上
   const [startGuard, setStartGuard] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
@@ -220,6 +222,8 @@ export default function ZhilianPage() {
       if (data && typeof data.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
+      // 断点续跑：同步暂停态，页面刷新后按钮也能正确显示「继续投递」
+      setIsPaused(data?.paused === true)
       // 上次任务是被进程重启打断的：明确告诉用户，别让它无声地变回「开始投递」
       if (data?.interrupted) {
         setLoginTip('上次任务被进程重启打断，未正常收尾')
@@ -290,6 +294,7 @@ export default function ZhilianPage() {
   const handleStartDelivery = async () => {
     try {
       setIsDelivering(true)
+      setIsPaused(false)
       setStartGuard(true)
       window.setTimeout(() => setStartGuard(false), 2500)
       const response = await fetch(`${API_BASE}/api/zhilian/start`, { method: 'POST' })
@@ -300,10 +305,31 @@ export default function ZhilianPage() {
     }
   }
 
+  const handlePauseDelivery = async () => {
+    if (startGuard) return
+    try {
+      setIsPaused(true)
+      const response = await fetch(`${API_BASE}/api/zhilian/pause`, { method: 'POST' })
+      const data = await response.json()
+      if (!data.success) setIsPaused(false)
+    } catch (error) {
+      setIsPaused(false)
+    }
+  }
+
+  const handleResumeDelivery = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/zhilian/resume`, { method: 'POST' })
+      const data = await response.json()
+      if (data.success) setIsPaused(false)
+    } catch (error) {}
+  }
+
   const handleStopDelivery = async () => {
     // 刚点完「开始投递」的 2.5 秒内不响应，避免双击误停
     if (startGuard) return
     try {
+      setIsPaused(false)
       const response = await fetch(`${API_BASE}/api/zhilian/stop`, { method: 'POST' })
       const data = await response.json()
       if (data.success) setIsDelivering(false)
@@ -377,9 +403,21 @@ export default function ZhilianPage() {
                 <BiPlay className="mr-1" /> 请先登录智联招聘
               </Button>
             ) : isDelivering ? (
-              <Button onClick={handleStopDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiStop className="mr-1" /> {startGuard ? '启动中...' : '停止投递'}
-              </Button>
+              <>
+                {/* 断点续跑：暂停/继续与停止并列 */}
+                {isPaused ? (
+                  <Button onClick={handleResumeDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPlay className="mr-1" /> 继续投递
+                  </Button>
+                ) : (
+                  <Button onClick={handlePauseDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                    <BiPause className="mr-1" /> 暂停投递
+                  </Button>
+                )}
+                <Button onClick={handleStopDelivery} size="sm" disabled={startGuard} className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+                  <BiStop className="mr-1" /> {startGuard ? '启动中...' : '停止投递'}
+                </Button>
+              </>
             ) : (
               <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
                 <BiPlay className="mr-1" /> 开始投递

@@ -44,6 +44,29 @@ public class LiepinController {
     @Autowired
     private LiveActivityStore liveActivityStore;
 
+    /** 暂停投递（断点续跑）：停在最近检查点等待，回消息后 /resume 接着投 */
+    @PostMapping("/pause")
+    public ResponseEntity<Map<String, Object>> pauseLiepinJob() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = liepinJobService.pauseDelivery();
+        response.put("success", ok);
+        response.put("paused", true);
+        response.put("message", ok ? "投递已暂停，回消息后点「继续投递」从断点接着跑"
+                : "没有正在运行的猎聘任务，无需暂停");
+        return ResponseEntity.ok(response);
+    }
+
+    /** 恢复投递：worker 在下一个检查点自然继续 */
+    @PostMapping("/resume")
+    public ResponseEntity<Map<String, Object>> resumeLiepinJob() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = liepinJobService.resumeDelivery();
+        response.put("success", ok);
+        response.put("paused", !ok);
+        response.put("message", ok ? "投递已恢复，从断点继续" : "任务当前不在暂停状态");
+        return ResponseEntity.ok(response);
+    }
+
     /**
      * 检查登录状态
      * @return 登录状态信息

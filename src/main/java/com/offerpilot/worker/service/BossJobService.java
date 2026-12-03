@@ -30,8 +30,17 @@ public class BossJobService implements JobPlatformService {
     private final ObjectProvider<Boss> bossProvider;
     private final StartCooldown startCooldown;
     private final TaskStateStore taskStateStore;
+    /** 断点续跑：暂停闸门 */
+    private final DeliveryPauseGate pauseGate;
     /** 读取"已沟通"岗位的 encryptId，作为跨轮去重集合的初始值 */
     private final com.offerpilot.application.service.BossService bossService;
+
+    /**
+     * 本次任务的进度回调引用，供 pause/resume 时主动推一条状态消息给前端。
+     * <p>executeDelivery 抢到启动门后赋值；controller 传进来的回调本身已接了
+     * SSE + LiveActivityStore，所以这里 accept 一条消息，仪表盘"当前状态"会同步更新。</p>
+     */
+    private volatile java.util.function.Consumer<JobProgressMessage> progressCallbackRef;
 
     // 任务运行状态
     private volatile boolean isRunning = false;
@@ -140,6 +149,9 @@ public class BossJobService implements JobPlatformService {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务正在启动中，请勿重复点击"));
             return;
         }
+        progressCallbackRef = progressCallback;
+        // 新一轮开始：清掉上一轮可能残留的暂停态，避免"上次暂停没恢复 → 这次一启动就挂住"
+        pauseGate.clear(PLATFORM);
 
         // 收尾原因：写进 taskStateStore，供"上次任务是怎么结束的"这条线索使用
         String deliveredSummary = "已结束";
@@ -318,7 +330,15 @@ public class BossJobService implements JobPlatformService {
                     boss.setChattedEncryptIds(chattedEncryptIds);
                     boss.setConfig(config);
                     boss.setProgressCallback(bossCallback);
-                    boss.setShouldStopCallback(this::shouldStop);
+                    // 断点续跑：把停止回调包一层。worker 在所有检查点（岗位/关键词/
+                    // RiskGuard 随机等待）都会调它；暂停时它原地阻塞等恢复，恢复后
+                    // 返回原始 shouldStop（false）→ worker 从当前位置接着走，不重导航。
+                    java.util.function.BooleanSupplier rawStop = this::shouldStop;
+                    boss.setShouldStopCallback(() -> {
+                        pauseGate.awaitIfPaused(PLATFORM, rawStop,
+                                () -> playwrightManager.heartbeat(PLATFORM));
+                        return shouldStop();
+                    });
                     boss.prepare();
 
                     // 整个投递流程必须跑在 Playwright 专用线程上。
@@ -498,6 +518,9 @@ public class BossJobService implements JobPlatformService {
             isRunning = false;
             shouldStop = false;
             runningSince = 0L;
+            // 任务收尾：无论正常结束/停止/异常，都清掉暂停态，别让"暂停"残留到下一轮
+            pauseGate.clear(PLATFORM);
+            progressCallbackRef = null;
             // 释放启动门：必须是最后一步，保证"任务真的结束了"才允许下一次启动
             startGuard.set(false);
             // 记录收尾时刻：拦住"刚结束就重启"，这是最容易被站点判定为机器行为的一种
@@ -530,9 +553,17 @@ public class BossJobService implements JobPlatformService {
     private boolean sleepForAutoContinue(long millis) {
         long deadline = System.currentTimeMillis() + millis;
         while (System.currentTimeMillis() < deadline) {
+            // 暂停期间倒计时冻结：用户回消息可能几分钟，不该让休整悄悄走完、
+            // 等他回来发现已经偷偷开了下一轮。暂停也持续打心跳，避免看门狗误判。
+            pauseGate.awaitIfPaused(PLATFORM, this::shouldStop,
+                    () -> playwrightManager.heartbeat(PLATFORM));
             if (shouldStop()) {
                 autoContinueCountdown = 0;
                 return false;
+            }
+            // 暂停期间 deadline 已经过去：恢复后不再多等，直接进入下一轮
+            if (System.currentTimeMillis() >= deadline) {
+                break;
             }
             int remainSec = (int) ((deadline - System.currentTimeMillis()) / 1000);
             autoContinueCountdown = Math.max(0, remainSec);
@@ -548,12 +579,49 @@ public class BossJobService implements JobPlatformService {
         return true;
     }
 
+    /**
+     * 暂停投递（断点续跑）：任务保持"运行中"，只让 worker 停在最近的检查点等待。
+     *
+     * <p>与 {@link #stopDelivery()} 的区别：停止会收尾、释放启动门、下次从头重跑；
+     * 暂停只是原地挂起，页面和进度都保留，恢复后从断点接着投。</p>
+     *
+     * @return true 表示暂停生效；false 表示当前没有运行中的任务
+     */
+    public boolean pauseDelivery() {
+        if (!isRunning) {
+            log.info("[{}] 没有运行中的任务，暂停请求忽略", PLATFORM);
+            return false;
+        }
+        pauseGate.pause(PLATFORM);
+        Consumer<JobProgressMessage> cb = progressCallbackRef;
+        if (cb != null) {
+            cb.accept(JobProgressMessage.warning(PLATFORM,
+                    "投递已暂停，任务停在最近的检查点等待恢复；期间不会重新导航、不会重复投递"));
+        }
+        return true;
+    }
+
+    /** 恢复投递：worker 在下一个检查点自然继续，无需重新点"开始投递" */
+    public boolean resumeDelivery() {
+        if (!pauseGate.isPaused(PLATFORM)) {
+            return false;
+        }
+        pauseGate.resume(PLATFORM);
+        Consumer<JobProgressMessage> cb = progressCallbackRef;
+        if (cb != null) {
+            cb.accept(JobProgressMessage.success(PLATFORM, "投递已恢复，从断点继续"));
+        }
+        return true;
+    }
+
     @Override
     public void stopDelivery() {
         if (!isRunning) {
             return;
         }
         log.info("收到停止Boss投递任务的请求");
+        // 停止要能打断暂停：先解除暂停，否则 worker 卡在闸门里看不到 shouldStop
+        pauseGate.resume(PLATFORM);
         // 单独记一笔：finally 里靠它区分"被停止"与"自然跑完"，
         // 看门狗也靠它判断"这是真的用户停止，不是轮间休整"
         stopRequested = true;
@@ -622,6 +690,10 @@ public class BossJobService implements JobPlatformService {
         status.put("platform", PLATFORM);
         status.put("isRunning", isRunning);
         status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
+        // 断点续跑：暂停中仍算"运行中"，前端据此把按钮切成「继续投递」
+        boolean paused = pauseGate.isPaused(PLATFORM);
+        status.put("paused", paused);
+        status.put("pausedForMillis", pauseGate.pausedForMillis(PLATFORM));
         // 上次任务的落库快照：进程重启后前端仍能显示"上次跑到哪、怎么结束的"
         TaskStateStore.RunState last = taskStateStore.lastRun(PLATFORM);
         if (last != null) {

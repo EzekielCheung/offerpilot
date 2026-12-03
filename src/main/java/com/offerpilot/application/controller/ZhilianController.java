@@ -276,6 +276,29 @@ public class ZhilianController {
         }
     }
 
+    /** 暂停投递（断点续跑）：停在最近检查点等待，回消息后 /resume 接着投 */
+    @PostMapping("/pause")
+    public ResponseEntity<Map<String, Object>> pauseZhilianJob() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = zhilianJobService.pauseDelivery();
+        response.put("success", ok);
+        response.put("paused", true);
+        response.put("message", ok ? "投递已暂停，回消息后点「继续投递」从断点接着跑"
+                : "没有正在运行的智联任务，无需暂停");
+        return ResponseEntity.ok(response);
+    }
+
+    /** 恢复投递：worker 在下一个检查点自然继续 */
+    @PostMapping("/resume")
+    public ResponseEntity<Map<String, Object>> resumeZhilianJob() {
+        Map<String, Object> response = new HashMap<>();
+        boolean ok = zhilianJobService.resumeDelivery();
+        response.put("success", ok);
+        response.put("paused", !ok);
+        response.put("message", ok ? "投递已恢复，从断点继续" : "任务当前不在暂停状态");
+        return ResponseEntity.ok(response);
+    }
+
     /**
      * 停止智联招聘任务
      * @return 响应结果
