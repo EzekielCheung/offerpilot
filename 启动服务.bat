@@ -15,11 +15,13 @@ rem ============================================================
 rem ---- Locate JDK ----
 set "JDK_HOME="
 if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JDK_HOME=%JAVA_HOME%"
+if not defined JDK_HOME if exist "D:\tools\JDK21\bin\java.exe" set "JDK_HOME=D:\tools\JDK21"
 if not defined JDK_HOME if exist "E:\Git_doc\jdk-21\bin\java.exe" set "JDK_HOME=E:\Git_doc\jdk-21"
 if not defined JDK_HOME if exist "C:\Program Files\Java\jdk-21\bin\java.exe" set "JDK_HOME=C:\Program Files\Java\jdk-21"
 
 if not defined JDK_HOME (
     echo [ERROR] JDK 21 not found. Please install JDK 21 or edit the JDK path in this script.
+    echo         Checked: JAVA_HOME, D:\tools\JDK21, E:\Git_doc\jdk-21, C:\Program Files\Java\jdk-21
     pause
     exit /b 1
 )
