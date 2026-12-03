@@ -1,5 +1,7 @@
 package com.offerpilot.worker.liepin;
 
+import com.offerpilot.worker.utils.AccountBlockGuard;
+import com.offerpilot.worker.utils.AccountBlockedException;
 import com.offerpilot.worker.utils.JobRelevance;
 import com.offerpilot.worker.utils.PlaywrightUtil;
 import com.offerpilot.worker.utils.RiskGuard;
@@ -104,6 +106,86 @@ public class Liepin {
     private PlaywrightManager playwrightManager;
     /** 统一风控：岗位间隔、单次上限、验证页识别、失败退避 */
     private final RiskGuard riskGuard = new RiskGuard("liepin", "猎聘");
+
+    /**
+     * 账号级封禁（403 / 访问受限）状态。
+     *
+     * <p><b>为什么补这一套（2026-12-03）：</b>猎聘原来只认「验证页」，
+     * 撞上账号级拦截时表现为「列表没渲染出来 → 记一条 warn → 换关键词继续」，
+     * 而账号此刻正被站点拒绝，每多发一条请求都是在加深标记。
+     * 判定和解封时间解析统一走 {@link AccountBlockGuard}。</p>
+     *
+     * <p>只在本轮内有效：{@link #execute()} 开头复位，service 在轮结束后读它还原因，
+     * 真正的冷却由 {@code StartCooldown.markBanned} 落库（扛进程重启）。</p>
+     */
+    private volatile boolean accountBlocked = false;
+    /** 命中封禁时的页面 URL，用于日志与冷却原因 */
+    private volatile String accountBlockedUrl = "";
+    /** 站点在拦截页上给出的解封时刻（epoch 毫秒），0 表示没解析到、回落默认冷却 */
+    private volatile long accountBlockedUntil = 0L;
+
+    /** 本次运行是否命中账号级封禁（供 JobService 决定是否记账 + 停止续跑） */
+    public boolean isAccountBlocked() {
+        return accountBlocked;
+    }
+
+    /** 命中封禁的页面 URL（未命中返回空串） */
+    public String getAccountBlockedUrl() {
+        return accountBlockedUrl;
+    }
+
+    /** 站点给出的解封时刻（epoch 毫秒），0 表示没读到 */
+    public long getAccountBlockedUntil() {
+        return accountBlockedUntil;
+    }
+
+    /**
+     * 复核当前页面是不是账号级拦截页；命中就置位并抛 {@link AccountBlockedException}。
+     *
+     * <p>抛异常而不是「返回 true 让调用方跳过」：跳过等于换关键词继续发请求，
+     * 而账号此刻是被站点拒绝的状态。异常能穿透各层的兜底 catch，
+     * 一路传到 {@link #execute()} 的最外层，那里才真正结束整轮。</p>
+     *
+     * @param scene 日志用的场景名（搜索结果页 / 岗位列表 / 投递后 …）
+     */
+    private void checkAccountBlocked(String scene) {
+        if (detectAccountBlocked(scene)) {
+            throw new AccountBlockedException("liepin", accountBlockedUrl);
+        }
+    }
+
+    /**
+     * 只判定并置位，不抛异常。
+     *
+     * <p>给「兜底 catch」用的：页面可能在某个操作<b>进行期间</b>才被换成拦截页
+     * （典型是等岗位列表超时之后才发现是 403），此时异常本身只是一个 TimeoutError，
+     * 光看异常类型根本看不出是封禁。兜底分支里补这一次静默判定，才不会把它
+     * 当成「这个关键词没结果」跳过（2026-12-03）。</p>
+     *
+     * @return true 表示当前页面就是拦截页（并且状态已置位）
+     */
+    private boolean detectAccountBlocked(String scene) {
+        if (accountBlocked) {
+            return true;
+        }
+        if (!AccountBlockGuard.isBlockedPage("liepin", page)) {
+            return false;
+        }
+        String url = AccountBlockGuard.safeUrl(page);
+        accountBlocked = true;
+        accountBlockedUrl = url;
+        accountBlockedUntil = AccountBlockGuard.parseRestoreTime(page);
+        log.error("[猎聘] 在【{}】命中账号级封禁（403），立即停止整轮，不再换关键词重试：{}",
+                scene, AccountBlockGuard.shortUrl(url));
+        if (accountBlockedUntil > 0) {
+            log.warn("[猎聘] 站点页面给出的解封时间：{}（冷却将按此设置，而非固定 8 小时）",
+                    java.time.LocalDateTime.ofInstant(
+                            java.time.Instant.ofEpochMilli(accountBlockedUntil),
+                            java.time.ZoneId.systemDefault()));
+        }
+        info("猎聘账号被限制访问（403），本次任务立即停止，请勿重启重试");
+        return true;
+    }
 
     /** 每处理多少个岗位复核一次验证页 */
     private static final int VERIFY_PROBE_INTERVAL = 5;
@@ -289,6 +371,12 @@ public class Liepin {
         // 在开始执行前确保已注册接口监听
         prepare();
 
+        // 封禁状态是「一轮一个生命周期」：上一轮如果撞过 403，这里必须清掉，
+        // 否则本轮第一个检查点就会直接抛异常（状态由 service 在轮结束后读走）
+        accountBlocked = false;
+        accountBlockedUrl = "";
+        accountBlockedUntil = 0L;
+
         List<String> keywords = config.getKeywords();
         if (keywords == null || keywords.isEmpty()) {
             log.warn("未配置关键词，执行结束");
@@ -366,7 +454,18 @@ public class Liepin {
                     }
                 }
                 submit(keyword, cityCode);
+            } catch (AccountBlockedException blocked) {
+                // 账号级封禁不是「这个关键词失败」：换词重试只会继续给风控加证据。
+                // 直接结束整轮，由 LiepinJobService 写封禁冷却并停止续跑。
+                log.error("猎聘命中账号级封禁（403），结束本轮全部关键词", blocked);
+                return resultList.size();
             } catch (Exception e) {
+                // 页面可能是在这次操作「进行期间」才被换成拦截页的（等列表超时后才发现），
+                // 异常本身只是个超时，看不出封禁 —— 兜底分支必须补一次静默判定，
+                // 否则会被当成「这个关键词没结果」跳到下一个（2026-12-03）
+                if (detectAccountBlocked("关键词异常兜底")) {
+                    return resultList.size();
+                }
                 // 单个关键词/城市出问题不该让整个平台任务归零（原来一个超时就丢掉了后面 6 个关键词）
                 log.error("猎聘关键词【{}】城市【{}】投递失败，跳过继续下一个", keyword, cityCode, e);
                 info(String.format("【%s】投递异常，跳过该城市: %s", keyword, e.getMessage()));
@@ -379,6 +478,9 @@ public class Liepin {
                     // 恢复成功：重投当前这个关键词（它刚才因为页面挂掉没跑成）
                     try {
                         submit(keyword, cityCode);
+                    } catch (AccountBlockedException blocked) {
+                        log.error("猎聘浏览器恢复后重投时命中账号级封禁（403），结束本轮", blocked);
+                        return resultList.size();
                     } catch (Exception retryErr) {
                         log.error("猎聘浏览器恢复后重投【{}】仍失败，跳过", keyword, retryErr);
                         info(String.format("【%s】页面恢复后重投失败，跳过该城市", keyword));
@@ -851,6 +953,10 @@ public class Liepin {
         lastApiEntities = new ArrayList<>();
         parseSearchResponse(navigateAndCapture(targetUrl));
 
+        // 账号级封禁必须先于验证页判断：403 没有「完成验证」这条路，
+        // 用验证页逻辑去等会一直空转，而每次重试都在给风控加证据（2026-12-03）。
+        checkAccountBlocked("搜索结果页");
+
         // 已经重新导航到本关键词的搜索页并重抓了接口数据 → 卡片和 lastApiEntities 又对上了。
         // 这里清掉上一轮"中途换页"的标记，否则下一个关键词会一进来就跳过不投。
         pageSwitchedDuringVerify = false;
@@ -868,6 +974,8 @@ public class Liepin {
             // 验证通过后重新加载搜索页再抓一次数据
             lastApiEntities = new ArrayList<>();
             parseSearchResponse(navigateAndCapture(targetUrl));
+            // 过完验证的这次重载也可能直接落到拦截页（验证通过≠账号恢复），必须复核
+            checkAccountBlocked("验证后重载");
             // 已经在新页上重新导航到目标搜索页并重新抓了接口数据，
             // 卡片和 lastApiEntities 又对得上了 → 清掉"不要再投本页"的标记，
             // 否则这个关键词会一个都不投（标记本来是为"投递中途被换页"准备的）。
@@ -943,6 +1051,8 @@ public class Liepin {
                             ? clickAndCapture(() -> btn.first().click())
                             : clickAndCapture(() -> nextLi.first().click());
                     parseSearchResponse(pageResponse);
+                    // 翻页同样可能翻到拦截页：先分封禁（硬停），再分验证页（等人工）
+                    checkAccountBlocked("翻页");
                     // 翻完页复核验证页：命中就等人工（不超时、不结束任务），过了继续翻
                     if (riskGuard.isVerifyPage(page)) {
                         Page verifiedPage = riskGuard.waitForVerifyAndResolve(
@@ -1481,6 +1591,11 @@ public class Liepin {
                 info("收到停止指令，结束卡片遍历");
                 return;
             }
+            // 前面已经判定封禁 → 剩下的卡片一张都不点，直接抛给 execute 收尾。
+            // 这里用标志短路（不读页面），所以逐卡判断不会带来额外开销。
+            if (accountBlocked) {
+                throw new AccountBlockedException("liepin", accountBlockedUrl);
+            }
             // 本轮中途被弹去验证页、用户在新标签里过了验证 → 页面已经换成另一张了。
             // 此时继续按原来的 i 往下遍历会出两种错：新页的卡片数跟当前页的接口数据
             // （lastApiEntities）根本对不上，过滤判定会拿错岗位；而且新页是刚打开的
@@ -1784,6 +1899,9 @@ public class Liepin {
             // 每处理几个岗位复核一次验证页（读正文有 1.5 秒开销，不逐岗做）
             if (++verifyProbeCounter >= VERIFY_PROBE_INTERVAL) {
                 verifyProbeCounter = 0;
+                // 顺序不能反：403 是「账号被拒」，没有可完成的动作；
+                // 用验证页去等它只会一直空转（2026-12-03）
+                checkAccountBlocked("岗位列表");
                 if (riskGuard.isVerifyPage(page)) {
                     Page verifiedPage = riskGuard.waitForVerifyAndResolve(
                             page, this::shouldStop, this::info, null);
