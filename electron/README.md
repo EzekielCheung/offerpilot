@@ -39,7 +39,7 @@ electron/
 │   ├── paths.ts        resources / 数据目录 / JDK / Node / jar 定位
 │   └── logger.ts       客户端日志（后端 stdout 也汇到这里）
 ├── src/preload/        contextBridge 暴露面（sandbox 开启）
-├── src/renderer/       splash.html（启动遮罩）/ panel.html（浏览器画面）
+├── src/renderer/       splash.html（启动遮罩）/ panel.html（浏览器画面）/ logs.html（日志面板）
 ├── assets/             图标（icon.svg → icon.png → 由 builder 转 ico）
 ├── scripts/            资源拷贝、图标生成、运行时装配
 ├── runtime/            打包用的 JRE / node / jar（构建生成，不进仓库）
@@ -120,9 +120,17 @@ Patchright 好不容易抹平的反自动化痕迹会被抹掉，账号被判成
 
 状态码：`200` 正常、`409` 浏览器未启动、`504` 平台正忙（前端应降频）、`503` 其他失败。
 
-## 运行日志窗口
+## 运行日志（主窗口底部面板）
 
-入口：托盘「运行日志」，或主窗口里按 **Ctrl+Shift+L**。
+日志和投递界面在**同一个窗口**里，上下分屏——盯投递进度的同时就能看到后端在做什么，
+不用来回切窗口。
+
+- 展开 / 收起：**Ctrl+Shift+L**，或托盘「运行日志（底部面板）」，或面板右上角的 ×；
+- 面板挂在主窗口底部，高度 280px（窗口被拉矮时按 55% 压缩），窗口缩放会自动跟随；
+- 启动时加 `--open-logs` 可以直接带着面板起来，排障时省一步。
+
+实现上用的是 `WebContentsView` 挂在 `window.contentView` 上，**不是**往网页里注入 DOM：
+页面是 Next.js 构建产物，注入的节点随时可能被 React 的重渲染冲掉，原生视图不受页面结构影响。
 
 数据源就是 `%APPDATA%\OfferPilot\logs\client.log`——后端的 stdout/stderr 已经由主进程
 全量转写进去了，所以一份文件覆盖"客户端事件 + 后端日志"，不用另开通道。
@@ -133,15 +141,20 @@ Patchright 好不容易抹平的反自动化痕迹会被抹掉，账号被判成
 - 「暂停」只停 UI 接收，后台照常记录，恢复时把暂停期间的行一次性补上；
 - 「清空视图」不清文件，只是把当前视图清掉；「打开文件」用系统默认程序打开原文件。
 
-实现上有两个刻意的选择：
+三个刻意的选择：
 
 1. **轮询 stat，不用 `fs.watch`**：Windows 上 `fs.watch` 对"持续追加的同一个文件"偶尔丢事件，
-   表现是日志窗口看着看着就不动了。400ms 一次 `stat` 的开销可以忽略，换来不会静默失效。
+   表现是日志面板看着看着就不动了。400ms 一次 `stat` 的开销可以忽略，换来不会静默失效。
 2. **写入时剥掉 ANSI 颜色码**：后端 logback pattern 用了 `%clr`，stdout 里是 `\x1b[2m...`。
-   这些字节直接落盘后，日志窗口按"时间 + 级别 + 来源"切列会全部错位，记事本打开也是一片乱码。
+   这些字节直接落盘后，面板按"时间 + 级别 + 来源"切列会全部错位，记事本打开也是一片乱码。
    渲染层还会再剥一次，兼容磁盘上已有的旧日志。
+3. **stdout 断了要能扛住**：`console.log` 写已关闭的管道不会同步抛错，而是把 EPIPE 作为
+   stream 的 `error` 事件异步抛出来——没监听就变成 `uncaughtException`，Electron 会弹
+   "JavaScript error occurred in the main process" 把客户端卡死。现在给 `process.stdout`
+   和 `stderr` 挂了空监听并置灰，异常处理器也改用同步写文件（`logSync`）+ 重入开关，
+   避免"处理异常时又写控制台"的递归。
 
-窗口关掉的瞬间就停止跟随，不读文件；DOM 最多保留 2000 行，超出从头部裁掉。
+面板收起时立刻停止跟随，不读文件；DOM 最多保留 2000 行，超出从头部裁掉。
 
 ## 打包
 

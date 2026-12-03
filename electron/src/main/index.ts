@@ -5,7 +5,7 @@
  * 而不是盯着一个没有任何反馈的桌面。后端就绪后再创建真正的主窗口、关掉遮罩，
  * 这样主窗口的第一帧就是可用界面，不会出现白屏或"连接不上"的错误页。
  */
-import { app, BrowserWindow, dialog, Menu } from 'electron'
+import { app, BrowserWindow, dialog, Menu, WebContentsView } from 'electron'
 import { Backend } from './backend'
 import { BACKEND_PORT } from './constants'
 import { registerIpc } from './ipc'
@@ -14,7 +14,7 @@ import { log, logSync, closeLogger } from './logger'
 import { resolveDataRoot } from './paths'
 import { createTray, type TrayHandle } from './tray'
 import {
-  createLogWindow,
+  createLogView,
   createMainWindow,
   createPanelWindow,
   createSplash,
@@ -27,8 +27,13 @@ const APP_USER_MODEL_ID = 'com.offerpilot.desktop'
 let splash: BrowserWindow | null = null
 let mainWindow: BrowserWindow | null = null
 let panelWindow: BrowserWindow | null = null
-let logWindow: BrowserWindow | null = null
 let tray: TrayHandle | null = null
+
+/** 日志面板：挂在主窗口底部的原生视图，跟投递界面同屏 */
+let logView: WebContentsView | null = null
+let logDrawerOpen = false
+/** 展开高度（像素）；窗口太矮时按比例压缩，避免把小窗口挤没 */
+const LOG_DRAWER_HEIGHT = 280
 
 const logTailer = new LogTailer()
 
@@ -79,22 +84,83 @@ function openPanelWindow(platform?: string): void {
   )
 }
 
-/** 打开（或聚焦）运行日志窗口；窗口开着的期间才跟随文件，关掉就停 */
-function openLogWindow(): void {
-  focusOrCreate(
-    () => logWindow,
-    () => {
-      const win = createLogWindow()
-      logWindow = win
-      win.on('closed', () => {
-        logWindow = null
-        logTailer.stop()
-      })
-      logTailer.start()
-      log.info('app', '已打开运行日志窗口')
-      return win
-    },
-  )
+/**
+ * 日志面板贴在主窗口底部。
+ *
+ * 高度取固定值，但窗口被拉得很矮时按 55% 压缩，避免面板把小窗口的投递界面挤没。
+ * 每次窗口尺寸变化都要重算，否则最大化/还原后位置会错。
+ */
+function layoutLogDrawer(): void {
+  if (!logDrawerOpen || !logView || !mainWindow || mainWindow.isDestroyed()) return
+  const { width, height } = mainWindow.getContentBounds()
+  const panelHeight = Math.max(140, Math.min(LOG_DRAWER_HEIGHT, Math.round(height * 0.55)))
+  logView.setBounds({ x: 0, y: height - panelHeight, width, height: panelHeight })
+}
+
+/** 展开底部日志面板；已展开则只聚焦 */
+function openLogDrawer(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    // 主窗口还没建好（启动阶段按了快捷键），等它出来再展开
+    return
+  }
+  if (!logView) {
+    logView = createLogView()
+    registerShortcuts(logView.webContents)
+    logView.webContents.on('destroyed', () => {
+      logView = null
+      logDrawerOpen = false
+    })
+  }
+  if (!logDrawerOpen) {
+    // addChildView 只能加一次，重复加会抛异常
+    mainWindow.contentView.addChildView(logView)
+    logDrawerOpen = true
+    logTailer.start()
+    log.info('app', '已展开底部日志面板')
+  }
+  layoutLogDrawer()
+  mainWindow.focus()
+}
+
+/** 收起底部日志面板（保留视图实例，下次展开更快） */
+function closeLogDrawer(): void {
+  if (!logView || !mainWindow || mainWindow.isDestroyed()) return
+  if (logDrawerOpen) {
+    mainWindow.contentView.removeChildView(logView)
+    logDrawerOpen = false
+    log.info('app', '已收起底部日志面板')
+  }
+  logTailer.stop()
+}
+
+function toggleLogDrawer(): void {
+  if (logDrawerOpen) {
+    closeLogDrawer()
+  } else {
+    openLogDrawer()
+  }
+}
+
+/**
+ * 键盘快捷键。主窗口和日志面板各挂一份：焦点在哪个视图，按键就落在哪个 webContents 上，
+ * 只挂主窗口的话，用户点进日志面板后就再也按不出 Ctrl+Shift+L 了。
+ */
+function registerShortcuts(contents: Electron.WebContents): void {
+  contents.on('before-input-event', (event, input) => {
+    const key = input.key.toLowerCase()
+    if (input.control && input.shift && key === 'l') {
+      toggleLogDrawer()
+      event.preventDefault()
+      return
+    }
+    if (app.isPackaged) return
+
+    // 开发态额外留一个开控制台的快捷键，不然想看 DevTools 只能改代码
+    if (input.key === 'F12' || (input.control && input.shift && key === 'i')) {
+      contents.toggleDevTools()
+      event.preventDefault()
+    }
+  })
 }
 
 /**
@@ -221,29 +287,21 @@ async function openMainWindow(): Promise<void> {
   win.on('closed', () => {
     mainWindow = null
     // 主界面没了，附属窗口也没有存在的意义；一起关掉，让 window-all-closed 正常触发退出
-    for (const child of [panelWindow, logWindow]) {
-      if (child && !child.isDestroyed()) child.close()
+    if (panelWindow && !panelWindow.isDestroyed()) panelWindow.close()
+    // 这里不能用 closeLogDrawer()：它依赖 mainWindow，而上面刚把 mainWindow 置空，
+    // 会直接 return，尾随定时器和视图就漏掉了
+    logTailer.stop()
+    logDrawerOpen = false
+    if (logView) {
+      logView.webContents.close()
+      logView = null
     }
   })
+  // 最大化 / 还原 / 手动拉窗口都要重算面板位置
+  win.on('resize', layoutLogDrawer)
 
-  // Ctrl+Shift+L 随时开运行日志：生产态没有菜单，托盘之外得留一个能按到的入口
-  win.webContents.on('before-input-event', (event, input) => {
-    const key = input.key.toLowerCase()
-    if (input.control && input.shift && key === 'l') {
-      openLogWindow()
-      event.preventDefault()
-      return
-    }
-    if (app.isPackaged) return
-
-    // 开发态额外留一个开控制台的快捷键，不然想看 DevTools 只能改代码
-    const isF12 = input.key === 'F12'
-    const isInspect = input.control && input.shift && key === 'i'
-    if (isF12 || isInspect) {
-      win.webContents.toggleDevTools()
-      event.preventDefault()
-    }
-  })
+  // Ctrl+Shift+L 开/收底部日志面板：生产态没有菜单，托盘之外得留一个能按到的入口
+  registerShortcuts(win.webContents)
 }
 
 function handleCrash(reason: string): void {
@@ -295,20 +353,21 @@ async function bootstrap(): Promise<void> {
     showMainWindow,
     openPanel: openPanelWindow,
     logsHistory: (limit) => logTailer.history(limit),
+    closeLogs: closeLogDrawer,
     quit: () => void shutdown('ipc'),
   })
 
-  // 增量推给日志窗口；窗口没开就不用推送（尾随也已停掉）
+  // 增量推给日志面板；面板收起来时尾随已停，不用推送
   logTailer.on('lines', (lines: string[]) => {
-    if (logWindow && !logWindow.isDestroyed()) {
-      logWindow.webContents.send('logs:lines', lines)
+    if (logDrawerOpen && logView) {
+      logView.webContents.send('logs:lines', lines)
     }
   })
 
   tray = createTray({
     show: showMainWindow,
     openPanel: openPanelWindow,
-    openLogs: openLogWindow,
+    openLogs: toggleLogDrawer,
     restart: () => {
       backend
         .restart()
@@ -322,6 +381,7 @@ async function bootstrap(): Promise<void> {
   try {
     await backend.start()
     await openMainWindow()
+    if (OPEN_LOGS_ON_START) openLogDrawer()
     startAttentionWatch()
   } catch (err) {
     // 遮罩上已经显示失败原因，这里只补日志，不再弹第二个框打断用户
@@ -329,7 +389,40 @@ async function bootstrap(): Promise<void> {
   }
 }
 
+/** 带 --open-logs 启动时，主窗口出来后直接展开底部日志面板（排障用） */
+const OPEN_LOGS_ON_START = process.argv.includes('--open-logs')
+
 app.setAppUserModelId(APP_USER_MODEL_ID)
+
+/*
+ * 主进程里漏网的异常不该弹 Electron 那个"JavaScript error occurred"对话框：
+ * 一旦弹出来，整个客户端就卡在模态框上，后端还在跑而界面完全没反应。
+ *
+ * 注意这里用 logSync（同步写文件）而不是 log.error：后者会写 console，
+ * 如果异常本身就来自 stdout 管道断裂，就会"处理异常 → 再抛异常"地递归下去。
+ * 再加一个重入开关兜底，保证处理链本身绝不会套娃。
+ */
+let handlingFatal = false
+
+process.on('uncaughtException', (err) => {
+  if (handlingFatal) return
+  handlingFatal = true
+  try {
+    logSync('app', `未捕获异常: ${err instanceof Error ? err.stack ?? err.message : String(err)}`)
+  } catch {
+    // 日志本身也写不了就只能放弃
+  } finally {
+    handlingFatal = false
+  }
+})
+
+process.on('unhandledRejection', (reason) => {
+  try {
+    logSync('app', `未处理的 Promise 拒绝: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`)
+  } catch {
+    // 同上
+  }
+})
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {

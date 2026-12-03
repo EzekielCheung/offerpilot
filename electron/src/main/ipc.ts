@@ -14,8 +14,10 @@ export interface IpcContext {
   backend: Backend
   showMainWindow: () => void
   openPanel: () => void
-  /** 读日志文件末尾若干行（日志窗口打开时先铺一屏历史） */
+  /** 读日志文件末尾若干行（日志面板展开时先铺一屏历史） */
   logsHistory: (limit: number) => string[]
+  /** 收起底部日志面板 */
+  closeLogs: () => void
   /** 走主进程统一的退出流程（停后端 + 落日志），不要直接调 app.quit() */
   quit: () => void
 }
@@ -48,6 +50,11 @@ export function registerIpc(ctx: IpcContext): void {
   })
 
   ipcMain.handle('logs:history', (_event, limit: number) => ctx.logsHistory(Number(limit) || 800))
+
+  ipcMain.handle('logs:close', () => {
+    ctx.closeLogs()
+    return true
+  })
 
   ipcMain.handle('app:quit', () => {
     log.info('ipc', '渲染进程请求退出')

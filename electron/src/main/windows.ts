@@ -5,7 +5,7 @@
  * 在 Windows 上还要处理高 DPI 与 Snap Layouts，收益为负。这里保留原生窗体，
  * 只把菜单栏藏掉，观感就是普通桌面软件。
  */
-import { app, BrowserWindow, Menu, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, screen, shell, WebContentsView } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { APP_TITLE, BACKEND_PORT, PAGE_PATH, PAGE_URL } from './constants'
@@ -188,21 +188,14 @@ export function createPanelWindow(platform?: string): BrowserWindow {
 }
 
 /**
- * 「运行日志」窗口。
+ * 「运行日志」面板（嵌在主窗口底部的 WebContentsView）。
  *
- * 数据不从这里注入：主进程的 LogTailer 会监听 client.log 的追加，命中后通过
- * 'logs:lines' 推给这个窗口。窗口关掉时主进程停止跟随，避免白白读文件。
+ * 不用独立窗口：投递进度和日志要能同时看到，来回切窗口没法一边盯进度一边看报错。
+ * 用 WebContentsView 而不是往页面里注入 DOM，是因为页面是第三方构建产物，
+ * 注入的节点随时可能被 React 的重渲染冲掉；原生视图不受页面结构影响。
  */
-export function createLogWindow(): BrowserWindow {
-  const win = new BrowserWindow({
-    width: 1120,
-    height: 760,
-    minWidth: 820,
-    minHeight: 480,
-    title: '运行日志 · OfferPilot',
-    backgroundColor: '#0f172a',
-    autoHideMenuBar: true,
-    icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+export function createLogView(): WebContentsView {
+  const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'index.js'),
       contextIsolation: true,
@@ -210,9 +203,11 @@ export function createLogWindow(): BrowserWindow {
       sandbox: true,
     },
   })
-
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'logs.html'))
-  return win
+  view.setBackgroundColor('#0f172a')
+  view.webContents.loadFile(path.join(__dirname, '..', 'renderer', 'logs.html'), {
+    query: { dock: '1' },
+  })
+  return view
 }
 
 export function focusOrCreate(getWindow: () => BrowserWindow | null, create: () => BrowserWindow): void {

@@ -38,13 +38,15 @@ const api = {
     return () => ipcRenderer.removeListener('bootstrap:status', handler)
   },
 
-  /** 日志窗口：先取一段历史，再订阅增量 */
+  /** 日志面板：先取一段历史，再订阅增量 */
   logsHistory: (limit = 800): Promise<string[]> => ipcRenderer.invoke('logs:history', limit),
   onLogLines: (callback: (lines: string[]) => void): (() => void) => {
     const handler = (_event: unknown, lines: string[]) => callback(lines)
     ipcRenderer.on('logs:lines', handler)
     return () => ipcRenderer.removeListener('logs:lines', handler)
   },
+  /** 收起底部日志面板（面板里的 × 按钮） */
+  closeLogDrawer: () => ipcRenderer.invoke('logs:close'),
 }
 
 contextBridge.exposeInMainWorld('offerpilot', api)

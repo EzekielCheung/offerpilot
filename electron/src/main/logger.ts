@@ -7,9 +7,56 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { app } from 'electron'
 import { clientLogFile } from './paths'
 
 const MAX_BYTES = 8 * 1024 * 1024
+
+/** 是否还要往 stdout 写。打包后的 GUI 程序没有控制台，写了只会制造噪声和 EPIPE */
+const consoleEnabled = (): boolean => !process.env.OFFERPILOT_QUIET && !app.isPackaged
+
+/**
+ * stdout 是否已经断了。
+ *
+ * <p>这里踩过一次坑：{@code console.log} 写一个已关闭的管道**不会同步抛错**，
+ * Node 是把 EPIPE 作为 stream 的 'error' 事件异步抛出来的，没监听就变成 uncaughtException。
+ * 只在调用处 try/catch 包一层根本挡不住。</p>
+ *
+ * <p>更糟的是当时的 uncaughtException 处理器自己也在写 console.log，
+ * 于是"异常 → 记日志 → 再异常"无限递归，日志文件几分钟刷了几千行。</p>
+ *
+ * <p>正确做法是先给两个流挂上空监听并置灰：此后 EPIPE 只会安静地进到这里，
+ * 不会再冒到 uncaughtException。</p>
+ */
+let consoleBroken = false
+
+function guardConsoleStreams(): void {
+  const swallow = () => {
+    consoleBroken = true
+  }
+  try {
+    process.stdout?.on('error', swallow)
+  } catch {
+    // 没有 stdout（纯 GUI 启动）时忽略
+  }
+  try {
+    process.stderr?.on('error', swallow)
+  } catch {
+    // 同上
+  }
+}
+
+guardConsoleStreams()
+
+function safeConsole(line: string): void {
+  if (consoleBroken || !consoleEnabled()) return
+  try {
+    console.log(line)
+  } catch {
+    // 管道已断，静默丢弃：文件日志才是唯一可信来源
+    consoleBroken = true
+  }
+}
 
 /**
  * ANSI 颜色转义。
@@ -66,10 +113,7 @@ function ensureStream(): fs.WriteStream | null {
 function write(level: string, scope: string, message: string): void {
   const line = `${new Date().toISOString()} ${level.padEnd(5)} [${scope}] ${message}`
   // 开发态保留控制台输出，方便 `npm run dev` 时直接看
-  if (!process.env.OFFERPILOT_QUIET) {
-    // eslint-disable-next-line no-console
-    console.log(line)
-  }
+  safeConsole(line)
   const target = ensureStream()
   if (!target) return
   target.write(`${line}\n`)
@@ -88,7 +132,7 @@ export const log = {
   /** 后端原样输出，不再加时间戳前缀（它自己带了） */
   raw: (scope: string, message: string) => {
     const clean = stripAnsi(message)
-    if (!process.env.OFFERPILOT_QUIET) console.log(`[${scope}] ${clean}`)
+    safeConsole(`[${scope}] ${clean}`)
     ensureStream()?.write(`${clean}\n`)
   },
 }
@@ -102,7 +146,7 @@ export const log = {
  */
 export function logSync(scope: string, message: string): void {
   const line = `${new Date().toISOString()} SYNC  [${scope}] ${message}`
-  if (!process.env.OFFERPILOT_QUIET) console.log(line)
+  safeConsole(line)
   try {
     ensureLogDir()
     fs.appendFileSync(clientLogFile(), `${line}\n`)
