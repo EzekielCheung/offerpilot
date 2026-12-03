@@ -30,7 +30,7 @@ class LiepinSearchUrlTest {
     @DisplayName("今日活跃按「一天以内」下发，未知档位被跳过、不污染其它条件")
     void todayActiveMapsToOneDay() throws Exception {
         LiepinConfig c = new LiepinConfig();
-        c.setCityCode("410");
+        c.setCityCode(java.util.List.of("410"));
         c.setSalary("10$20");
         c.setExperience("1-3年");
         c.setDegree("本科,大专");
@@ -51,7 +51,7 @@ class LiepinSearchUrlTest {
     @DisplayName("某一项全部取值无效时不下发该参数，其它条件不受影响")
     void allInvalidValuesDropTheParam() throws Exception {
         LiepinConfig c = new LiepinConfig();
-        c.setCityCode("410");
+        c.setCityCode(java.util.List.of("410"));
         c.setCompanySize("100-299人,300-499人");
         c.setActivity("今天聊过");
 
