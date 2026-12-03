@@ -11,6 +11,19 @@ import { clientLogFile } from './paths'
 
 const MAX_BYTES = 8 * 1024 * 1024
 
+/**
+ * ANSI 颜色转义。
+ *
+ * 后端控制台的 logback pattern 用了 %clr，stdout 里是 {@code \x1b[2m...\x1b[0;39m}。
+ * 这些字节直接落进日志文件后，日志窗口按"时间 + 级别 + 类名"切列会全部错位，
+ * 而且用记事本打开也是一片乱码。这里在写入前统一剥掉——颜色信息对文件本来就没意义。
+ */
+const ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]/g
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE, '')
+}
+
 let stream: fs.WriteStream | null = null
 let currentSize = 0
 
@@ -74,8 +87,9 @@ export const log = {
   error: (scope: string, message: string) => write('ERROR', scope, message),
   /** 后端原样输出，不再加时间戳前缀（它自己带了） */
   raw: (scope: string, message: string) => {
-    if (!process.env.OFFERPILOT_QUIET) console.log(`[${scope}] ${message}`)
-    ensureStream()?.write(`${message}\n`)
+    const clean = stripAnsi(message)
+    if (!process.env.OFFERPILOT_QUIET) console.log(`[${scope}] ${clean}`)
+    ensureStream()?.write(`${clean}\n`)
   },
 }
 

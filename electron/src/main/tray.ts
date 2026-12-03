@@ -13,6 +13,7 @@ import { shell } from 'electron'
 export interface TrayActions {
   show: () => void
   openPanel: () => void
+  openLogs: () => void
   restart: () => void
   quit: () => void
 }
@@ -39,6 +40,7 @@ export function createTray(actions: TrayActions): TrayHandle {
     const menu = Menu.buildFromTemplate([
       { label: '打开 OfferPilot', click: actions.show },
       { label: '浏览器画面（扫码 / 验证）', click: () => actions.openPanel() },
+      { label: '运行日志', click: () => actions.openLogs() },
       { label: PHASE_LABEL[snapshot.phase], enabled: false },
       {
         label: `端口 ${snapshot.port}${snapshot.pid ? ` · PID ${snapshot.pid}` : ''}`,

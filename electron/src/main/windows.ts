@@ -187,6 +187,34 @@ export function createPanelWindow(platform?: string): BrowserWindow {
   return win
 }
 
+/**
+ * 「运行日志」窗口。
+ *
+ * 数据不从这里注入：主进程的 LogTailer 会监听 client.log 的追加，命中后通过
+ * 'logs:lines' 推给这个窗口。窗口关掉时主进程停止跟随，避免白白读文件。
+ */
+export function createLogWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    minWidth: 820,
+    minHeight: 480,
+    title: '运行日志 · OfferPilot',
+    backgroundColor: '#0f172a',
+    autoHideMenuBar: true,
+    icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'logs.html'))
+  return win
+}
+
 export function focusOrCreate(getWindow: () => BrowserWindow | null, create: () => BrowserWindow): void {
   const existing = getWindow()
   if (existing && !existing.isDestroyed()) {

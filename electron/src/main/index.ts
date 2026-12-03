@@ -9,10 +9,12 @@ import { app, BrowserWindow, dialog, Menu } from 'electron'
 import { Backend } from './backend'
 import { BACKEND_PORT } from './constants'
 import { registerIpc } from './ipc'
+import { LogTailer } from './logTail'
 import { log, logSync, closeLogger } from './logger'
 import { resolveDataRoot } from './paths'
 import { createTray, type TrayHandle } from './tray'
 import {
+  createLogWindow,
   createMainWindow,
   createPanelWindow,
   createSplash,
@@ -25,7 +27,10 @@ const APP_USER_MODEL_ID = 'com.offerpilot.desktop'
 let splash: BrowserWindow | null = null
 let mainWindow: BrowserWindow | null = null
 let panelWindow: BrowserWindow | null = null
+let logWindow: BrowserWindow | null = null
 let tray: TrayHandle | null = null
+
+const logTailer = new LogTailer()
 
 /** 自动弹画面的节流：按平台记，避免一个平台的弹窗压住另一个平台的求助 */
 const autoOpenedAt = new Map<string, number>()
@@ -69,6 +74,24 @@ function openPanelWindow(platform?: string): void {
       })
 
       log.info('panel', '已打开浏览器画面窗口')
+      return win
+    },
+  )
+}
+
+/** 打开（或聚焦）运行日志窗口；窗口开着的期间才跟随文件，关掉就停 */
+function openLogWindow(): void {
+  focusOrCreate(
+    () => logWindow,
+    () => {
+      const win = createLogWindow()
+      logWindow = win
+      win.on('closed', () => {
+        logWindow = null
+        logTailer.stop()
+      })
+      logTailer.start()
+      log.info('app', '已打开运行日志窗口')
       return win
     },
   )
@@ -143,6 +166,7 @@ async function shutdown(reason: string): Promise<void> {
     clearInterval(attentionTimer)
     attentionTimer = null
   }
+  logTailer.stop()
 
   const force = setTimeout(() => {
     logSync('app', '退出流程超过 9 秒，强制结束')
@@ -196,23 +220,30 @@ async function openMainWindow(): Promise<void> {
   })
   win.on('closed', () => {
     mainWindow = null
-    // 主界面没了，画面窗口也没有存在的意义；一起关掉，让 window-all-closed 正常触发退出
-    if (panelWindow && !panelWindow.isDestroyed()) {
-      panelWindow.close()
+    // 主界面没了，附属窗口也没有存在的意义；一起关掉，让 window-all-closed 正常触发退出
+    for (const child of [panelWindow, logWindow]) {
+      if (child && !child.isDestroyed()) child.close()
     }
   })
 
-  if (!app.isPackaged) {
-    // 生产态没有菜单，留个开发者快捷键，不然想看控制台只能改代码
-    win.webContents.on('before-input-event', (event, input) => {
-      const isF12 = input.key === 'F12'
-      const isInspect = input.control && input.shift && input.key.toLowerCase() === 'i'
-      if (isF12 || isInspect) {
-        win.webContents.toggleDevTools()
-        event.preventDefault()
-      }
-    })
-  }
+  // Ctrl+Shift+L 随时开运行日志：生产态没有菜单，托盘之外得留一个能按到的入口
+  win.webContents.on('before-input-event', (event, input) => {
+    const key = input.key.toLowerCase()
+    if (input.control && input.shift && key === 'l') {
+      openLogWindow()
+      event.preventDefault()
+      return
+    }
+    if (app.isPackaged) return
+
+    // 开发态额外留一个开控制台的快捷键，不然想看 DevTools 只能改代码
+    const isF12 = input.key === 'F12'
+    const isInspect = input.control && input.shift && key === 'i'
+    if (isF12 || isInspect) {
+      win.webContents.toggleDevTools()
+      event.preventDefault()
+    }
+  })
 }
 
 function handleCrash(reason: string): void {
@@ -259,11 +290,25 @@ async function bootstrap(): Promise<void> {
   })
   backend.on('crash', handleCrash)
 
-  registerIpc({ backend, showMainWindow, openPanel: openPanelWindow, quit: () => void shutdown('ipc') })
+  registerIpc({
+    backend,
+    showMainWindow,
+    openPanel: openPanelWindow,
+    logsHistory: (limit) => logTailer.history(limit),
+    quit: () => void shutdown('ipc'),
+  })
+
+  // 增量推给日志窗口；窗口没开就不用推送（尾随也已停掉）
+  logTailer.on('lines', (lines: string[]) => {
+    if (logWindow && !logWindow.isDestroyed()) {
+      logWindow.webContents.send('logs:lines', lines)
+    }
+  })
 
   tray = createTray({
     show: showMainWindow,
     openPanel: openPanelWindow,
+    openLogs: openLogWindow,
     restart: () => {
       backend
         .restart()

@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>运行日志 · OfferPilot</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --panel: #131d31;
+        --line: #1f2c44;
+        --text: #d7e1f0;
+        --muted: #8496b1;
+        --brand: #0d9488;
+        --info: #7dd3fc;
+        --warn: #fbbf24;
+        --error: #f87171;
+        --sync: #5eead4;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+
+      body {
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+        font-size: 12.5px;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 9px 12px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        color: #e2e8f0;
+        white-space: nowrap;
+      }
+
+      input[type="search"] {
+        flex: 1;
+        min-width: 120px;
+        max-width: 320px;
+        padding: 6px 10px;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: #0b1220;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        outline: none;
+      }
+
+      input[type="search"]:focus {
+        border-color: var(--brand);
+      }
+
+      select,
+      button {
+        padding: 6px 10px;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: #0b1220;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      button:hover {
+        border-color: #33507a;
+      }
+
+      button.on {
+        background: rgba(13, 148, 136, 0.22);
+        border-color: var(--brand);
+        color: #99f6e4;
+      }
+
+      .spacer {
+        flex: 1;
+      }
+
+      main {
+        position: relative;
+        flex: 1;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 6px 0;
+        font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+        font-size: 12px;
+        line-height: 1.65;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: 62px 46px 148px 1fr;
+        gap: 8px;
+        padding: 1px 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .row:hover {
+        background: rgba(148, 163, 184, 0.07);
+      }
+
+      .time {
+        color: #64748b;
+      }
+
+      .level {
+        font-size: 10.5px;
+        letter-spacing: 0.3px;
+        padding-top: 1px;
+      }
+
+      .level.INFO {
+        color: var(--info);
+      }
+
+      .level.WARN {
+        color: var(--warn);
+      }
+
+      .level.ERROR {
+        color: var(--error);
+      }
+
+      .level.SYNC,
+      .level.DEBUG {
+        color: var(--sync);
+      }
+
+      .scope {
+        color: #8ea4c4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .msg {
+        color: #cbd5e1;
+      }
+
+      .row.cont {
+        grid-template-columns: 1fr;
+        padding-left: 256px;
+        color: #7d8ba3;
+      }
+
+      .row.error .msg {
+        color: #fecaca;
+      }
+
+      .row.warn .msg {
+        color: #fde68a;
+      }
+
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 6px 12px;
+        background: var(--panel);
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 11.5px;
+      }
+
+      .jump {
+        position: sticky;
+        bottom: 12px;
+        margin: 0 auto;
+        display: none;
+        width: fit-content;
+        padding: 6px 14px;
+        border-radius: 999px;
+        background: var(--brand);
+        color: #fff;
+        border: none;
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        box-shadow: 0 4px 12px rgba(13, 148, 136, 0.35);
+      }
+
+      .jump.show {
+        display: block;
+      }
+
+      .empty {
+        padding: 40px 12px;
+        text-align: center;
+        color: #64748b;
+        font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="title">运行日志</div>
+      <input id="search" type="search" placeholder="搜索关键字（账号、岗位、平台…）" />
+      <select id="level" title="最低日志级别">
+        <option value="ALL">全部级别</option>
+        <option value="INFO">INFO 及以上</option>
+        <option value="WARN">WARN 及以上</option>
+        <option value="ERROR">只看 ERROR</option>
+      </select>
+      <button id="btn-pause" title="暂停接收新日志（不影响程序运行）">暂停</button>
+      <button id="btn-follow" class="on" title="滚到底部时自动跟随">自动滚动</button>
+      <button id="btn-clear">清空视图</button>
+      <button id="btn-file">打开文件</button>
+      <div class="spacer"></div>
+    </header>
+
+    <main id="list"></main>
+    <button class="jump" id="jump">↓ 跳到最新</button>
+
+    <footer>
+      <span id="count">0 条</span>
+      <span id="status">跟随中</span>
+      <div class="spacer"></div>
+      <span>日志文件：%APPDATA%\OfferPilot\logs\client.log</span>
+    </footer>
+
+    <script>
+      const MAX_ROWS = 2000
+      const LEVEL_ORDER = { DEBUG: 0, SYNC: 1, INFO: 2, WARN: 3, ERROR: 4 }
+
+      const listEl = document.getElementById('list')
+      const countEl = document.getElementById('count')
+      const statusEl = document.getElementById('status')
+      const jumpEl = document.getElementById('jump')
+      const searchEl = document.getElementById('search')
+      const levelEl = document.getElementById('level')
+      const pauseBtn = document.getElementById('btn-pause')
+      const followBtn = document.getElementById('btn-follow')
+
+      /** 已解析的日志条目：{ time, level, scope, message, raw } */
+      let entries = []
+      let pending = []
+      let paused = false
+      let follow = true
+      let minLevel = 'ALL'
+      let keyword = ''
+
+      const ISO_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+(INFO|WARN|ERROR|SYNC)\s+\[([^\]]+)\]\s?(.*)$/
+      const CONSOLE_RE = /^(\d{2}:\d{2}:\d{2})\s+(INFO|WARN|ERROR|DEBUG|TRACE)\s+(\S+)\s+(.*)$/
+      // 老日志里还留着后端控制台的 ANSI 颜色码，解析前先剥掉，否则时间/级别切不出来
+      const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g
+
+      function toLocalClock(iso) {
+        const date = new Date(iso)
+        if (Number.isNaN(date.getTime())) return iso.slice(11, 19)
+        return date.toTimeString().slice(0, 8)
+      }
+
+      function parse(line) {
+        line = line.replace(ANSI_RE, '')
+        const iso = ISO_RE.exec(line)
+        if (iso) {
+          return { time: toLocalClock(iso[1]), level: iso[2], scope: iso[3], message: iso[4], raw: line }
+        }
+        const console = CONSOLE_RE.exec(line)
+        if (console) {
+          return {
+            time: console[1],
+            level: console[2] === 'TRACE' ? 'DEBUG' : console[2],
+            scope: console[3],
+            message: console[4],
+            raw: line,
+          }
+        }
+        // 没有时间戳的行：堆栈、异常续行、启动 banner
+        return { time: '', level: '', scope: '', message: line, raw: line, cont: true }
+      }
+
+      function matches(entry) {
+        if (minLevel !== 'ALL') {
+          const order = LEVEL_ORDER[entry.level] ?? -1
+          if (order < LEVEL_ORDER[minLevel]) return false
+        }
+        if (keyword) {
+          return entry.raw.toLowerCase().includes(keyword)
+        }
+        return true
+      }
+
+      function row(entry) {
+        const div = document.createElement('div')
+        if (entry.cont) {
+          div.className = 'row cont'
+          div.textContent = entry.message
+          return div
+        }
+        div.className = `row ${entry.level.toLowerCase()}`
+        const time = document.createElement('span')
+        time.className = 'time'
+        time.textContent = entry.time
+
+        const level = document.createElement('span')
+        level.className = `level ${entry.level}`
+        level.textContent = entry.level
+
+        const scope = document.createElement('span')
+        scope.className = 'scope'
+        scope.textContent = entry.scope
+        scope.title = entry.scope
+
+        const msg = document.createElement('span')
+        msg.className = 'msg'
+        msg.textContent = entry.message
+
+        div.append(time, level, scope, msg)
+        return div
+      }
+
+      function renderAll() {
+        const fragment = document.createDocumentFragment()
+        const visible = entries.filter(matches).slice(-MAX_ROWS)
+        for (const entry of visible) fragment.appendChild(row(entry))
+        listEl.replaceChildren(fragment)
+        if (visible.length === 0) {
+          const empty = document.createElement('div')
+          empty.className = 'empty'
+          empty.textContent = entries.length === 0 ? '暂无日志' : '没有匹配的日志'
+          listEl.appendChild(empty)
+        }
+        countEl.textContent = `${visible.length} 条${visible.length < entries.length ? ` / 共 ${entries.length}` : ''}`
+        if (follow) scrollToBottom()
+      }
+
+      function appendEntries(incoming) {
+        if (incoming.length === 0) return
+        entries.push(...incoming)
+        if (entries.length > MAX_ROWS * 2) {
+          entries = entries.slice(-MAX_ROWS)
+          renderAll()
+          return
+        }
+        const fragment = document.createDocumentFragment()
+        let added = 0
+        for (const entry of incoming) {
+          if (!matches(entry)) continue
+          fragment.appendChild(row(entry))
+          added++
+        }
+        if (added > 0) {
+          const empty = listEl.querySelector('.empty')
+          if (empty) empty.remove()
+          listEl.appendChild(fragment)
+          // 超出上限时裁掉最旧的，保持滚动条位置不跳
+          while (listEl.children.length > MAX_ROWS) {
+            listEl.removeChild(listEl.firstElementChild)
+          }
+        }
+        countEl.textContent = `${listEl.children.length} 条${listEl.children.length < entries.length ? ` / 共 ${entries.length}` : ''}`
+        if (follow) scrollToBottom()
+      }
+
+      // ---------------- 交互 ----------------
+      searchEl.addEventListener('input', () => {
+        keyword = searchEl.value.trim().toLowerCase()
+        renderAll()
+      })
+
+      levelEl.addEventListener('change', () => {
+        minLevel = levelEl.value
+        renderAll()
+      })
+
+      pauseBtn.addEventListener('click', () => {
+        paused = !paused
+        pauseBtn.classList.toggle('on', paused)
+        pauseBtn.textContent = paused ? '继续' : '暂停'
+        statusEl.textContent = paused ? '已暂停（日志仍在后台记录）' : '跟随中'
+        if (!paused) {
+          appendEntries(pending)
+          pending = []
+        }
+      })
+
+      followBtn.addEventListener('click', () => {
+        follow = !follow
+        followBtn.classList.toggle('on', follow)
+        if (follow) scrollToBottom()
+      })
+
+      document.getElementById('btn-clear').addEventListener('click', () => {
+        entries = []
+        pending = []
+        renderAll()
+      })
+
+      document.getElementById('btn-file').addEventListener('click', () => {
+        window.offerpilot?.openClientLog?.()
+      })
+
+      jumpEl.addEventListener('click', () => {
+        follow = true
+        followBtn.classList.add('on')
+        scrollToBottom()
+      })
+
+      /**
+       * 滚到底部。记录时间戳是为了让 scroll 处理器忽略"自己触发的这次滚动"：
+       * 否则内容一多，程序滚下去的瞬间就被判成"用户在翻旧日志"，把 follow 关掉。
+       */
+      let lastAutoScroll = 0
+      function scrollToBottom() {
+        lastAutoScroll = Date.now()
+        listEl.scrollTop = listEl.scrollHeight
+        jumpEl.classList.remove('show')
+      }
+
+      // 用户往上翻就自动停止跟随，滚回接近底部时再自动恢复
+      listEl.addEventListener('scroll', () => {
+        if (Date.now() - lastAutoScroll < 150) return
+        const distance = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight
+        if (distance > 60) {
+          follow = false
+          followBtn.classList.remove('on')
+          jumpEl.classList.add('show')
+        } else {
+          follow = true
+          followBtn.classList.add('on')
+          jumpEl.classList.remove('show')
+        }
+      })
+
+      // ---------------- 数据接入 ----------------
+      const api = window.offerpilot
+      if (api?.logsHistory) {
+        api.logsHistory(800).then((lines) => {
+          entries = (lines || []).map(parse)
+          renderAll()
+        })
+        api.onLogLines((lines) => {
+          const parsed = (lines || []).map(parse)
+          if (paused) {
+            pending.push(...parsed)
+            return
+          }
+          appendEntries(parsed)
+        })
+      } else {
+        listEl.innerHTML = '<div class="empty">日志通道未就绪</div>'
+      }
+    </script>
+  </body>
+</html>
