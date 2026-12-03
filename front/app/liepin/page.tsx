@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
+import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
 import { API_BASE } from '@/lib/api'
 
@@ -539,6 +540,8 @@ export default function LiepinPage() {
           </div>
         }
       />
+
+      <ActiveAccountChip platform="liepin" />
 
       <Tabs defaultValue="config" className="w-full">
         <TabsContent value="config" className="space-y-6 mt-6">

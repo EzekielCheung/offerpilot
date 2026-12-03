@@ -1,5 +1,8 @@
 package com.offerpilot.worker.service;
 
+import com.offerpilot.application.entity.AccountEntity;
+import com.offerpilot.application.service.AccountScope;
+import com.offerpilot.application.service.AccountService;
 import com.offerpilot.application.service.ConfigService;
 import com.offerpilot.application.service.PlatformStateStore;
 import lombok.RequiredArgsConstructor;
@@ -66,6 +69,14 @@ public class StartCooldown {
     private final ConfigService configService;
     /** 封禁冷却改走结构化表（2026-12-03），configService 仅保留给兼容读取 */
     private final PlatformStateStore platformStateStore;
+    /** 封禁状态也要写到当前账号上，供账号管理页展示 */
+    private final AccountService accountService;
+    /** 内存冷却镜像也按账号隔离，否则 A 号被封会挡住刚切过去的 B 号 */
+    private final AccountScope accountScope;
+
+    private String scope(String platform) {
+        return accountScope == null ? platform : accountScope.key(platform);
+    }
 
     private final Map<String, Long> lastStartAt = new ConcurrentHashMap<>();
     /** 上次任务结束时间（收尾时写入），用于拦"刚结束就重启" */
@@ -155,7 +166,7 @@ public class StartCooldown {
                 }
             }
             // 打时间戳：并发来到的重复请求会看到新的 lastStartAt，从而被后面的冷却拦住
-            lastStartAt.put(platform, System.currentTimeMillis());
+            lastStartAt.put(scope(platform), System.currentTimeMillis());
             return true;
         } finally {
             acquiring.remove(platform);
@@ -167,7 +178,7 @@ public class StartCooldown {
         long now = System.currentTimeMillis();
         long wait = 0L;
 
-        Long lastStart = lastStartAt.get(platform);
+        Long lastStart = lastStartAt.get(scope(platform));
         if (lastStart != null) {
             long elapsed = now - lastStart;
             if (elapsed < COOLDOWN_MILLIS) {
@@ -175,7 +186,7 @@ public class StartCooldown {
             }
         }
 
-        Long lastFinish = lastFinishAt.get(platform);
+        Long lastFinish = lastFinishAt.get(scope(platform));
         if (lastFinish != null) {
             long elapsed = now - lastFinish;
             if (elapsed < RESTART_GAP_MILLIS) {
@@ -202,21 +213,30 @@ public class StartCooldown {
         long ms = durationMs > 0 ? durationMs : BAN_COOLDOWN_MILLIS;
         long until = System.currentTimeMillis() + ms;
         platformStateStore.saveBan(platform, until, reason);
+        try {
+            AccountEntity active = accountService.getActive(platform);
+            if (active != null) {
+                accountService.markBan(active.getId(), until, reason);
+            }
+        } catch (Exception e) {
+            log.debug("[{}] 更新账号封禁信息失败: {}", platform, e.getMessage());
+        }
         log.warn("[{}] 已记录封禁冷却：{} 小时后解除（原因：{}）",
                 platform, ms / 3_600_000L, reason);
         // 内存兜底：即使写库失败，本次进程内也要拦住
-        banUntil.put(platform, until);
+        banUntil.put(scope(platform), until);
     }
 
     /** 该平台还有多久解封（0 表示没有生效中的封禁冷却） */
     public long banRemainingMs(String platform) {
-        Long mem = banUntil.get(platform);
+        String key = scope(platform);
+        Long mem = banUntil.get(key);
         if (mem != null) {
             long remain = mem - System.currentTimeMillis();
             if (remain > 0) {
                 return remain;
             }
-            banUntil.remove(platform);
+            banUntil.remove(key);
         }
         // 内存没有就查结构化表：覆盖"上次进程写了封禁、这次重启进来"的情况
         try {
@@ -226,7 +246,7 @@ public class StartCooldown {
             }
             long remain = st.untilTs - System.currentTimeMillis();
             if (remain > 0) {
-                banUntil.put(platform, st.untilTs);
+                banUntil.put(key, st.untilTs);
                 return remain;
             }
             return 0L;
@@ -248,8 +268,16 @@ public class StartCooldown {
 
     /** 手动解除封禁冷却（用户确认站点已经恢复时可调） */
     public void clearBan(String platform) {
-        banUntil.remove(platform);
+        banUntil.remove(scope(platform));
         platformStateStore.clearBan(platform);
+        try {
+            AccountEntity active = accountService.getActive(platform);
+            if (active != null) {
+                accountService.markBan(active.getId(), 0L, "");
+            }
+        } catch (Exception e) {
+            log.debug("[{}] 清除账号封禁信息失败: {}", platform, e.getMessage());
+        }
         log.info("[{}] 封禁冷却已手动解除", platform);
     }
 
@@ -266,7 +294,7 @@ public class StartCooldown {
             return String.format("%s 请 %d 分 %d 秒后再开始（频繁启停容易触发平台风控）",
                     platformName, remainSec / 60, remainSec % 60);
         }
-        lastStartAt.put(platform, System.currentTimeMillis());
+        lastStartAt.put(scope(platform), System.currentTimeMillis());
         return null;
     }
 
@@ -290,11 +318,11 @@ public class StartCooldown {
      * 任务收尾（正常结束/异常/用户停止）时调用，记录结束时刻。
      */
     public void markFinished(String platform) {
-        lastFinishAt.put(platform, System.currentTimeMillis());
+        lastFinishAt.put(scope(platform), System.currentTimeMillis());
     }
 
     /** 任务启动失败（未登录/浏览器不可用等）时退回许可，避免占掉一次冷却窗口 */
     public void release(String platform) {
-        lastStartAt.remove(platform);
+        lastStartAt.remove(scope(platform));
     }
 }

@@ -1,128 +1,85 @@
 package com.offerpilot.application.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.offerpilot.application.entity.AccountEntity;
 import com.offerpilot.application.entity.CookieEntity;
-import com.offerpilot.application.mapper.CookieMapper;
-import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
-import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Cookie服务类
+ * Cookie 读写兼容层。
+ *
+ * <p>公共 API 保持不变，内部全部委托给 {@link AccountService}：
+ * "某个平台的 Cookie" 现在指"该平台当前激活账号的 Cookie"。这样
+ * PlaywrightManager 的 Cookie 注入/保存逻辑一行都不用改，切换账号后自然落到新账号上。</p>
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CookieService {
 
-    private final CookieMapper cookieMapper;
-    private final JdbcTemplate jdbcTemplate;
+    private final AccountService accountService;
 
-    /**
-     * 确保 cookie 表存在。
-     * <p>
-     * 曾有一个版本把 Cookie 改为存放在 cookies/&lt;platform&gt;.json，迁移完成后执行了
-     * DROP TABLE cookie。现已回退为数据库存储，那批用户的库里没有这张表，启动后
-     * 所有 Cookie 读写都会抛 "no such table: cookie"，表现为登录态完全不保存，
-     * 而日志里只有一行 WARN，很难定位。这里按原始 DDL 补建，已存在则不动。
-     */
-    @PostConstruct
+    @Deprecated
     public void ensureCookieTable() {
-        try {
-            jdbcTemplate.execute("""
-                    CREATE TABLE IF NOT EXISTS cookie (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        platform VARCHAR(50) NOT NULL,
-                        cookie_value TEXT NOT NULL,
-                        remark TEXT,
-                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-                    )""");
-            jdbcTemplate.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_cookie_platform ON cookie(platform)");
-        } catch (Exception e) {
-            log.error("创建 cookie 表失败，Cookie 将无法保存: {}", e.getMessage());
-        }
+        // account 表由 AccountService 建；保留方法签名给可能的外部调用方
     }
 
-    /**
-     * 根据平台获取Cookie
-     * @param platform 平台名称（boss/zhilian/liepin）
-     * @return Cookie实体
-     */
     public CookieEntity getCookieByPlatform(String platform) {
-        LambdaQueryWrapper<CookieEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(CookieEntity::getPlatform, platform)
-                .orderByDesc(CookieEntity::getUpdatedAt)
-                .last("LIMIT 1");
-        return cookieMapper.selectOne(wrapper);
-    }
-
-    /**
-     * 保存或更新Cookie
-     * @param platform 平台名称
-     * @param cookieValue Cookie值
-     * @param remark 备注
-     * @return 是否成功
-     */
-    public boolean saveOrUpdateCookie(String platform, String cookieValue, String remark) {
-        CookieEntity existingCookie = getCookieByPlatform(platform);
-
-        if (existingCookie != null) {
-            // 更新现有Cookie
-            existingCookie.setCookieValue(cookieValue);
-            existingCookie.setRemark(remark);
-            existingCookie.setUpdatedAt(LocalDateTime.now());
-            return cookieMapper.updateById(existingCookie) > 0;
-        } else {
-            // 新建Cookie
-            CookieEntity newCookie = new CookieEntity();
-            newCookie.setPlatform(platform);
-            newCookie.setCookieValue(cookieValue);
-            newCookie.setRemark(remark);
-            newCookie.setCreatedAt(LocalDateTime.now());
-            newCookie.setUpdatedAt(LocalDateTime.now());
-            return cookieMapper.insert(newCookie) > 0;
+        AccountEntity account = accountService.getActive(platform);
+        if (account == null) {
+            return null;
         }
+        CookieEntity entity = new CookieEntity();
+        entity.setId(account.getId());
+        entity.setPlatform(account.getPlatform());
+        entity.setCookieValue(account.getCookieValue());
+        entity.setRemark(account.getRemark());
+        entity.setCreatedAt(parse(account.getCreatedAt()));
+        entity.setUpdatedAt(parse(account.getUpdatedAt()));
+        return entity;
     }
 
-    /**
-     * 清空指定平台的所有Cookie值（处理重复记录场景）
-     * @param platform 平台名称
-     * @param remark 备注
-     * @return 影响行数是否大于0
-     */
+    public boolean saveOrUpdateCookie(String platform, String cookieValue, String remark) {
+        return accountService.saveCookie(platform, cookieValue, remark);
+    }
+
     public boolean clearCookieByPlatform(String platform, String remark) {
-        UpdateWrapper<CookieEntity> updateWrapper = new UpdateWrapper<>();
-        updateWrapper.eq("platform", platform)
-                .set("cookie_value", "")
-                .set("remark", remark)
-                .set("updated_at", LocalDateTime.now());
-        return cookieMapper.update(null, updateWrapper) > 0;
+        return accountService.clearCookie(platform, remark);
     }
 
-    /**
-     * 删除指定平台的Cookie
-     * @param platform 平台名称
-     * @return 是否成功
-     */
+    /** 清掉当前激活账号的 Cookie（保留账号记录本身） */
     public boolean deleteCookie(String platform) {
-        LambdaQueryWrapper<CookieEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(CookieEntity::getPlatform, platform);
-        return cookieMapper.delete(wrapper) > 0;
+        return accountService.clearCookie(platform, "deleted");
     }
 
-    /**
-     * 获取所有Cookie
-     * @return Cookie列表
-     */
     public List<CookieEntity> getAllCookies() {
-        return cookieMapper.selectList(null);
+        List<CookieEntity> result = new ArrayList<>();
+        for (AccountEntity account : accountService.listAll()) {
+            CookieEntity entity = new CookieEntity();
+            entity.setId(account.getId());
+            entity.setPlatform(account.getPlatform());
+            entity.setCookieValue(account.getCookieValue());
+            entity.setRemark(account.getRemark() + " / " + account.getName());
+            entity.setCreatedAt(parse(account.getCreatedAt()));
+            entity.setUpdatedAt(parse(account.getUpdatedAt()));
+            result.add(entity);
+        }
+        return result;
+    }
+
+    private static LocalDateTime parse(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(text.replace(' ', 'T'));
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

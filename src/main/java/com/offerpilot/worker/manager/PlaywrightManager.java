@@ -3,7 +3,9 @@ package com.offerpilot.worker.manager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.offerpilot.application.entity.AccountEntity;
 import com.offerpilot.application.entity.CookieEntity;
+import com.offerpilot.application.service.AccountService;
 import com.offerpilot.application.service.CookieService;
 import com.microsoft.playwright.*;
 import com.microsoft.playwright.options.Cookie;
@@ -180,6 +182,9 @@ public class PlaywrightManager {
     @Autowired
     private CookieService cookieService;
 
+    @Autowired
+    private AccountService accountService;
+
     // ------------------------------------------------------------------
     // Playwright 按平台调度
     //
@@ -192,7 +197,61 @@ public class PlaywrightManager {
 
     /** 按平台取会话（不存在则创建壳，start 时填充） */
     private PlatformSession session(String platform) {
-        return sessions.computeIfAbsent(platform.toLowerCase(), p -> new PlatformSession(p));
+        return sessions.computeIfAbsent(platform.toLowerCase(), p -> {
+            PlatformSession s = new PlatformSession(p);
+            syncActiveAccount(s);
+            return s;
+        });
+    }
+
+    /** 让会话的 profile 指向该平台当前激活账号（启动时也要用，避免旧 profile 配新账号 Cookie） */
+    private void syncActiveAccount(PlatformSession s) {
+        if (accountService == null) {
+            return;
+        }
+        try {
+            AccountEntity active = accountService.getActive(s.platform);
+            if (active != null) {
+                s.accountId = active.getId();
+                s.accountProfileDir = active.getProfileDir();
+            }
+        } catch (Exception e) {
+            log.debug("[{}] 读取激活账号失败，沿用默认 profile: {}", s.platform, e.getMessage());
+        }
+    }
+
+    /**
+     * 切换某平台的激活账号：关掉旧浏览器 → 换账号专属 profile → 重启会话 → 注入新账号 Cookie。
+     *
+     * <p>必须在平台空闲时调用（投递任务、冷却等待期间都不允许切），否则会换掉任务正在用的 Page。
+     * 调用方负责这道检查；这里再做一次同步锁保护。</p>
+     */
+    public void switchAccount(String platform, long accountId) {
+        AccountEntity account = accountService.get(accountId);
+        if (account == null) {
+            throw new IllegalArgumentException("账号不存在: " + accountId);
+        }
+        if (!account.getPlatform().equalsIgnoreCase(platform)) {
+            throw new IllegalArgumentException("账号 " + accountId + " 不属于平台 " + platform);
+        }
+        PlatformSession s = session(platform);
+        synchronized (s) {
+            callOnPlaywright(platform, () -> {
+                s.disposeQuietly();
+                s.accountId = account.getId();
+                s.accountProfileDir = account.getProfileDir();
+                // 清掉上一个账号的探测节流状态，让新账号的登录状态尽快刷新
+                lastLoginProbeAt.remove(platform);
+                loginRequestedAt.remove(platform);
+                s.start();
+                refreshPageFields();
+                return null;
+            }, SHORT_TASK_TIMEOUT_MS);
+            runOnPlaywright(platform, () -> setupPlatform(platform));
+            accountService.touch(account.getId());
+            log.info("[{}] 已切换到账号「{}」(id={}, profile 后缀={})", platform, account.getName(),
+                    account.getId(), s.accountProfileDir);
+        }
     }
 
     /** 当前线程是否是某平台的 Playwright 专用线程（嵌套调用就地执行，避免自己等自己死锁） */
@@ -569,6 +628,10 @@ public class PlaywrightManager {
      */
     private class PlatformSession {
         final String platform;
+        /** 当前会话绑定的账号；null 表示尚未解析（启动时 syncActiveAccount 会填） */
+        volatile Long accountId;
+        /** 账号专属 profile 目录后缀；空串表示沿用旧的平台级 profile */
+        volatile String accountProfileDir = "";
         Playwright playwright;
         BrowserContext context;
         Page page;
@@ -592,7 +655,8 @@ public class PlaywrightManager {
         }
 
         Path userDataDir() {
-            return BROWSER_DATA_BASE.resolve("browser-data-" + platform + PROFILE_DIR_SUFFIX);
+            String accountSuffix = accountProfileDir == null ? "" : accountProfileDir;
+            return BROWSER_DATA_BASE.resolve("browser-data-" + platform + accountSuffix + PROFILE_DIR_SUFFIX);
         }
 
         void start() {
@@ -601,8 +665,11 @@ public class PlaywrightManager {
             sanitizeProfileExitState(userDataDir());
             Path dir = userDataDir();
             // 首次升级迁移：旧版是 4 平台共享 browser-data，拆分后每个平台复制一份，
-            // 登录态全部保留（缓存目录大小无价值，不复制）
-            migrateLegacyProfileIfNeeded(dir);
+            // 登录态全部保留（缓存目录大小无价值，不复制）。
+            // 账号专属 profile 绝不能复制旧共享 profile —— 那会把别的账号 Cookie 带进来。
+            if (accountProfileDir == null || accountProfileDir.isBlank()) {
+                migrateLegacyProfileIfNeeded(dir);
+            }
             try {
                 context = launchWithChannel(dir);
             } catch (Exception e) {
@@ -2251,6 +2318,15 @@ public class PlaywrightManager {
         // 只有状态真正发生变化时才更新和通知
         if (previousStatus == null || previousStatus != isLoggedIn) {
             loginStatus.put(platform, isLoggedIn);
+            // 账号管理页要显示每个账号的登录状态；DB 写入失败不能影响通知
+            try {
+                AccountEntity active = accountService.getActive(platform);
+                if (active != null) {
+                    accountService.markStatus(active.getId(), isLoggedIn ? "logged_in" : "logged_out");
+                }
+            } catch (Exception e) {
+                log.debug("[{}] 更新账号登录状态失败: {}", platform, e.getMessage());
+            }
 
             // 注意：这里**不做**任何页面引导。
             // 早期版本在 boss 未登录时异步调 guideBossToLoginPage()，与本类初始化处的

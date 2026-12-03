@@ -1,6 +1,8 @@
 package com.offerpilot.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.offerpilot.application.entity.AccountEntity;
+import com.offerpilot.application.service.AccountService;
 import com.offerpilot.application.service.CookieService;
 import com.offerpilot.worker.dto.JobProgressMessage;
 import com.offerpilot.worker.manager.PlaywrightManager;
@@ -33,6 +35,7 @@ public class BossController {
     private final BossJobService bossJobService;
     private final PlaywrightManager playwrightManager;
     private final CookieService cookieService;
+    private final AccountService accountService;
     private final LiveActivityStore liveActivityStore;
 
     /** 进度推送连接池：断连判定与心跳由公共组件负责 */
@@ -262,6 +265,16 @@ public class BossController {
     }
 
     private void sendBossProgress(JobProgressMessage message) {
+        // 多账号下把账号信息塞进进度消息，前端能看出这条进度属于哪个账号
+        try {
+            AccountEntity active = accountService.getActive(message.getPlatform());
+            if (active != null) {
+                message.setAccountId(active.getId());
+                message.setAccountName(active.getName());
+            }
+        } catch (Exception e) {
+            log.debug("读取进度消息账号信息失败: {}", e.getMessage());
+        }
         // 仪表盘的「当前状态」框跟着最新一条进度走，和 SSE 用的是同一份消息
         liveActivityStore.record(message);
         try {

@@ -1,8 +1,8 @@
 package com.offerpilot.application.service;
 
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -31,11 +31,28 @@ import java.util.Map;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class PlatformStateStore {
 
     private final JdbcTemplate jdbc;
     private final ConfigService configService;
+    /** 账号作用域；测试里用两参构造时不注入，退化为按平台隔离 */
+    private final AccountScope accountScope;
+
+    public PlatformStateStore(JdbcTemplate jdbc, ConfigService configService) {
+        this(jdbc, configService, null);
+    }
+
+    @Autowired
+    public PlatformStateStore(JdbcTemplate jdbc, ConfigService configService, AccountScope accountScope) {
+        this.jdbc = jdbc;
+        this.configService = configService;
+        this.accountScope = accountScope;
+    }
+
+    /** 运行状态/封禁冷却的 key：默认账号沿用 platform，新账号用 platform#id */
+    private String scope(String platform) {
+        return accountScope == null ? platform : accountScope.key(platform);
+    }
 
     private static final String[] PLATFORMS = {"boss", "liepin", "zhilian"};
     private static final String TASK_PREFIX = "TASK_STATE_";
@@ -69,7 +86,7 @@ public class PlatformStateStore {
                 String raw = configService.getConfigValue(TASK_PREFIX + platform);
                 if (raw != null && !raw.isBlank()) {
                     Integer count = jdbc.queryForObject(
-                            "SELECT COUNT(*) FROM platform_run_state WHERE platform=?", Integer.class, platform);
+                            "SELECT COUNT(*) FROM platform_run_state WHERE platform=?", Integer.class, scope(platform));
                     if (count != null && count == 0) {
                         String[] p = raw.split("\\|", 4);
                         saveRunState(platform,
@@ -83,7 +100,7 @@ public class PlatformStateStore {
                 String banRaw = configService.getConfigValue(BAN_PREFIX + platform);
                 if (banRaw != null && !banRaw.isBlank()) {
                     Integer c = jdbc.queryForObject(
-                            "SELECT COUNT(*) FROM platform_ban WHERE platform=?", Integer.class, platform);
+                            "SELECT COUNT(*) FROM platform_ban WHERE platform=?", Integer.class, scope(platform));
                     if (c != null && c == 0) {
                         String[] bp = banRaw.split("\\|", 2);
                         saveBan(platform, bp.length > 0 ? parseLong(bp[0]) : 0L,
@@ -103,7 +120,7 @@ public class PlatformStateStore {
         try {
             jdbc.update("INSERT OR REPLACE INTO platform_run_state"
                             + "(platform,state,started_at,finished_at,reason) VALUES(?,?,?,?,?)",
-                    platform, state, startedAt, finishedAt, clamp(reason));
+                    scope(platform), state, startedAt, finishedAt, clamp(reason));
         } catch (Exception e) {
             log.debug("[{}] 写结构化任务状态失败: {}", platform, e.getMessage());
         }
@@ -113,7 +130,7 @@ public class PlatformStateStore {
         try {
             List<Map<String, Object>> rows = jdbc.queryForList(
                     "SELECT state,started_at,finished_at,reason FROM platform_run_state WHERE platform=?",
-                    platform);
+                    scope(platform));
             if (!rows.isEmpty()) {
                 Map<String, Object> row = rows.get(0);
                 RunState st = new RunState();
@@ -145,7 +162,7 @@ public class PlatformStateStore {
     public void saveBan(String platform, long untilTs, String reason) {
         try {
             jdbc.update("INSERT OR REPLACE INTO platform_ban(platform,until_ts,reason) VALUES(?,?,?)",
-                    platform, untilTs, clamp(reason));
+                    scope(platform), untilTs, clamp(reason));
         } catch (Exception e) {
             log.debug("[{}] 写结构化封禁冷却失败: {}", platform, e.getMessage());
         }
@@ -154,7 +171,7 @@ public class PlatformStateStore {
     public BanState readBan(String platform) {
         try {
             List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT until_ts,reason FROM platform_ban WHERE platform=?", platform);
+                    "SELECT until_ts,reason FROM platform_ban WHERE platform=?", scope(platform));
             if (!rows.isEmpty()) {
                 Map<String, Object> row = rows.get(0);
                 BanState st = new BanState();
@@ -178,7 +195,7 @@ public class PlatformStateStore {
 
     public void clearBan(String platform) {
         try {
-            jdbc.update("DELETE FROM platform_ban WHERE platform=?", platform);
+            jdbc.update("DELETE FROM platform_ban WHERE platform=?", scope(platform));
         } catch (Exception e) {
             log.debug("[{}] 清除结构化封禁冷却失败: {}", platform, e.getMessage());
         }

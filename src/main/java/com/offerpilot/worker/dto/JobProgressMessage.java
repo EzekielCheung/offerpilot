@@ -42,38 +42,44 @@ public class JobProgressMessage {
      */
     private Long timestamp;
 
+    /** 本次投递使用的账号 id（多账号下用于区分进度来自哪个账号） */
+    private Long accountId;
+
+    /** 账号展示名 */
+    private String accountName;
+
     /**
      * 创建进度消息
      */
     public static JobProgressMessage progress(String platform, String message, int current, int total) {
-        return new JobProgressMessage(platform, "progress", message, current, total, System.currentTimeMillis());
+        return new JobProgressMessage(platform, "progress", message, current, total, System.currentTimeMillis(), null, null);
     }
 
     /**
      * 创建信息消息
      */
     public static JobProgressMessage info(String platform, String message) {
-        return new JobProgressMessage(platform, "info", message, null, null, System.currentTimeMillis());
+        return new JobProgressMessage(platform, "info", message, null, null, System.currentTimeMillis(), null, null);
     }
 
     /**
      * 创建成功消息
      */
     public static JobProgressMessage success(String platform, String message) {
-        return new JobProgressMessage(platform, "success", message, null, null, System.currentTimeMillis());
+        return new JobProgressMessage(platform, "success", message, null, null, System.currentTimeMillis(), null, null);
     }
 
     /**
      * 创建错误消息
      */
     public static JobProgressMessage error(String platform, String message) {
-        return new JobProgressMessage(platform, "error", message, null, null, System.currentTimeMillis());
+        return new JobProgressMessage(platform, "error", message, null, null, System.currentTimeMillis(), null, null);
     }
 
     /**
      * 创建警告消息
      */
     public static JobProgressMessage warning(String platform, String message) {
-        return new JobProgressMessage(platform, "warning", message, null, null, System.currentTimeMillis());
+        return new JobProgressMessage(platform, "warning", message, null, null, System.currentTimeMillis(), null, null);
     }
 }

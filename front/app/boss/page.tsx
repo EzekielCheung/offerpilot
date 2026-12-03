@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
+import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import { API_BASE } from '@/lib/api'
 
 interface BossConfig {
@@ -761,6 +762,8 @@ export default function BossPage() {
           </div>
         }
       />
+
+      <ActiveAccountChip platform="boss" />
 
       {/* 封禁期间常驻提示：解释按钮为什么是灰的，避免用户反复点「开始投递」 */}
       {banRemainingMs > 0 && (
