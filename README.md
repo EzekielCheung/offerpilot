@@ -79,21 +79,9 @@ git clone https://github.com/EzekielCheung/offerpilot.git
 cd offerpilot
 ```
 
-### 2. 准备数据库（自动完成）
+### 2. 配置环境并启动
 
-`db/` 目录被 `.gitignore` 排除，新 clone 下来没有数据库。首次启动时程序会**自动**把仓库根目录的 `offerpilot.db.template` 复制成 `db/offerpilot.db`，无需手动建库或改文件名。
-
-空库已包含各平台表结构与下拉框字典数据（Boss 580 条、猎聘 16 条、智联 43 条）。首次启动时若配置为空，程序会自动写入各平台配置，并从 `src/main/resources/defaults/page-config.json` 加载默认搜索条件。
-
-> 默认配置是一份示例快照（上海地区、Java/Python/大模型方向），**投递前请改成你自己的真实经历与目标岗位**。
->
-> 升级时不要覆盖已有的 `db/offerpilot.db`，否则配置与登录态会全部丢失。
->
-> 老版本用的是 `db/getjobs.db`，启动时会检测并自动迁移到 `offerpilot.db`。
-
-### 3. 启动
-
-**第一次使用（推荐先跑一次）**：双击根目录的 `配置环境.bat`。它会自动检测并安装所需环境，已就绪的步骤会跳过：
+**第一次使用**：双击根目录的 `配置环境.bat`，它会自动把环境配齐，已就绪的步骤会跳过：
 
 1. 找 JDK 21（依次查 `JAVA_HOME`、常见安装路径、Gradle toolchain 目录；都没有则尝试 winget 安装）
 2. 找 Node.js 20+ / npm / corepack（同样支持 winget 安装）
@@ -103,16 +91,17 @@ cd offerpilot
 6. 构建管理页面
 7. 编译验证
 
-跑完显示"环境配置完成"即可。脚本可重复运行，缺什么补什么。没有 winget 时会给出手动安装地址和指引。
+跑完显示"环境配置完成"即可。脚本可重复运行，缺什么补什么；没有 winget 时会给出手动安装地址和指引。
 
-**Windows 启动**：双击根目录的 `启动服务.bat`。脚本会依次做：
+**之后每次启动**：双击根目录的 `启动服务.bat`。看到 `Started OfferPilotApplication` 即启动完成，浏览器打开 <http://localhost:9527/boss>。
 
-1. 切控制台为 UTF-8（否则中文日志乱码）
-2. 找 JDK 21：依次检查 `JAVA_HOME`、`D:\tools\JDK21`、`E:\Git_doc\jdk-21`、`C:\Program Files\Java\jdk-21`
-3. 数据库不存在时从模板自动创建
-4. 执行 `gradlew.bat bootRun -PrebuildFrontend --args=--server.port=9527`
+空库已包含各平台表结构与下拉框字典数据（Boss 580 条、猎聘 16 条、智联 43 条）。首次启动若配置为空，程序会自动写入各平台配置并从 `src/main/resources/defaults/page-config.json` 加载默认搜索条件。
 
-看到 `Started OfferPilotApplication` 即启动完成，浏览器打开 <http://localhost:9527/boss>。
+> 默认配置是一份示例快照（上海地区、Java/Python/大模型方向），**投递前请改成你自己的真实经历与目标岗位**。
+>
+> 升级时不要覆盖已有的 `db/offerpilot.db`，否则配置与登录态会全部丢失。
+>
+> 老版本用的是 `db/getjobs.db`，启动时会检测并自动迁移到 `offerpilot.db`。
 
 **手动启动**：
 
@@ -140,7 +129,7 @@ cd offerpilot
 java -jar build/libs/offerpilot-2.0.1.jar
 ```
 
-### 4. 运行时目录与端口
+### 3. 运行时目录与端口
 
 | 路径 / 端口 | 说明 |
 | :--- | :--- |
@@ -154,7 +143,7 @@ java -jar build/libs/offerpilot-2.0.1.jar
 
 启动时会依次拉起三个平台各自的浏览器窗口（独立 profile、互不干扰）。浏览器窗口不要手动关闭，关掉后下次操作会自动重建，但当前页面状态会重置。
 
-### 5. 第一次投递的完整流程
+### 4. 第一次投递的完整流程
 
 1. **填配置**：进入对应平台页，顶部标签分「搜索配置 / 薪资与经验 / 公司要求 / 黑名单管理」四块，逐块填好并点「保存配置」。
 2. **登录**：点「登录」按钮，在弹出的浏览器窗口里扫码。登录成功后 Cookie 会自动保存，页面显示「已登录」。
