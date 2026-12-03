@@ -8,7 +8,7 @@
 import { app, BrowserWindow, Menu, screen, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { APP_TITLE, PAGE_PATH, PAGE_URL } from './constants'
+import { APP_TITLE, BACKEND_PORT, PAGE_PATH, PAGE_URL } from './constants'
 import { log } from './logger'
 import type { BackendSnapshot } from './backend'
 
@@ -60,8 +60,7 @@ function saveWindowState(win: BrowserWindow): void {
   }
 }
 
-export function createSplash(): BrowserWindow {
-  const splash = new BrowserWindow({
+export function createSplash(): BrowserWindow {  const splash = new BrowserWindow({
     width: 460,
     height: 300,
     frame: false,
@@ -150,6 +149,39 @@ export function createMainWindow(options: { isQuitting: () => boolean }): Browse
 
   win.loadURL(`${PAGE_URL}${PAGE_PATH}`).catch((err) => {
     log.error('window', `加载界面失败: ${err.message}`)
+  })
+
+  return win
+}
+
+/**
+ * 「浏览器画面」窗口。
+ *
+ * 三个平台的真实浏览器都在屏幕外，用户在这里看截图流、点鼠标。
+ * 这是纯本地页面（file://），只通过 fetch 打本地后端的 /api/panel/*，
+ * 所以不需要 preload —— 少一个注入面。
+ */
+export function createPanelWindow(platform?: string): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1060,
+    height: 800,
+    minWidth: 780,
+    minHeight: 540,
+    title: '浏览器画面 · OfferPilot',
+    backgroundColor: '#f7f9fc',
+    autoHideMenuBar: true,
+    icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  })
+
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'panel.html'), {
+    // platform 决定打开时停在哪个标签：登录/验证弹窗必须直接落在出事的那个平台，
+    // 否则用户还要自己在三个标签里找一遍
+    query: { port: String(BACKEND_PORT), ...(platform ? { platform } : {}) },
   })
 
   return win

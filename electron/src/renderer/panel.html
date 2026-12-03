@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:; connect-src http://localhost:9527 http://127.0.0.1:9527"
+    />
+    <title>浏览器画面 · OfferPilot</title>
+    <style>
+      :root {
+        --bg: #f7f9fc;
+        --panel: #ffffff;
+        --line: #e4e9f2;
+        --text: #1f2a3d;
+        --muted: #6b7a92;
+        --brand: #0d9488;
+        --brand-soft: #ccfbf1;
+        --warn: #b45309;
+        --warn-soft: #fef3c7;
+        --danger: #b91c1c;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+
+      body {
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+        user-select: none;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 14px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .tabs {
+        display: flex;
+        gap: 6px;
+      }
+
+      .tab {
+        position: relative;
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 13px;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+
+      .tab:hover {
+        background: #eef2f8;
+      }
+
+      .tab.active {
+        background: var(--brand-soft);
+        color: #0f766e;
+        font-weight: 600;
+      }
+
+      .tab .dot {
+        position: absolute;
+        top: 4px;
+        right: 4px;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #f59e0b;
+        display: none;
+      }
+
+      .tab.attention .dot {
+        display: block;
+      }
+
+      .spacer {
+        flex: 1;
+      }
+
+      .url {
+        max-width: 42%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--muted);
+        font-size: 11.5px;
+      }
+
+      main {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 12px;
+        overflow: hidden;
+        position: relative;
+      }
+
+      .stage {
+        width: 100%;
+        max-height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0b1220;
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+      }
+
+      #shot {
+        display: block;
+        width: 100%;
+        height: auto;
+        cursor: crosshair;
+      }
+
+      .overlay {
+        position: absolute;
+        inset: 12px;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        gap: 6px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.72);
+        color: #e2e8f0;
+        text-align: center;
+        padding: 20px;
+      }
+
+      .overlay.show {
+        display: flex;
+      }
+
+      .overlay strong {
+        font-size: 14px;
+      }
+
+      .overlay span {
+        color: #94a3b8;
+        font-size: 12px;
+        line-height: 1.7;
+      }
+
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 14px;
+        background: var(--panel);
+        border-top: 1px solid var(--line);
+      }
+
+      .hint {
+        flex: 1;
+        min-width: 0;
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.6;
+      }
+
+      .hint.warn {
+        color: var(--warn);
+      }
+
+      button.action {
+        padding: 6px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+
+      button.action:hover {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+      }
+
+      button.action.primary {
+        border-color: transparent;
+        background: var(--brand);
+        color: #fff;
+      }
+
+      button.action.primary:hover {
+        background: #0f766e;
+      }
+
+      .ripple {
+        position: absolute;
+        width: 18px;
+        height: 18px;
+        margin: -9px 0 0 -9px;
+        border-radius: 50%;
+        border: 2px solid rgba(13, 148, 136, 0.9);
+        pointer-events: none;
+        animation: pop 0.45s ease-out forwards;
+      }
+
+      @keyframes pop {
+        from {
+          transform: scale(0.4);
+          opacity: 0.9;
+        }
+        to {
+          transform: scale(1.8);
+          opacity: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="tabs" id="tabs"></div>
+      <div class="spacer"></div>
+      <div class="url" id="url">—</div>
+    </header>
+
+    <main>
+      <div class="stage" id="stage">
+        <img id="shot" alt="浏览器画面" draggable="false" />
+      </div>
+      <div class="overlay" id="overlay">
+        <strong id="overlay-title">正在取画面…</strong>
+        <span id="overlay-desc">首次截图需要等页面渲染完成</span>
+      </div>
+    </main>
+
+    <footer>
+      <div class="hint" id="hint">画面是截图流（约 1.4 帧/秒）。扫码、点击直接在这里操作；按住拖动可用于滑块验证。</div>
+      <button class="action" id="btn-visible">显示浏览器</button>
+      <button class="action" id="btn-hidden">隐藏浏览器</button>
+      <button class="action primary" id="btn-refresh">立即刷新</button>
+    </footer>
+
+    <script>
+      const PLATFORMS = [
+        { id: 'boss', label: 'Boss直聘' },
+        { id: 'liepin', label: '猎聘' },
+        { id: 'zhilian', label: '智联招聘' },
+      ]
+      const PORT = new URLSearchParams(location.search).get('port') || '9527'
+      const BASE = `http://localhost:${PORT}`
+      // 自动弹出时带上出事的平台，直接停在那个标签
+      const INITIAL = new URLSearchParams(location.search).get('platform')
+
+      const tabsEl = document.getElementById('tabs')
+      const img = document.getElementById('shot')
+      const stage = document.getElementById('stage')
+      const urlEl = document.getElementById('url')
+      const hintEl = document.getElementById('hint')
+      const overlay = document.getElementById('overlay')
+      const overlayTitle = document.getElementById('overlay-title')
+      const overlayDesc = document.getElementById('overlay-desc')
+
+      let active = PLATFORMS.some((p) => p.id === INITIAL) ? INITIAL : 'boss'
+      let generation = 0
+      let currentUrl = ''
+      let dragging = null
+      let lastState = null
+
+      // ---------------- 标签 ----------------
+      for (const platform of PLATFORMS) {
+        const btn = document.createElement('button')
+        btn.className = 'tab'
+        btn.dataset.id = platform.id
+        btn.innerHTML = `${platform.label}<span class="dot"></span>`
+        btn.addEventListener('click', () => switchTo(platform.id))
+        tabsEl.appendChild(btn)
+      }
+
+      function markActive() {
+        for (const btn of tabsEl.children) {
+          btn.classList.toggle('active', btn.dataset.id === active)
+        }
+      }
+
+      function switchTo(id) {
+        if (id === active) return
+        active = id
+        generation += 1
+        markActive()
+        img.removeAttribute('src')
+        showOverlay('正在切换画面…', '')
+        // 切到这个平台等于"用户已经看到了"，撤掉需要介入的标记
+        post(`/api/panel/${id}/seen`, {}).catch(() => {})
+        loop(generation)
+        refreshState()
+      }
+
+      // ---------------- 画面流 ----------------
+      function schedule(gen, delay) {
+        if (gen !== generation) return
+        window.setTimeout(() => loop(gen), delay)
+      }
+
+      async function loop(gen) {
+        if (gen !== generation) return
+        if (document.hidden) {
+          schedule(gen, 1500)
+          return
+        }
+        try {
+          const res = await fetch(`${BASE}/api/panel/${active}/shot?quality=62`, { cache: 'no-store' })
+          if (gen !== generation) return
+          if (res.status === 200) {
+            const blob = await res.blob()
+            const url = URL.createObjectURL(blob)
+            const previous = img.dataset.blob
+            img.src = url
+            img.dataset.blob = url
+            if (previous) URL.revokeObjectURL(previous)
+            hideOverlay()
+            setHint('画面是截图流（约 1.4 帧/秒）。扫码、点击直接在这里操作；按住拖动可用于滑块验证。', false)
+            schedule(gen, 700)
+            return
+          }
+          if (res.status === 504) {
+            showOverlay('平台正忙', '投递任务正占用浏览器线程，画面会降频刷新。任务暂停或结束即可恢复。')
+            setHint('平台正忙（投递进行中），画面刷新已降到 2 秒一次。', true)
+            schedule(gen, 2000)
+            return
+          }
+          if (res.status === 409) {
+            showOverlay('浏览器未启动', '该平台的浏览器还没起来，稍等几秒会自动重试。')
+            schedule(gen, 2000)
+            return
+          }
+          showOverlay('画面暂时不可用', '页面可能正在跳转，正在自动重试…')
+          schedule(gen, 1500)
+        } catch (err) {
+          schedule(gen, 2000)
+        }
+      }
+
+      function showOverlay(title, desc) {
+        overlayTitle.textContent = title
+        overlayDesc.textContent = desc || ''
+        overlay.classList.add('show')
+      }
+
+      function hideOverlay() {
+        overlay.classList.remove('show')
+      }
+
+      function setHint(text, warn) {
+        hintEl.textContent = text
+        hintEl.classList.toggle('warn', !!warn)
+      }
+
+      // ---------------- 输入转发 ----------------
+      function toPagePoint(event) {
+        const rect = img.getBoundingClientRect()
+        if (!rect.width || !img.naturalWidth) return null
+        return {
+          x: ((event.clientX - rect.left) / rect.width) * img.naturalWidth,
+          y: ((event.clientY - rect.top) / rect.height) * img.naturalHeight,
+        }
+      }
+
+      img.addEventListener('mousedown', (event) => {
+        if (event.button !== 0) return
+        const point = toPagePoint(event)
+        if (!point) return
+        event.preventDefault()
+        dragging = { screenX: event.clientX, screenY: event.clientY, from: point }
+        img.style.cursor = 'grabbing'
+      })
+
+      window.addEventListener('mouseup', async (event) => {
+        if (!dragging) return
+        const start = dragging
+        dragging = null
+        img.style.cursor = 'crosshair'
+
+        const to = toPagePoint(event)
+        if (!to) return
+        const distance = Math.hypot(event.clientX - start.screenX, event.clientY - start.screenY)
+
+        // 位移很小当点击，否则当拖拽（滑块验证）
+        if (distance < 6) {
+          ripple(event.clientX, event.clientY)
+          await post(`/api/panel/${active}/click`, { x: start.from.x, y: start.from.y })
+        } else {
+          await post(`/api/panel/${active}/drag`, {
+            fromX: start.from.x,
+            fromY: start.from.y,
+            toX: to.x,
+            toY: to.y,
+          })
+        }
+        loop(generation)
+      })
+
+      function ripple(clientX, clientY) {
+        const stageRect = stage.getBoundingClientRect()
+        const dot = document.createElement('div')
+        dot.className = 'ripple'
+        dot.style.left = `${clientX - stageRect.left}px`
+        dot.style.top = `${clientY - stageRect.top}px`
+        stage.appendChild(dot)
+        window.setTimeout(() => dot.remove(), 500)
+      }
+
+      async function post(path, body) {
+        try {
+          const res = await fetch(`${BASE}${path}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {}),
+          })
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}))
+            setHint(data.error || '操作没有生效，请稍后重试', true)
+          }
+          return res.ok
+        } catch (err) {
+          setHint('无法连接本地服务', true)
+          return false
+        }
+      }
+
+      // ---------------- 状态栏 ----------------
+      async function refreshState() {
+        try {
+          const res = await fetch(`${BASE}/api/panel/state`, { cache: 'no-store' })
+          if (!res.ok) return
+          const state = await res.json()
+          lastState = state
+          for (const btn of tabsEl.children) {
+            const info = state[btn.dataset.id] || {}
+            btn.classList.toggle('attention', !!info.attention)
+          }
+          const info = state[active] || {}
+          currentUrl = info.url || ''
+          urlEl.textContent = currentUrl || (info.running ? '—' : '浏览器未启动')
+        } catch (err) {
+          // 后端没起来时静默，画面循环会继续重试
+        }
+      }
+
+      document.getElementById('btn-visible').addEventListener('click', async () => {
+        const ok = await post(`/api/panel/${active}/visible`, { visible: true })
+        setHint(ok ? '已把真实浏览器窗口移回屏幕，可以直接在窗口里操作。' : '移回屏幕失败，请重试', !ok)
+      })
+
+      document.getElementById('btn-hidden').addEventListener('click', async () => {
+        const ok = await post(`/api/panel/${active}/visible`, { visible: false })
+        setHint(ok ? '已把真实浏览器窗口移回屏幕外。' : '隐藏失败，请重试', !ok)
+      })
+
+      document.getElementById('btn-refresh').addEventListener('click', () => {
+        generation += 1
+        img.removeAttribute('src')
+        showOverlay('正在刷新…', '')
+        loop(generation)
+        refreshState()
+      })
+
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          generation += 1
+          loop(generation)
+        }
+      })
+
+      // ---------------- 启动 ----------------
+      markActive()
+      loop(generation)
+      refreshState()
+      window.setInterval(refreshState, 3000)
+      // 遮住拖拽时的原型图（避免浏览器把拖拽当成拖动图片）
+      stage.addEventListener('dragstart', (e) => e.preventDefault())
+    </script>
+  </body>
+</html>

@@ -7,12 +7,14 @@
  */
 import { app, BrowserWindow, dialog, Menu } from 'electron'
 import { Backend } from './backend'
+import { BACKEND_PORT } from './constants'
 import { registerIpc } from './ipc'
 import { log, logSync, closeLogger } from './logger'
 import { resolveDataRoot } from './paths'
 import { createTray, type TrayHandle } from './tray'
 import {
   createMainWindow,
+  createPanelWindow,
   createSplash,
   focusOrCreate,
   pushSplashStatus,
@@ -22,14 +24,89 @@ const APP_USER_MODEL_ID = 'com.offerpilot.desktop'
 
 let splash: BrowserWindow | null = null
 let mainWindow: BrowserWindow | null = null
+let panelWindow: BrowserWindow | null = null
 let tray: TrayHandle | null = null
+
+/** 自动弹画面的节流：按平台记，避免一个平台的弹窗压住另一个平台的求助 */
+const autoOpenedAt = new Map<string, number>()
+let attentionTimer: NodeJS.Timeout | null = null
 
 const backend = new Backend()
 let shuttingDown = false
 let shuttingDownStarted = false
 
-function showMainWindow(): void {
-  // 启动阶段点托盘/二次启动不该把用户扔到一个连不上后端的错误页，
+/** 打开画面窗口时由哪个平台触发，关窗时用它撤掉"需要介入"标记 */
+let panelOpenedFor: string | null = null
+
+/** 打开（或聚焦）浏览器画面窗口；platform 指定初始停在哪个标签 */
+function openPanelWindow(platform?: string): void {
+  focusOrCreate(
+    () => panelWindow,
+    () => {
+      const win = createPanelWindow(platform)
+      panelWindow = win
+      panelOpenedFor = platform ?? null
+
+      win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+        log.error('panel', `画面窗口加载失败 code=${code} ${desc} ${url}`)
+      })
+
+      win.on('closed', () => {
+        log.info('panel', '画面窗口已关闭')
+        panelWindow = null
+        // 用户看过后主动关掉，就别再自动弹回来；否则每 2 分钟弹一次很烦。
+        // 撤掉标记后，下次再出现登录/验证还会重新提示。
+        const openedFor = panelOpenedFor
+        panelOpenedFor = null
+        if (openedFor) {
+          fetch(`http://127.0.0.1:${BACKEND_PORT}/api/panel/${openedFor}/seen`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(2000),
+          }).catch(() => {
+            // 后端已停也不影响关窗
+          })
+        }
+      })
+
+      log.info('panel', '已打开浏览器画面窗口')
+      return win
+    },
+  )
+}
+
+/**
+ * 盯住"需要用户介入"的信号：点登录要扫码、撞上验证页要人过。
+ *
+ * 浏览器在屏幕外，没人看得到二维码和滑块，所以这两种情况必须把画面窗口自己弹出来，
+ * 否则用户只会看到一个卡住的任务。节流 2 分钟：他关掉窗口说明暂时不想处理，
+ * 不要每 3 秒再弹一次。
+ */
+function startAttentionWatch(): void {
+  if (attentionTimer) return
+  attentionTimer = setInterval(async () => {
+    if (backend.snapshot().phase !== 'ready') return
+    try {
+      const res = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/panel/state`, {
+        signal: AbortSignal.timeout(2000),
+      })
+      if (!res.ok) return
+      const state = (await res.json()) as Record<string, { attention?: boolean }>
+      const hot = Object.entries(state).find(([, info]) => info?.attention)
+      if (!hot) return
+      if (panelWindow && !panelWindow.isDestroyed()) return
+      const platform = hot[0]
+      if (Date.now() - (autoOpenedAt.get(platform) ?? 0) < 120_000) return
+      autoOpenedAt.set(platform, Date.now())
+      log.info('panel', `${platform} 需要人工处理（登录二维码或验证页），自动打开画面窗口`)
+      openPanelWindow(platform)
+    } catch {
+      // 后端忙或还没就绪，下一轮再试
+    }
+  }, 3000)
+  attentionTimer.unref?.()
+}
+
+function showMainWindow(): void {  // 启动阶段点托盘/二次启动不该把用户扔到一个连不上后端的错误页，
   // 这时把遮罩拉到前台，让进度继续可见。
   if (backend.snapshot().phase !== 'ready') {
     if (splash && !splash.isDestroyed()) {
@@ -61,6 +138,11 @@ async function shutdown(reason: string): Promise<void> {
   shuttingDownStarted = true
   shuttingDown = true
   logSync('app', `开始退出（来源: ${reason}）`)
+
+  if (attentionTimer) {
+    clearInterval(attentionTimer)
+    attentionTimer = null
+  }
 
   const force = setTimeout(() => {
     logSync('app', '退出流程超过 9 秒，强制结束')
@@ -114,6 +196,10 @@ async function openMainWindow(): Promise<void> {
   })
   win.on('closed', () => {
     mainWindow = null
+    // 主界面没了，画面窗口也没有存在的意义；一起关掉，让 window-all-closed 正常触发退出
+    if (panelWindow && !panelWindow.isDestroyed()) {
+      panelWindow.close()
+    }
   })
 
   if (!app.isPackaged) {
@@ -173,10 +259,11 @@ async function bootstrap(): Promise<void> {
   })
   backend.on('crash', handleCrash)
 
-  registerIpc({ backend, showMainWindow, quit: () => void shutdown('ipc') })
+  registerIpc({ backend, showMainWindow, openPanel: openPanelWindow, quit: () => void shutdown('ipc') })
 
   tray = createTray({
     show: showMainWindow,
+    openPanel: openPanelWindow,
     restart: () => {
       backend
         .restart()
@@ -190,6 +277,7 @@ async function bootstrap(): Promise<void> {
   try {
     await backend.start()
     await openMainWindow()
+    startAttentionWatch()
   } catch (err) {
     // 遮罩上已经显示失败原因，这里只补日志，不再弹第二个框打断用户
     log.error('app', `启动失败: ${(err as Error).message}`)

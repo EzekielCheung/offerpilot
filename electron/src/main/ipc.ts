@@ -13,6 +13,7 @@ import { log } from './logger'
 export interface IpcContext {
   backend: Backend
   showMainWindow: () => void
+  openPanel: () => void
   /** 走主进程统一的退出流程（停后端 + 落日志），不要直接调 app.quit() */
   quit: () => void
 }
@@ -36,6 +37,11 @@ export function registerIpc(ctx: IpcContext): void {
 
   ipcMain.handle('app:show-main', () => {
     ctx.showMainWindow()
+    return true
+  })
+
+  ipcMain.handle('app:open-panel', () => {
+    ctx.openPanel()
     return true
   })
 

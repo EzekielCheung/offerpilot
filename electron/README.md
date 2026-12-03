@@ -39,7 +39,7 @@ electron/
 │   ├── paths.ts        resources / 数据目录 / JDK / Node / jar 定位
 │   └── logger.ts       客户端日志（后端 stdout 也汇到这里）
 ├── src/preload/        contextBridge 暴露面（sandbox 开启）
-├── src/renderer/       splash.html
+├── src/renderer/       splash.html（启动遮罩）/ panel.html（浏览器画面）
 ├── assets/             图标（icon.svg → icon.png → 由 builder 转 ico）
 ├── scripts/            资源拷贝、图标生成、运行时装配
 ├── runtime/            打包用的 JRE / node / jar（构建生成，不进仓库）
@@ -64,6 +64,61 @@ npm run dev          # tsc → electron .
 主进程和后端的日志都写到 `%APPDATA%\OfferPilot\logs\client.log`。
 
 F12 / Ctrl+Shift+I 可开开发者工具（仅开发态生效）。
+
+## 浏览器窗口藏到哪里去了
+
+三个平台的真实浏览器**启动在屏幕外**（`--window-position=-26214,-26214`，实测 Windows 会把
+-32000 收敛到 -26214，仍然远在任何显示器之外），窗口尺寸固定 1440×900。
+
+关键不是"移到外面"，而是**移到外面之后还在渲染**：Chromium 会把不可见窗口降频甚至停止绘制，
+截图就会一直是同一帧。所以启动参数里额外关掉了遮挡判定：
+
+```
+--disable-backgrounding-occluded-windows
+--disable-renderer-backgrounding
+--disable-features=CalculateNativeWinOcclusion
+```
+
+不用 `headless: true` 的原因很简单：headless 的渲染特征、UA、窗口属性都和真实浏览器不同，
+Patchright 好不容易抹平的反自动化痕迹会被抹掉，账号被判成机器的风险明显上升。窗口在屏幕外
+但进程仍然是"有头"的，反检测能力一点没损失。
+
+### 内嵌画面（托盘 →「浏览器画面」）
+
+客户端开一个独立窗口，把三个平台按标签做成截图流（默认约 1.4 帧/秒），可以：
+
+- **看**：二维码、滑块、页面状态都能直接看；
+- **点**：在画面上单击 → 换算成页面 CSS 坐标 → `page.mouse().click()`；
+- **拖**：按住拖动 → 转发成分步缓动的拖拽（滑块验证用），只转发人手动作，不自动破解；
+- **显示 / 隐藏浏览器**：把真实窗口移回屏幕（`Browser.setWindowBounds`）或再挪回去。
+
+**自动弹出**：点「登录」要扫码、或投递中撞上验证页时，后端会在 `/api/panel/state` 里置
+`attention=true`，客户端 3 秒内轮询到就把画面窗口弹出来，并直接停在出事的那个平台。
+用户看过后手动关掉会撤掉标记，不会两分钟后再弹一次。
+
+### 投递进行中为什么画面会变慢
+
+投递任务会把平台的 Playwright 线程占满（Playwright 对象不能跨线程用），面板请求不能简单
+排进同一个执行器，否则要等整个任务跑完。做法是两条消费路径：
+
+1. 线程空闲 → 入队后踢一脚执行器，立刻执行；
+2. 线程忙 → 借 `RiskGuard.sleepInterruptible` 的 1 秒等待切片，顺手把队列消费掉。
+
+所以投递过程中画面会降频到 2 秒一帧（前端收到 HTTP 504 自动退避），验证页等待期间反而能
+正常刷新——那正是最需要看画面的时刻。
+
+### 面板接口
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| GET | `/api/panel/state` | 三平台运行状态、当前 URL、是否需要人工介入 |
+| GET | `/api/panel/{platform}/shot?quality=62` | JPEG 截图（CSS 像素尺度，与点击坐标 1:1） |
+| POST | `/api/panel/{platform}/click` | `{x,y}` 转发点击 |
+| POST | `/api/panel/{platform}/drag` | `{fromX,fromY,toX,toY}` 转发拖拽 |
+| POST | `/api/panel/{platform}/visible` | `{visible:true}` 移回屏幕 / `false` 移出屏幕 |
+| POST | `/api/panel/{platform}/seen` | 撤掉"需要介入"标记 |
+
+状态码：`200` 正常、`409` 浏览器未启动、`504` 平台正忙（前端应降频）、`503` 其他失败。
 
 ## 打包
 

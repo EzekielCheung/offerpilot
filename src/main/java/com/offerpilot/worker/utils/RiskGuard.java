@@ -2,6 +2,7 @@ package com.offerpilot.worker.utils;
 
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.offerpilot.worker.panel.PanelDrainer;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
@@ -368,6 +369,10 @@ public class RiskGuard {
                 return;
             }
             beat();
+            // 借这段等待把客户端内嵌画面的请求（截图/点击/拖拽）消化掉。
+            // 投递任务占着平台线程，队列里的面板请求只有这里能执行；
+            // 不这么做的话，用户在内嵌画面里点一下要等整个投递任务结束才生效。
+            PanelDrainer.drain(platform);
             try {
                 Thread.sleep(Math.min(1000L, Math.max(1L, deadline - System.currentTimeMillis())));
             } catch (InterruptedException e) {
@@ -447,52 +452,60 @@ public class RiskGuard {
         // 记住开始时有哪些 URL，循环里只认"新冒出来的正常页"，就不会把启动时
         // 本来就开着的首页标签误当成"验证已通过"。
         java.util.Set<String> urlsAtStart = snapshotPageUrls(page);
-        while (true) {
-            if (shouldStop != null && shouldStop.getAsBoolean()) {
-                log.info("[{}] 等待验证期间收到停止指令，结束本次任务", platform);
-                return null;
-            }
-            if (!isVerifyPage(page)) {
-                log.info("[{}] 验证页已通过，继续投递", platform);
-                return page;
-            }
-            // 用户在新标签页完成验证：原验证页标签残留，但旁边多出了一个正常的招聘页面。
-            // 需要节流：isVerifyPage 在候选页上要读一次正文（最多 1.5 秒），2 秒一轮地读会拖重。
-            long now = System.currentTimeMillis();
-            if (now >= nextTabCheckAt) {
-                nextTabCheckAt = now + 3_000L;
-                Page verifiedElsewhere = findNewNormalPage(page, urlsAtStart);
-                if (verifiedElsewhere != null) {
-                    log.info("[{}] 检测到新打开的招聘页面（{}），判定验证已完成，改用该页继续投递",
-                            platform, safeUrl(verifiedElsewhere));
-                    return verifiedElsewhere;
+        // 标记"这个平台需要人处理"：客户端收到后会把该平台的画面窗口顶到前面。
+        // 浏览器默认在屏幕外，用户看不到验证页，不弹出来就只能干等 340 秒。
+        PanelDrainer.markAttention(platform, true);
+        try {
+            while (true) {
+                if (shouldStop != null && shouldStop.getAsBoolean()) {
+                    log.info("[{}] 等待验证期间收到停止指令，结束本次任务", platform);
+                    return null;
                 }
-            }
-
-            // 每到一个周期，给一次自动化再试的机会
-            if (retryAction != null && now - lastRetry >= VERIFY_WAIT_CYCLE_MS) {
-                lastRetry = now;
-                boolean passed = false;
-                try {
-                    passed = retryAction.getAsBoolean();
-                } catch (Exception e) {
-                    log.debug("[{}] 自动重试过验证异常（忽略）：{}", platform, e.getMessage());
-                }
-                if (passed || !isVerifyPage(page)) {
-                    log.info("[{}] 自动重试已通过验证，继续投递", platform);
+                if (!isVerifyPage(page)) {
+                    log.info("[{}] 验证页已通过，继续投递", platform);
                     return page;
                 }
-            }
-
-            if (now - lastNotify >= VERIFY_NOTIFY_INTERVAL_MS) {
-                lastNotify = now;
-                long waitedSec = (now - totalWaitStart) / 1000;
-                if (notifier != null) {
-                    notifier.accept("等待" + platformName + "安全验证（已等待 " + waitedSec
-                            + " 秒，任务不会中断，请在浏览器里完成验证；点「停止投递」才会结束）");
+                // 用户在新标签页完成验证：原验证页标签残留，但旁边多出了一个正常的招聘页面。
+                // 需要节流：isVerifyPage 在候选页上要读一次正文（最多 1.5 秒），2 秒一轮地读会拖重。
+                long now = System.currentTimeMillis();
+                if (now >= nextTabCheckAt) {
+                    nextTabCheckAt = now + 3_000L;
+                    Page verifiedElsewhere = findNewNormalPage(page, urlsAtStart);
+                    if (verifiedElsewhere != null) {
+                        log.info("[{}] 检测到新打开的招聘页面（{}），判定验证已完成，改用该页继续投递",
+                                platform, safeUrl(verifiedElsewhere));
+                        return verifiedElsewhere;
+                    }
                 }
+
+                // 每到一个周期，给一次自动化再试的机会
+                if (retryAction != null && now - lastRetry >= VERIFY_WAIT_CYCLE_MS) {
+                    lastRetry = now;
+                    boolean passed = false;
+                    try {
+                        passed = retryAction.getAsBoolean();
+                    } catch (Exception e) {
+                        log.debug("[{}] 自动重试过验证异常（忽略）：{}", platform, e.getMessage());
+                    }
+                    if (passed || !isVerifyPage(page)) {
+                        log.info("[{}] 自动重试已通过验证，继续投递", platform);
+                        return page;
+                    }
+                }
+
+                if (now - lastNotify >= VERIFY_NOTIFY_INTERVAL_MS) {
+                    lastNotify = now;
+                    long waitedSec = (now - totalWaitStart) / 1000;
+                    if (notifier != null) {
+                        notifier.accept("等待" + platformName + "安全验证（已等待 " + waitedSec
+                                + " 秒，任务不会中断，请在浏览器里完成验证；点「停止投递」才会结束）");
+                    }
+                }
+                // 这一句里除了休眠，还会顺带把客户端内嵌画面的请求执行掉
+                sleepInterruptible(2000L, shouldStop);
             }
-            sleepInterruptible(2000L, shouldStop);
+        } finally {
+            PanelDrainer.markAttention(platform, false);
         }
     }
 

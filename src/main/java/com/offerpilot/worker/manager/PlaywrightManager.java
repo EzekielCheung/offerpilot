@@ -10,8 +10,14 @@ import com.offerpilot.application.service.CookieService;
 import com.microsoft.playwright.*;
 import com.microsoft.playwright.options.Cookie;
 import com.microsoft.playwright.options.LoadState;
+import com.microsoft.playwright.options.ScreenshotScale;
+import com.microsoft.playwright.options.ScreenshotType;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.offerpilot.worker.panel.PanelDrainer;
+import com.offerpilot.worker.panel.PanelQueue;
+import com.google.gson.JsonObject;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -715,6 +721,16 @@ public class PlaywrightManager {
 
         /**
          * 以指定通道启动持久化上下文。
+         *
+         * <p><b>窗口默认落在屏幕外。</b>三个平台各开一个浏览器窗口，平铺在桌面上会挡住用户
+         * 正在做的事；客户端内嵌了画面（截图 + 输入转发），所以真实窗口不需要出现在眼前。
+         * 用负坐标而不是 headless：headless 的渲染特征、UA、窗口属性都和真实浏览器不同，
+         * Patchright 好不容易抹平的反检测痕迹会被抹掉，账号更容易被判成机器。</p>
+         *
+         * <p>这两个开关是画面能用的前提：Chromium 会把"不可见窗口"降频甚至停止渲染，
+         * 屏幕外的窗口会被当成 occluded，截图就会一直是旧帧。
+         * {@code CalculateNativeWinOcclusion} 必须显式关掉。</p>
+         *
          * @param channel 浏览器通道；{@code null} 表示用 Playwright 自带 Chromium
          */
         private BrowserContext launchWithChannel(Path dir, String channel) {
@@ -725,7 +741,13 @@ public class PlaywrightManager {
                             .setViewportSize(null)
                             .setChromiumSandbox(true)
                             .setArgs(List.of(
-                                    "--start-maximized",
+                                    // 屏幕外定位 + 固定尺寸（不再 --start-maximized：最大化会覆盖位置）
+                                    "--window-position=" + PANEL_OFFSCREEN_X + "," + PANEL_OFFSCREEN_Y,
+                                    "--window-size=" + PANEL_WINDOW_WIDTH + "," + PANEL_WINDOW_HEIGHT,
+                                    // 屏幕外窗口别被判定为"不可见"而停止渲染，否则内嵌画面是静止的
+                                    "--disable-backgrounding-occluded-windows",
+                                    "--disable-renderer-backgrounding",
+                                    "--disable-features=CalculateNativeWinOcclusion",
                                     "--test-type",
                                     "--disable-session-crashed-bubble",
                                     "--hide-crash-restore-bubble",
@@ -740,7 +762,46 @@ public class PlaywrightManager {
             if (channel != null && !channel.isBlank()) {
                 options.setChannel(channel);
             }
-            return playwright.chromium().launchPersistentContext(dir, options);
+            BrowserContext context = playwright.chromium().launchPersistentContext(dir, options);
+            logWindowBounds(context);
+            return context;
+        }
+
+        /**
+         * 启动后打一行窗口坐标。
+         *
+         * <p>为什么要专门探一次：{@code --window-position} 是"请求"，Windows 在某些情况下会
+         * 把窗口拉回可见区域（多显示器、DPI 缩放、显卡驱动重排）。这一行日志是唯一能证明
+         * 窗口确实待在屏幕外的证据——否则用户看到三个浏览器弹出来才发现参数没生效。</p>
+         */
+        private void logWindowBounds(BrowserContext context) {
+            Page any = context.pages().isEmpty() ? null : context.pages().get(0);
+            if (any == null) {
+                return;
+            }
+            CDPSession cdp = null;
+            try {
+                cdp = context.newCDPSession(any);
+                JsonObject info = cdp.send("Browser.getWindowForTarget");
+                if (info.has("bounds")) {
+                    JsonObject b = info.getAsJsonObject("bounds");
+                    log.info("[{}] 浏览器窗口位置 left={} top={} {}x{}", platform,
+                            b.has("left") ? b.get("left").getAsInt() : 0,
+                            b.has("top") ? b.get("top").getAsInt() : 0,
+                            b.has("width") ? b.get("width").getAsInt() : 0,
+                            b.has("height") ? b.get("height").getAsInt() : 0);
+                }
+            } catch (Exception e) {
+                log.debug("[{}] 读取窗口坐标失败（忽略）: {}", platform, e.getMessage());
+            } finally {
+                if (cdp != null) {
+                    try {
+                        cdp.detach();
+                    } catch (Exception ignore) {
+                        // 已断开
+                    }
+                }
+            }
         }
 
         void disposeQuietly() {
@@ -1603,6 +1664,8 @@ public class PlaywrightManager {
      */
     private void markLoginRequested(String platform) {
         loginRequestedAt.put(platform, System.currentTimeMillis());
+        // 同时告诉客户端"这个平台需要人扫码了"：浏览器在屏幕外，不弹画面窗口用户就无从下手
+        panelAttentionAt.put(platform, System.currentTimeMillis());
     }
 
     /**
@@ -2267,6 +2330,203 @@ public class PlaywrightManager {
         }
     }
 
+    // ==================================================================
+    // 远程画面面板（Electron 客户端内嵌的浏览器视图）
+    //
+    // 三个平台的浏览器默认启动在屏幕外（--window-position 负坐标），用户平时看不见；
+    // 客户端通过下列方法拿截图、转发点击/拖拽，必要时再把真实窗口拉回屏幕。
+    //
+    // 所有 Playwright 调用都必须过 PanelQueue：Playwright 对象不能跨线程用，而投递任务
+    // 会长时间占住平台线程，直接 callOnPlaywright 排队会把画面饿死（详见 PanelQueue 注释）。
+    // ==================================================================
+
+    /** 屏幕外坐标：比任何显示器都远，Windows 不会把它当成"可见窗口"绘制到桌面上 */
+    private static final int PANEL_OFFSCREEN_X = -32000;
+    private static final int PANEL_OFFSCREEN_Y = -32000;
+    private static final int PANEL_ONSCREEN_X = 120;
+    private static final int PANEL_ONSCREEN_Y = 80;
+    private static final int PANEL_WINDOW_WIDTH = 1440;
+    private static final int PANEL_WINDOW_HEIGHT = 900;
+
+    /** 面板单次请求的等待上限；超过就返回"平台正忙"，别让前端干等 */
+    private static final long PANEL_CALL_TIMEOUT_MS = 3_000L;
+
+    /** 平台 -> 需要用户介入的时间戳（登录待扫码 / 验证页等待中） */
+    private final Map<String, Long> panelAttentionAt = new ConcurrentHashMap<>();
+
+    /** 平台 -> 最近一次截图时的页面地址，面板标题栏用（只读缓存，避免跨线程碰 Page） */
+    private final Map<String, String> panelPageUrl = new ConcurrentHashMap<>();
+
+    @PostConstruct
+    private void installPanelHooks() {
+        // 投递流程（RiskGuard 的等待切片）通过这个静态钩子反向刷新面板
+        PanelDrainer.install(this::drainPanelTasks, (platform, on) -> {
+            if (Boolean.TRUE.equals(on)) {
+                panelAttentionAt.put(platform, System.currentTimeMillis());
+            } else {
+                panelAttentionAt.remove(platform);
+            }
+        });
+
+        // 空闲时踢一脚执行器：线程没活干就立刻把队列消费掉，延迟≈一次线程切换
+        for (String platform : List.of("boss", "liepin", "zhilian")) {
+            PanelQueue.installKicker(platform, () -> {
+                PlatformSession s = sessions.get(platform);
+                if (s != null) {
+                    try {
+                        s.executor.submit(() -> drainPanelTasks(platform));
+                    } catch (Exception ignore) {
+                        // 执行器正在被看门狗替换，忽略
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * 在平台线程上消费面板队列。只允许在该平台的 Playwright 线程调用——
+     * 线程不对就直接返回，绝不能让别的线程碰 Page。
+     */
+    public void drainPanelTasks(String platform) {
+        if (!onPlaywrightThread(platform)) {
+            return;
+        }
+        PlatformSession s = sessions.get(platform);
+        Page page = s == null ? null : s.page;
+        if (page == null) {
+            PanelQueue.failPending(platform, "浏览器未启动");
+            return;
+        }
+        try {
+            if (page.isClosed()) {
+                PanelQueue.failPending(platform, "浏览器页面已关闭");
+                return;
+            }
+        } catch (Exception e) {
+            PanelQueue.failPending(platform, "浏览器不可用");
+            return;
+        }
+        PanelQueue.drain(platform, page);
+    }
+
+    /** 面板截图（JPEG）。投递进行中时可能超时，调用方按"平台正忙"处理即可。 */
+    public byte[] panelScreenshot(String platform, int quality) throws Exception {
+        ensureReady(platform);
+        int q = Math.max(30, Math.min(90, quality));
+        return PanelQueue.call(platform, page -> {
+            byte[] jpeg = page.screenshot(new Page.ScreenshotOptions()
+                    .setType(ScreenshotType.JPEG)
+                    .setQuality(q)
+                    // 按 CSS 像素出图：这样"图片上的一个像素"就是"页面里的一个 CSS 像素"，
+                    // 客户端把点击坐标换算回去时不需要知道用户的 DPI 缩放比例（125% 缩放下
+                    // device 模式会出 1.25 倍的图，点击就会整体偏到右下角）。
+                    .setScale(ScreenshotScale.CSS)
+                    .setTimeout(5_000));
+            // 顺手记下当前地址：面板要显示"看的是哪个页面"，但 URL 不能跨线程读
+            try {
+                panelPageUrl.put(platform, page.url());
+            } catch (Exception ignore) {
+                // 页面正在导航，取不到就算了
+            }
+            return jpeg;
+        }, PANEL_CALL_TIMEOUT_MS);
+    }
+
+    /** 把用户在内嵌画面里的点击转发到页面（坐标是 CSS 像素，与截图同尺度） */
+    public void panelClick(String platform, double x, double y) throws Exception {
+        PanelQueue.call(platform, page -> {
+            page.mouse().click(x, y);
+            return Boolean.TRUE;
+        }, PANEL_CALL_TIMEOUT_MS);
+    }
+
+    /**
+     * 转发一次拖拽（滑块验证用）。
+     *
+     * <p>这里只做"把人手的动作搬过去"：分步移动 + 缓入缓出，避免合成一条瞬移直线被
+     * 滑块的风控识别成机器。不做任何自动破解——起点、终点、是否拖拽都由用户在画面上决定。</p>
+     */
+    public void panelDrag(String platform, double fromX, double fromY, double toX, double toY) throws Exception {
+        PanelQueue.call(platform, page -> {
+            Mouse mouse = page.mouse();
+            mouse.move(fromX, fromY);
+            mouse.down();
+            int steps = 18;
+            for (int i = 1; i <= steps; i++) {
+                double t = (double) i / steps;
+                double ease = t * t * (3 - 2 * t);
+                double x = fromX + (toX - fromX) * ease;
+                // 中间微微抬一下，直线轨迹太"完美"反而不像人手
+                double y = fromY + (toY - fromY) * ease + Math.sin(t * Math.PI) * 1.5;
+                mouse.move(x, y);
+                Thread.sleep(12);
+            }
+            mouse.up();
+            return Boolean.TRUE;
+        }, PANEL_CALL_TIMEOUT_MS + 1_000L);
+    }
+
+    /**
+     * 把真实浏览器窗口移回屏幕 / 移到屏幕外。
+     *
+     * <p>走 CDP 的 Browser.setWindowBounds：Playwright 没有窗口管理 API，而给浏览器进程发
+     * Win32 消息又得引 JNA。CDP 这条路能拿到 windowId 并按像素定位。</p>
+     */
+    public boolean panelSetVisible(String platform, boolean visible) throws Exception {
+        return PanelQueue.call(platform, page -> {
+            CDPSession cdp = page.context().newCDPSession(page);
+            try {
+                // 不带 targetId 即"当前会话所属的窗口"
+                JsonObject window = cdp.send("Browser.getWindowForTarget");
+                int windowId = window.get("windowId").getAsInt();
+
+                JsonObject bounds = new JsonObject();
+                if (visible) {
+                    bounds.addProperty("left", PANEL_ONSCREEN_X);
+                    bounds.addProperty("top", PANEL_ONSCREEN_Y);
+                    bounds.addProperty("width", PANEL_WINDOW_WIDTH);
+                    bounds.addProperty("height", PANEL_WINDOW_HEIGHT);
+                    bounds.addProperty("windowState", "normal");
+                } else {
+                    bounds.addProperty("left", PANEL_OFFSCREEN_X);
+                    bounds.addProperty("top", PANEL_OFFSCREEN_Y);
+                }
+
+                JsonObject params = new JsonObject();
+                params.addProperty("windowId", windowId);
+                params.add("bounds", bounds);
+                cdp.send("Browser.setWindowBounds", params);
+                log.info("[{}] 浏览器窗口已{}", platform, visible ? "移回屏幕" : "移到屏幕外");
+                return Boolean.TRUE;
+            } finally {
+                try {
+                    cdp.detach();
+                } catch (Exception ignore) {
+                    // 会话已断开
+                }
+            }
+        }, PANEL_CALL_TIMEOUT_MS + 2_000L);
+    }
+
+    /** 面板状态：是否运行、当前页面地址、是否需要用户介入 */
+    public Map<String, Object> panelState(String platform) {
+        Map<String, Object> state = new HashMap<>();
+        state.put("platform", platform);
+        state.put("running", isInitialized(platform));
+        state.put("url", panelPageUrl.getOrDefault(platform, ""));
+        Long attentionAt = panelAttentionAt.get(platform);
+        // 5 分钟后自动失效：用户可能已经把窗口拉出来自己操作了，没必要一直弹
+        boolean attention = attentionAt != null && (System.currentTimeMillis() - attentionAt) < 300_000L;
+        state.put("attention", attention);
+        state.put("attentionAt", attentionAt);
+        return state;
+    }
+
+    /** 用户已经看到画面了，取消"需要介入"标记 */
+    public void clearPanelAttention(String platform) {
+        panelAttentionAt.remove(platform);
+    }
+
     /** 指定平台的会话是否可用 */
     public boolean isInitialized(String platform) {
         PlatformSession s = sessions.get(platform);
@@ -2364,6 +2624,11 @@ public class PlaywrightManager {
      */
     public void setLoginStatus(String platform, boolean isLoggedIn) {
         Boolean previousStatus = loginStatus.get(platform);
+
+        // 登录成功就撤掉"需要人扫码"的标记，客户端不会再把画面窗口顶到前面来
+        if (isLoggedIn) {
+            panelAttentionAt.remove(platform);
+        }
 
         // 只有状态真正发生变化时才更新和通知
         if (previousStatus == null || previousStatus != isLoggedIn) {
