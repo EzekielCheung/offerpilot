@@ -240,9 +240,11 @@ public class PlaywrightManager {
                 s.disposeQuietly();
                 s.accountId = account.getId();
                 s.accountProfileDir = account.getProfileDir();
-                // 清掉上一个账号的探测节流状态，让新账号的登录状态尽快刷新
+                // 清掉上一个账号的探测节流与登录态，让新账号重新探测一次。
+                // 否则旧号的 true 会残留：新号扫码成功时状态没跳变，通知和自动保存都不触发。
                 lastLoginProbeAt.remove(platform);
                 loginRequestedAt.remove(platform);
+                loginStatus.remove(platform);
                 s.start();
                 refreshPageFields();
                 return null;
@@ -1457,10 +1459,13 @@ public class PlaywrightManager {
     private void checkZhilianLoginStatus(Page page) {
         try {
             boolean isLoggedIn = checkIfZhilianLoggedIn();
-            // 如果登录状态发生变化（从未登录变为已登录）
             Boolean previousStatus = loginStatus.get("zhilian");
-            if (isLoggedIn && (previousStatus == null || !previousStatus)) {
-                onZhilianLoginSuccess();
+            if (isLoggedIn) {
+                if (previousStatus == null || !previousStatus) {
+                    onZhilianLoginSuccess();
+                }
+                // 已登录就自动落库：覆盖扫码登录、Cookie 续期、切号后状态未跳变等场景
+                autoSaveCookiesIfChanged("zhilian");
             }
         } catch (Exception e) {
             // 忽略检查过程中的异常，避免影响正常流程
@@ -1714,7 +1719,7 @@ public class PlaywrightManager {
         setLoginStatus("zhilian", true);
 
         // 登录成功时保存 Cookie 到数据库
-        saveZhilianCookiesToDatabase("登录成功");
+        saveZhilianCookiesToDatabase("自动保存");
     }
 
     /**
@@ -1741,6 +1746,45 @@ public class PlaywrightManager {
      */
     public void saveZhilianCookiesToDb(String remark) {
         saveZhilianCookiesToDatabase(remark);
+    }
+
+    /**
+     * 登录态自动落库：每次登录探测确认已登录时调用。
+     *
+     * <p>为什么不再只在「未登录→已登录」跳变时保存：切账号后内存里的 loginStatus 可能还是
+     * 上一个账号的 true，新号扫码成功时状态没变化，旧逻辑就跳过保存了；另外 Cookie 续期
+     * （站点刷新 token）也会让库里的登录态过期，而状态一直是 true。改为每次确认已登录都
+     * 比对一次，内容变了才写库，既覆盖上述场景，又不会每轮探测都写 SQLite。</p>
+     *
+     * <p>本方法在平台专用线程上调用（登录探测回调里），可以直接读 context 的 Cookie。</p>
+     */
+    private void autoSaveCookiesIfChanged(String platform) {
+        try {
+            String domain = switch (platform) {
+                case "boss" -> BOSS_DOMAIN;
+                case "liepin" -> LIEPIN_DOMAIN;
+                case "zhilian" -> ZHILIAN_DOMAIN;
+                default -> null;
+            };
+            if (domain == null) {
+                return;
+            }
+            PlatformSession s = sessions.get(platform);
+            if (s == null || s.context == null) {
+                return;
+            }
+            String cookieJson = new ObjectMapper().writeValueAsString(
+                    filterCookiesByDomain(s.context.cookies(), domain));
+            AccountEntity active = accountService.getActive(platform);
+            if (active == null || cookieJson.equals(active.getCookieValue())) {
+                return;
+            }
+            if (accountService.saveCookie(platform, cookieJson, "自动保存")) {
+                log.info("[{}] 登录态已自动保存（账号：{}）", platform, active.getName());
+            }
+        } catch (Exception e) {
+            log.debug("[{}] 自动保存登录态失败（不影响投递）: {}", platform, e.getMessage());
+        }
     }
 
     /**
@@ -1826,10 +1870,13 @@ public class PlaywrightManager {
     private void checkLiepinLoginStatus(Page page) {
         try {
             boolean isLoggedIn = checkIfLiepinLoggedIn();
-            // 如果登录状态发生变化（从未登录变为已登录）
             Boolean previousStatus = loginStatus.get("liepin");
-            if (isLoggedIn && (previousStatus == null || !previousStatus)) {
-                onLiepinLoginSuccess();
+            if (isLoggedIn) {
+                if (previousStatus == null || !previousStatus) {
+                    onLiepinLoginSuccess();
+                }
+                // 已登录就自动落库：覆盖扫码登录、Cookie 续期、切号后状态未跳变等场景
+                autoSaveCookiesIfChanged("liepin");
             }
         } catch (Exception e) {
             // 忽略检查过程中的异常，避免影响正常流程
@@ -1847,7 +1894,7 @@ public class PlaywrightManager {
         setLoginStatus("liepin", true);
 
         // 登录成功时保存 Cookie 到数据库
-        saveLiepinCookiesToDatabase("登录成功");
+        saveLiepinCookiesToDatabase("自动保存");
     }
 
     /**
@@ -1939,10 +1986,13 @@ public class PlaywrightManager {
                 // 统一复用更稳健的Boss登录判断逻辑
                 isLoggedIn = checkIfLoggedIn();
             }
-            // 如果登录状态发生变化（从未登录变为已登录）
             Boolean previousStatus = loginStatus.get(platform);
-            if (isLoggedIn && (previousStatus == null || !previousStatus)) {
-                onLoginSuccess(platform);
+            if (isLoggedIn) {
+                if (previousStatus == null || !previousStatus) {
+                    onLoginSuccess(platform);
+                }
+                // 已登录就自动落库：覆盖扫码登录、Cookie 续期、切号后状态未跳变等场景
+                autoSaveCookiesIfChanged(platform);
             }
         } catch (Exception e) {
             // 忽略检查过程中的异常，避免影响正常流程
@@ -1963,7 +2013,7 @@ public class PlaywrightManager {
 
         // 登录成功时保存 Cookie 到数据库（仅 boss 平台）
         if ("boss".equals(platform)) {
-            saveBossCookiesToDatabase("登录成功");
+            saveBossCookiesToDatabase("自动保存");
         }
     }
 

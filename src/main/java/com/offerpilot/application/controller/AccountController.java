@@ -174,7 +174,8 @@ public class AccountController {
                 case "zhilian" -> playwrightManager.triggerZhilianLogin();
                 default -> throw new IllegalArgumentException("不支持的平台: " + a.getPlatform());
             }
-            accountService.markStatus(id, "logged_out");
+            // 状态交给登录监控如实更新：扫码成功后自动写 logged_in 并落库 Cookie。
+            // 这里不再强制写 logged_out，否则会和随后到来的成功状态打架。
             return ResponseEntity.ok(Map.of("success", true,
                     "message", "已打开「" + a.getName() + "」的登录页，请在浏览器中扫码"));
         } catch (Exception e) {

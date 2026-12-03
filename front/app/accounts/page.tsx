@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { BiPlus, BiRefresh, BiTrash, BiLogIn, BiLogOut, BiSave, BiCheckCircle, BiGroup, BiErrorCircle } from 'react-icons/bi'
+import { BiPlus, BiRefresh, BiTrash, BiLogIn, BiLogOut, BiCheckCircle, BiGroup, BiErrorCircle } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -219,14 +219,9 @@ export default function AccountsPage() {
                       <BiLogIn className="mr-1" /> 扫码登录
                     </Button>
                     {account.active && (
-                      <>
-                        <Button size="sm" variant="outline" disabled={busy} onClick={() => call(`/api/accounts/${account.id}/save-cookie`, { method: 'POST' })}>
-                          <BiSave className="mr-1" /> 保存登录态
-                        </Button>
-                        <Button size="sm" variant="outline" disabled={busy} onClick={() => call(`/api/accounts/${account.id}/logout`, { method: 'POST' })}>
-                          <BiLogOut className="mr-1" /> 退出登录
-                        </Button>
-                      </>
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => call(`/api/accounts/${account.id}/logout`, { method: 'POST' })}>
+                        <BiLogOut className="mr-1" /> 退出登录
+                      </Button>
                     )}
                     <Button size="sm" variant="destructive" disabled={busy} onClick={() => call(`/api/accounts/${account.id}`, { method: 'DELETE' })}>
                       <BiTrash className="mr-1" /> 删除
