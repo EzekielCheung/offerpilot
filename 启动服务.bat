@@ -30,6 +30,17 @@ set "JAVA_HOME=%JDK_HOME%"
 set "PATH=%JAVA_HOME%\bin;%PATH%"
 
 rem ---- Check database ----
+rem db/ is gitignored, so a fresh clone has no database at all -- only the
+rem template ships with the repo. Seed it automatically instead of asking the
+rem user to rename a file by hand; the template is an empty schema, and
+rem DefaultPageConfigInitializer fills in the default config/blacklist on boot.
+if not exist "%~dp0db\offerpilot.db" (
+    if exist "%~dp0offerpilot.db.template" (
+        if not exist "%~dp0db" mkdir "%~dp0db"
+        copy /y "%~dp0offerpilot.db.template" "%~dp0db\offerpilot.db" >nul
+        echo [INFO] Created db\offerpilot.db from offerpilot.db.template
+    )
+)
 rem Legacy installs used getjobs.db; on startup the app copies it to
 rem offerpilot.db automatically. Accept either filename here -- checking
 rem only the new name would lock old users out before migration runs.

@@ -22,9 +22,70 @@ import java.nio.file.StandardCopyOption;
 @EnableScheduling
 @EnableAsync
 public class OfferPilotApplication {
+
+    /** 运行库路径，与 application.yaml 的 jdbc:sqlite:./db/offerpilot.db 保持一致 */
+    private static final String DB_PATH = "db/offerpilot.db";
+
+    /** 空库模板在 classpath 里的位置（由 build.gradle.kts 的 processResources 从仓库根目录拷入） */
+    private static final String TEMPLATE_RESOURCE = "defaults/offerpilot.db.template";
+
+    /** 模板在磁盘上的位置：源码运行、便携版解压目录都可能有这一份 */
+    private static final String TEMPLATE_FILE = "offerpilot.db.template";
+
     public static void main(String[] args) {
         migrateLegacyDatabase();
+        ensureDatabaseExists();
         SpringApplication.run(OfferPilotApplication.class, args);
+    }
+
+    /**
+     * 没有数据库时自动建库。
+     *
+     * <p><b>为什么需要（2026-12-03）：</b>{@code db/} 整个目录被 {@code .gitignore} 排除，
+     * 仓库里只有一个 {@code offerpilot.db.template}。之前"两者都不存在就交给 Spring"是错的：
+     * SQLite 驱动确实会建出一个空文件，但项目是 {@code sql.init.mode=never}（带表结构的库文件
+     * 直接分发，不跑建表脚本），于是程序能启动、一查库就 {@code no such table: boss_config}。
+     * 用户看到的不是"没建库"，而是一片 500。</p>
+     *
+     * <p>所以这里在 Spring 起来之前先把库准备好，顺序是：
+     * 内置模板（jar 里，任何工作目录都能用）→ 工作目录里的模板（源码 / 便携版）→
+     * 实在都没有就只建空文件并明确警告，而不是让用户去猜为什么页面白屏。</p>
+     */
+    private static void ensureDatabaseExists() {
+        File db = new File(DB_PATH);
+        if (db.exists()) {
+            return;
+        }
+        try {
+            File parent = db.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                System.out.println("[数据库] 无法创建目录 " + parent.getAbsolutePath());
+                return;
+            }
+
+            // 1. classpath 模板：打包后的 jar 里带着，跑在任何目录都能建库
+            try (java.io.InputStream in = OfferPilotApplication.class.getClassLoader()
+                    .getResourceAsStream(TEMPLATE_RESOURCE)) {
+                if (in != null) {
+                    Files.copy(in, db.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    System.out.println("[数据库] 未找到 " + DB_PATH + "，已从内置模板创建（含完整表结构）");
+                    return;
+                }
+            }
+
+            // 2. 工作目录里的模板：源码运行 / 便携版解压后的目录
+            File tpl = new File(TEMPLATE_FILE);
+            if (tpl.exists()) {
+                Files.copy(tpl.toPath(), db.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("[数据库] 未找到 " + DB_PATH + "，已从 " + TEMPLATE_FILE + " 创建");
+                return;
+            }
+
+            System.out.println("[数据库] 警告：既没有 " + DB_PATH + " 也没有模板，"
+                    + "将创建空库；若接口报 no such table，请把 " + TEMPLATE_FILE + " 放到程序目录");
+        } catch (IOException e) {
+            System.out.println("[数据库] 自动建库失败，程序仍会启动但可能缺少表结构：" + e.getMessage());
+        }
     }
 
     /**
@@ -41,7 +102,7 @@ public class OfferPilotApplication {
      *   <li>新库已存在 → 什么都不做（绝不覆盖现网数据）；</li>
      *   <li>新库不存在、旧库存在 → 复制一份过去，<b>保留旧文件不删</b>
      *       （万一用户想回退版本，旧库还在）；</li>
-     *   <li>两者都不存在 → 交给 Spring 建空库，这是全新安装的正常路径。</li>
+     *   <li>两者都不存在 → 交给 {@link #ensureDatabaseExists()} 用模板建库。</li>
      * </ul>
      *
      * <p>SQLite 的 {@code -wal} / {@code -shm} 也要一起带走：WAL 模式下最近的事务

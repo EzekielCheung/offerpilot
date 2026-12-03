@@ -266,6 +266,12 @@ tasks.named<ProcessResources>("processResources") {
     // 旧版要求用户把个人简历放进 src/main/resources；即使被 Git 忽略，它仍会被打进 JAR。
     // 新版改为运行时上传，因此明确排除旧文件，避免个人简历随安装包泄露。
     exclude("resume", "resume.*")
+    // 空库模板打进 jar：OfferPilotApplication 在启动时发现 db/offerpilot.db 不存在，
+    // 会直接从这个资源复制一份出来建库。仓库里只保留根目录那一份，
+    // 不往 src/main/resources 再塞一个 160KB 的二进制副本，避免两份 schema 各自漂移。
+    from("offerpilot.db.template") {
+        into("defaults")
+    }
 }
 
 // 正确地配置 BootRun（注意类型是 BootRun）
