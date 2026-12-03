@@ -166,20 +166,29 @@ public class ZhilianJobService implements JobPlatformService {
             // 启动冷却：同一平台短时间内反复启停会被站点判定为机器行为。
             // 现在不拒绝、只自动延后，用户点一次就开始。
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查启停节奏..."));
-            if (!startCooldown.acquireAndWait(PLATFORM, "智联招聘", this::shouldStop)) {
+            // isRunning 必须**在等待冷却之前**置 true。
+            // 否则等待期间（最长 3 分钟）/status 仍报 isRunning=false：前端 5 秒一轮的
+            // 轮询会把按钮从「启动中」翻回「开始投递」，用户以为启动失败去连点，
+            // 而每次点击都撞在 startGuard 上（日志"已有启动/投递流程在进行中"）；
+            // 同时 /stop 也会因为 isRunning=false 回"没有正在运行的任务"，连取消都取消不掉。
+            shouldStop = false;
+            // 每轮启动都要复位：否则上一轮点过停止，这一轮自然跑完也会被记成"被停止"。
+            // 放在等待之前复位，等待期间用户点停止才能被保留下来（放到等待之后会把它抹掉）。
+            stopRequested = false;
+            isRunning = true;
+            if (!startCooldown.acquireAndWait(PLATFORM, "智联招聘", this::shouldStop,
+                    waitSec -> progressCallback.accept(JobProgressMessage.info(PLATFORM,
+                            String.format("距上次启停太近，%d 秒后自动启动（等待期间可点停止取消）", waitSec))))) {
                 progressCallback.accept(JobProgressMessage.info(PLATFORM, "已在等待期间取消启动"));
                 return;
             }
 
             // 注意：isRunning 在**整个守护循环期间**保持 true，只在 finally 里落回 false。
             // 这是"按钮不再翻回开始投递"的关键 —— 单轮结束不等于任务结束。
-            isRunning = true;
-            shouldStop = false;
-            // 每轮启动都要复位：否则上一轮点过停止，这一轮自然跑完也会被记成"被停止"
-            stopRequested = false;
             autoContinueRound = 0;
             runStartedAt = System.currentTimeMillis();
             // 落库：进程重启后能看出"上次是跑到一半被打断的"，而不是一律显示未运行
+            // （放在冷却之后：等待期间被取消不能把状态写成 running）
             taskStateStore.markRunning(PLATFORM);
             stateMarked = true;
 

@@ -102,6 +102,20 @@ public class StartCooldown {
      */
     public boolean acquireAndWait(String platform, String platformName,
                                   java.util.function.BooleanSupplier shouldStop) {
+        return acquireAndWait(platform, platformName, shouldStop, null);
+    }
+
+    /**
+     * 带"即将等待"通知的重载。
+     *
+     * <p>延后启动最长要等 3 分钟，这期间什么都不说，用户只会看到按钮翻回「开始投递」，
+     * 以为启动失败了 —— 所以把剩余秒数回调出去，让上层写进进度消息。</p>
+     *
+     * @param onWait 即将进入等待时回调一次，参数是还需要等待的秒数；可为 null
+     */
+    public boolean acquireAndWait(String platform, String platformName,
+                                  java.util.function.BooleanSupplier shouldStop,
+                                  java.util.function.LongConsumer onWait) {
         // 重复启动直接拦掉：连点两次开始按钮不该起两个任务
         if (acquiring.putIfAbsent(platform, Boolean.TRUE) != null) {
             log.info("[{}] 已有启动流程在进行中，忽略这次重复启动请求", platform);
@@ -123,6 +137,13 @@ public class StartCooldown {
                 long waitSec = waitMs / 1000;
                 log.info("[{}] 距上次启停太近，自动延后 {} 秒后启动（不拒绝，无需手动重试）",
                         platform, waitSec);
+                if (onWait != null) {
+                    try {
+                        onWait.accept(waitSec);
+                    } catch (Exception ignore) {
+                        // 通知失败不能影响启动本身
+                    }
+                }
                 sleepSliced(waitMs, shouldStop);
                 if (shouldStop != null && shouldStop.getAsBoolean()) {
                     log.info("[{}] 等待冷却期间收到停止指令，放弃启动", platform);
