@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { BiBuilding, BiBriefcase, BiUserCircle, BiPlus, BiTrash, BiRefresh } from 'react-icons/bi'
+import { BiBuilding, BiBriefcase, BiUserCircle, BiPlus, BiTrash, BiRefresh, BiErrorCircle } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -63,32 +63,61 @@ const GROUPS = [
 
 export default function BlacklistPanel({ platform, title = '黑名单管理' }: Props) {
   const [items, setItems] = useState<BlacklistItem[]>([])
-  const [loading, setLoading] = useState(true)
+  /**
+   * 列表拉取状态。
+   *
+   * <p>以前只有一个 loading 布尔，请求失败时既不报错也不保留旧数据，
+   * 面板就渲染成「黑名单管理 (0 条)」——和"这个平台确实没有黑名单"长得一模一样。
+   * 后端没启动时打开页面，用户会以为同步没生效。所以必须把三态分开。
+   */
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
   const [type, setType] = useState('company')
   const [keyword, setKeyword] = useState('')
+  /** 增删这类单次操作的瞬时提示，与列表加载错误分开，避免互相覆盖 */
   const [error, setError] = useState<string | null>(null)
 
-  const fetchList = useCallback(async () => {
+  const fetchList = useCallback(async (silent = false) => {
+    if (!silent) setLoadState('loading')
     try {
-      setLoading(true)
-      const res = await fetch(`${API_BASE}/api/blacklist/${platform}`)
+      // no-store：后端刚启动/刚同步完时，不能拿浏览器缓存里的空列表
+      const res = await fetch(`${API_BASE}/api/blacklist/${platform}`, { cache: 'no-store' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
-      if (data.success && Array.isArray(data.data)) {
-        setItems(data.data)
-        setError(null)
+      if (!data?.success || !Array.isArray(data.data)) {
+        throw new Error(data?.message || '接口返回格式异常')
       }
+      setItems(data.data)
+      setLoadError(null)
+      setLoadState('ready')
     } catch (e) {
       console.error('获取黑名单失败:', e)
-      setError('黑名单加载失败，请检查后端服务')
-    } finally {
-      setLoading(false)
+      setLoadError(e instanceof Error ? e.message : String(e))
+      setLoadState('error')
     }
   }, [platform])
 
   useEffect(() => {
     fetchList()
+  }, [fetchList])
+
+  /**
+   * 切回标签页/窗口重新获得焦点时静默刷新。
+   *
+   * <p>黑名单会在任务结束后由后端异步写入，也可能像这次一样在库里直接同步；
+   * 页面一直挂着不会自己更新，用户回来看到的还是旧列表。
+   */
+  useEffect(() => {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') fetchList(true)
+    }
+    document.addEventListener('visibilitychange', refreshIfVisible)
+    window.addEventListener('focus', refreshIfVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', refreshIfVisible)
+      window.removeEventListener('focus', refreshIfVisible)
+    }
   }, [fetchList])
 
   const handleAdd = async () => {
@@ -104,7 +133,8 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
       const data = await res.json()
       if (data.success) {
         setKeyword('')
-        await fetchList()
+        // 静默刷新：刚插进去的那条立刻出现，但不闪骨架屏
+        await fetchList(true)
       } else {
         // 已存在也走这里：提示比静默失败友好
         setError(data.message || '添加失败')
@@ -147,7 +177,12 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
         <div className="space-y-1.5">
           <CardTitle className="flex items-center gap-2">
             <BiBuilding className="text-teal-600 dark:text-teal-400" />
-            {title} ({items.length} 条)
+            {title}{' '}
+            {loadState === 'loading' && items.length === 0
+              ? '(加载中…)'
+              : loadState === 'error' && items.length === 0
+                ? '(加载失败)'
+                : `(${items.length} 条)`}
           </CardTitle>
           <CardDescription>
             公司名或岗位名包含任一关键词就跳过投递；任务结束后也会自动把明确拒绝的公司加进来
@@ -157,11 +192,11 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
           variant="outline"
           size="sm"
           onClick={handleRefresh}
-          disabled={loading}
+          disabled={loadState === 'loading'}
           className="shrink-0 rounded-md"
         >
           <BiRefresh className="mr-1" />
-          {loading ? '加载中' : '刷新'}
+          {loadState === 'loading' ? '加载中' : '刷新'}
         </Button>
       </CardHeader>
 
@@ -201,7 +236,43 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
           <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
         )}
 
+        {/* 读取失败：必须说清是"没读到"，不是"没有数据" */}
+        {loadState === 'error' && items.length === 0 && (
+          <div className="space-y-2 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/20 p-4">
+            <p className="flex items-center gap-2 text-sm font-medium text-rose-700 dark:text-rose-300">
+              <BiErrorCircle className="shrink-0" />
+              黑名单读取失败，当前显示为空并不代表没有数据
+            </p>
+            <p className="text-xs leading-relaxed text-rose-600/90 dark:text-rose-400/90">
+              请求 <code className="font-mono">/api/blacklist/{platform}</code> 失败（{loadError}）。
+              通常是后端服务没有启动或刚刚停止，确认服务在运行后点「重试」即可；
+              数据本身存在数据库里，不会因为这次请求失败而丢失。
+            </p>
+            <Button variant="outline" size="sm" onClick={() => fetchList()} className="rounded-md">
+              <BiRefresh className="mr-1" /> 重试
+            </Button>
+          </div>
+        )}
+
+        {/* 刷新失败但手里有上一次的数据：保留列表，只提示可能过期 */}
+        {loadState === 'error' && items.length > 0 && (
+          <p className="text-xs text-amber-600 dark:text-amber-400">
+            刷新失败（{loadError}），下面显示的是上次成功加载的 {items.length} 条
+          </p>
+        )}
+
+        {/* 首次加载的占位：避免在拿到数据前先闪一个「0 条」 */}
+        {loadState === 'loading' && items.length === 0 && (
+          <div className="space-y-2">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-10 animate-pulse rounded-lg bg-slate-100 dark:bg-white/[0.04]" />
+            ))}
+            <p className="text-xs text-muted-foreground">正在读取黑名单…</p>
+          </div>
+        )}
+
         {/* 三个分组 */}
+        {(loadState === 'ready' || items.length > 0) && (
         <div className="space-y-6">
           {GROUPS.map((group) => {
             const Icon = group.icon
@@ -243,6 +314,7 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
             )
           })}
         </div>
+        )}
       </CardContent>
     </Card>
   )
