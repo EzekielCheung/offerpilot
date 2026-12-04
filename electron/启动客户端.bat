@@ -4,10 +4,11 @@ setlocal EnableExtensions
 rem Daily launch must be windowless: hand off to the script-host launcher.
 rem Run with "debug" as the first argument to keep this console and see npm/tsc output.
 if /i not "%~1"=="debug" (
-    for %%V in ("%~dp0*.vbs") do (
-        wscript.exe "%%~V"
-        if not errorlevel 1 exit /b 0
-    )
+    rem Fixed ASCII path. Full-width brackets in the Chinese launcher name
+    rem break cmd's ANSI parser, so a FOR *.vbs loop never matched it and
+    rem execution fell through into this visible console.
+    start "" wscript.exe "%~dp0launch.vbs"
+    exit /b 0
 )
 
 rem Backend output is UTF-8 (java writes UTF-8 to a pipe, Electron logs it as-is).

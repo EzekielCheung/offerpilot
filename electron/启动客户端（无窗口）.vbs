@@ -30,7 +30,13 @@ cmd = "cmd /c set ""ELECTRON_RUN_AS_NODE="" && cd /d """ & here & """ && npm run
 ' 0 = hidden window, True = wait until the client exits
 rc = shell.Run(cmd, 0, True)
 
+' No MsgBox: a non-zero code is normal when the user closes the client,
+' and the leftover dialog looks like a black console window.
 If rc <> 0 Then
-    MsgBox "OfferPilot failed to start (exit code " & rc & ")." & vbCrLf & vbCrLf & _
-           "Details:" & vbCrLf & logPath, vbCritical, "OfferPilot"
+    Dim stamp
+    stamp = Year(Now) & "-" & Right("0" & Month(Now), 2) & "-" & Right("0" & Day(Now), 2) & " " & Right("0" & Hour(Now), 2) & ":" & Right("0" & Minute(Now), 2) & ":" & Right("0" & Second(Now), 2)
+    With fso.OpenTextFile(logPath, 8, True)
+        .WriteLine(stamp & " [launcher] client exited with code " & rc)
+        .Close
+    End With
 End If
