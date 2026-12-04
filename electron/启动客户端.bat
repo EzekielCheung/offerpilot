@@ -1,6 +1,15 @@
 @echo off
 setlocal EnableExtensions
 
+rem Daily launch must be windowless: hand off to the script-host launcher.
+rem Run with "debug" as the first argument to keep this console and see npm/tsc output.
+if /i not "%~1"=="debug" (
+    for %%V in ("%~dp0*.vbs") do (
+        wscript.exe "%%~V"
+        if not errorlevel 1 exit /b 0
+    )
+)
+
 rem Backend output is UTF-8 (java writes UTF-8 to a pipe, Electron logs it as-is).
 rem Without this, cmd renders Chinese as mojibake under the default 936 codepage.
 chcp 65001 >nul

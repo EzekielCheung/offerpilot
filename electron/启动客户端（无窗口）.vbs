@@ -24,7 +24,8 @@ Dim envProc
 Set envProc = shell.Environment("PROCESS")
 envProc("ELECTRON_RUN_AS_NODE") = ""
 
-cmd = "cmd /c cd /d """ & here & """ && npm run dev > """ & logPath & """ 2>&1"
+' ????????????? PROCESS ????cmd ???????????
+cmd = "cmd /c set ""ELECTRON_RUN_AS_NODE="" && cd /d """ & here & """ && npm run dev > """ & logPath & """ 2>&1"
 
 ' 0 = hidden window, True = wait until the client exits
 rc = shell.Run(cmd, 0, True)

@@ -61,7 +61,11 @@ public final class WindowsTaskbarHider {
             // 保留其它样式，只动这两个标志位
             int wanted = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
             if (wanted != style) {
+                // 关键：Windows 只在窗口"隐藏 → 重建"时重新评估任务栏资格。
+                // 只改样式位的话，已经画出来的任务栏按钮不会消失（实测踩过）。
+                User32.INSTANCE.ShowWindow(hWnd, WinUser.SW_HIDE);
                 User32.INSTANCE.SetWindowLong(hWnd, GWL_EXSTYLE, wanted);
+                User32.INSTANCE.ShowWindow(hWnd, WinUser.SW_SHOWNORMAL);
                 changed.incrementAndGet();
             }
             return true;
