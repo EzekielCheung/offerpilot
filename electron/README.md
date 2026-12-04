@@ -85,7 +85,23 @@ cmd 默认 936 代码页会把中文显示成乱码。
 > 把 `if (...)` 块拆成碎片逐条执行（`'exist' 不是内部或外部命令` 之类），仓库
 > `.gitattributes` 里也锁了 `*.bat text eol=crlf`。
 
+## 三平台页面：内嵌在客户端里（当前架构）
+
+三个平台的页面**真正跑在 Electron 的 WebContentsView 里**，不是截图投屏：
+顶部标签切换 Boss / 猎聘 / 智联（快捷键 Ctrl+1/2/3），页面原生渲染、可直接交互。
+
+- Electron 启动即在 `127.0.0.1:9333` 开 CDP 调试端口，并全局伪装成真实 Edge UA；
+- Java 后端通过 `connectOverCDP` 连进来，按页面里的 `offerpilot-<platform>` 标记认领
+  三个 page，后续投递逻辑全部在这些 page 上执行，代码几乎没动；
+- Cookie 走的还是数据库那条路（`context.addCookies`），不需要解密 Edge 的 DPAPI。
+
+**回退开关**：万一某个平台在 Electron 里被风控，用
+`-Dofferpilot.embedded.pages=false` 启动即可退回老方案（每平台一个屏幕外 Edge 进程 +
+screencast 投屏），不用回滚代码。老架构的代码保留着，就是为了这个。
+
 ## 浏览器窗口藏到哪里去了
+
+（以下为回退方案的说明，当前默认内嵌架构下不涉及。）
 
 三个平台的真实浏览器**启动在屏幕外**（`--window-position=-26214,-26214`，实测 Windows 会把
 -32000 收敛到 -26214，仍然远在任何显示器之外），窗口尺寸固定 1440×900。

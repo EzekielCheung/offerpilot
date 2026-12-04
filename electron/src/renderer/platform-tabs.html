@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>平台标签</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 32px;
+        overflow: hidden;
+        background: #0f172a;
+        font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+        user-select: none;
+      }
+      .bar {
+        display: flex;
+        height: 32px;
+        align-items: stretch;
+      }
+      button {
+        flex: 0 0 auto;
+        padding: 0 18px;
+        border: none;
+        border-right: 1px solid #1e293b;
+        background: transparent;
+        color: #94a3b8;
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button.active {
+        background: #134e4a;
+        color: #99f6e4;
+        font-weight: 600;
+      }
+      button:hover:not(.active) {
+        background: #1e293b;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .hint {
+        align-self: center;
+        padding: 0 12px;
+        color: #64748b;
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <button data-platform="boss" class="active"> Boss直聘 </button>
+      <button data-platform="liepin"> 猎聘 </button>
+      <button data-platform="zhilian"> 智联招聘 </button>
+      <div class="spacer"></div>
+      <div class="hint">Ctrl+1/2/3 切换 · 页面直接运行在客户端内</div>
+    </div>
+    <script>
+      for (const btn of document.querySelectorAll('button[data-platform]')) {
+        btn.addEventListener('click', () => {
+          window.offerpilot?.switchPlatform?.(btn.dataset.platform)
+        })
+      }
+      window.offerpilot?.onPlatformChanged?.((platform) => {
+        for (const btn of document.querySelectorAll('button[data-platform]')) {
+          btn.classList.toggle('active', btn.dataset.platform === platform)
+        }
+      })
+    </script>
+  </body>
+</html>

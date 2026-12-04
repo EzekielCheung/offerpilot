@@ -32,6 +32,32 @@ export const PAGE_PATH = '/boss'
 
 export const APP_TITLE = 'OfferPilot 职航'
 
+/**
+ * Electron 内嵌页面的 CDP 调试端口。
+ *
+ * 重构后三个平台页面跑在 Electron 的 WebContentsView 里，Java 后端通过
+ * connectOverCDP 连上来接管这些页面（原来是一个平台一个独立 Edge 进程）。
+ * 固定端口，Java 侧有同名常量，改这里必须两边一起改。
+ */
+export const CDP_PORT = 9333
+
+/**
+ * 伪装成真实 Edge 的 UA。
+ *
+ * Electron 默认 UA 里带 "Electron/33.x"，Boss 在页面加载阶段就查这个字段：
+ * 实测默认 UA 直接被弹 _security_check=1，换成下面这个就只跳正常登录页。
+ */
+export const EDGE_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+  'Chrome/145.0.3790.0 Safari/537.36 Edg/145.0.0.0'
+
+/** 三个平台在内嵌视图里的落地页 */
+export const PLATFORM_URLS: Record<string, string> = {
+  boss: 'https://www.zhipin.com/web/geek/jobs',
+  liepin: 'https://www.liepin.com/',
+  zhilian: 'https://www.zhaopin.com/',
+}
+
 /** 后端就绪最长等待时间：首次启动要初始化三个浏览器上下文，留足余量 */
 export const BACKEND_READY_TIMEOUT_MS = 180_000
 

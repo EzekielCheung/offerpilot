@@ -14,6 +14,7 @@ import com.microsoft.playwright.options.ScreenshotScale;
 import com.microsoft.playwright.options.ScreenshotType;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.offerpilot.worker.browser.ElectronCdpConnection;
 import com.offerpilot.worker.panel.PanelDrainer;
 import com.offerpilot.worker.panel.PanelQueue;
 import com.offerpilot.worker.system.WindowsTaskbarHider;
@@ -159,6 +160,17 @@ public class PlaywrightManager {
      */
     private static final String BROWSER_CHANNEL =
             System.getProperty("offerpilot.browser.channel", "msedge");
+
+    /**
+     * true = 三个平台页面跑在 Electron 的 WebContentsView 里，Java 经 CDP 接管（默认）；
+     * false = 退回老方案：每个平台启动一个屏幕外的独立 Edge 进程。
+     *
+     * <p>留这个开关是因为重构幅度大：万一某个平台在 Electron 里被风控，改系统属性
+     * {@code -Dofferpilot.embedded.pages=false} 就能立刻回退，不用回滚代码。</p>
+     */
+    private static final boolean USE_EMBEDDED_PAGES =
+            Boolean.parseBoolean(System.getProperty("offerpilot.embedded.pages", "true"));
+
 
     /**
      * profile 目录名后缀：不同浏览器的 Cookie 加密密钥不同，profile 不能混用，
@@ -668,7 +680,54 @@ public class PlaywrightManager {
             return BROWSER_DATA_BASE.resolve("browser-data-" + platform + accountSuffix + PROFILE_DIR_SUFFIX);
         }
 
+        /**
+         * 从 Electron 进程认领平台页面。
+         *
+         * <p>页面由 Electron 创建并渲染，Java 只通过 CDP 拿到 Page 句柄。
+         * 关键区别：不能 close 任何 page（那是用户正在看的窗口），也不能 newPage
+         * （会多出一个无人显示的标签页）；只是在已存在的页面里按域名找到自己的那一个。</p>
+         */
+        private void startFromElectron() {
+            log.info("[{}] 从 Electron 内嵌页面认领（CDP: {}）...", platform,
+                    ElectronCdpConnection.CDP_ENDPOINT);
+            // 驱动必须先初始化，否则 connectOverCDP 会退回官方 driver，反检测失效
+            if (System.getProperty("playwright.cli.dir") == null) {
+                Path driverDir = locatePatchrightDriver();
+                if (driverDir != null) {
+                    System.setProperty("playwright.cli.dir", driverDir.toString());
+                } else {
+                    log.warn("未找到 patchright driver，Electron 内嵌页的反检测能力会下降");
+                }
+            }
+            Map<String, String> driverEnv = new HashMap<>();
+            if (System.getProperty("playwright.cli.dir") != null && System.getenv("PLAYWRIGHT_NODEJS_PATH") == null) {
+                String nodePath = locateNodeExecutable();
+                if (nodePath != null) {
+                    // patchright driver 目录里没有 node，必须显式告诉 Playwright 用哪个
+                    driverEnv.put("PLAYWRIGHT_NODEJS_PATH", nodePath);
+                }
+            }
+
+            Browser browser = ElectronCdpConnection.connect(driverEnv);
+            context = browser.contexts().isEmpty() ? null : browser.contexts().get(0);
+            if (context == null) {
+                throw new IllegalStateException("Electron CDP 没有可用 context（窗口还没创建？）");
+            }
+
+            // 页面此时停在带标记的空白页，Java 注入 Cookie 后由 setupPlatform 导航到目标站
+            page = ElectronCdpConnection.findPage(platform);
+            page.setDefaultTimeout(DEFAULT_TIMEOUT);
+            started = true;
+            closed = false;
+
+            log.info("✓ [{}] 已认领 Electron 内嵌页面: {}", platform, probeUrl(page));
+        }
+
         void start() {
+            if (USE_EMBEDDED_PAGES) {
+                startFromElectron();
+                return;
+            }
             log.info("[{}] 正在启动独立浏览器（通道: {}）...", platform, BROWSER_CHANNEL);
             playwright = createPlaywright();
             sanitizeProfileExitState(userDataDir());

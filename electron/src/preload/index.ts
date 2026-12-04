@@ -48,6 +48,14 @@ const api = {
   /** 收起底部日志面板（面板里的 × 按钮） */
   closeLogDrawer: () => ipcRenderer.invoke('logs:close'),
 
+  /** 平台标签栏：切换内嵌页面 */
+  switchPlatform: (platform: string): Promise<boolean> => ipcRenderer.invoke('platform:switch', platform),
+  onPlatformChanged: (callback: (platform: string) => void): (() => void) => {
+    const handler = (_event: unknown, platform: string) => callback(platform)
+    ipcRenderer.on('platform:changed', handler)
+    return () => ipcRenderer.removeListener('platform:changed', handler)
+  },
+
   /** 启动器控制台输出（页面顶部第五个按钮用） */
   openLauncherLog: () => ipcRenderer.invoke('logs:open-launcher'),
   launcherHistory: (limit = 800): Promise<string[]> => ipcRenderer.invoke('logs:launcher-history', limit),

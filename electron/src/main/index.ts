@@ -7,8 +7,17 @@
  */
 import { app, BrowserWindow, dialog, Menu, WebContentsView } from 'electron'
 import { Backend } from './backend'
-import { BACKEND_PORT } from './constants'
+import { BACKEND_PORT, CDP_PORT } from './constants'
 import { registerIpc } from './ipc'
+import {
+  createPlatformWindow,
+  describePlatformViews,
+  getPlatformWindow,
+  installSpoofedUserAgent,
+  showPlatform,
+  type Platform,
+} from './platformWindow'
+import { registerPlatformIpc } from './platformIpc'
 import { LogTailer } from './logTail'
 import { log, logSync, closeLogger } from './logger'
 import { resolveDataRoot, clientLogFile, launcherLogFile } from './paths'
@@ -156,6 +165,14 @@ function registerShortcuts(contents: Electron.WebContents): void {
     const key = input.key.toLowerCase()
     if (input.control && input.shift && key === 'l') {
       toggleLogDrawer()
+      event.preventDefault()
+      return
+    }
+    // Ctrl+1/2/3 切换平台；没有平台窗口时先建一个
+    if (input.control && ['1', '2', '3'].includes(key)) {
+      const win = createPlatformWindow()
+      win.focus()
+      showPlatform((['boss', 'liepin', 'zhilian'] as Platform[])[Number(key) - 1])
       event.preventDefault()
       return
     }
@@ -348,6 +365,10 @@ async function bootstrap(): Promise<void> {
 
   Menu.setApplicationMenu(null)
 
+  // UA 必须在任何页面加载前伪装好，否则 Boss 在首帧就查到 Electron 字样并弹验证页
+  installSpoofedUserAgent()
+  registerPlatformIpc()
+
   splash = createSplash()
 
   backend.on('change', (snapshot) => {
@@ -381,7 +402,10 @@ async function bootstrap(): Promise<void> {
 
   tray = createTray({
     show: showMainWindow,
-    openPanel: openPanelWindow,
+    openPanel: () => {
+      const win = createPlatformWindow()
+      win.focus()
+    },
     openLogs: toggleLogDrawer,
     restart: () => {
       backend
@@ -394,6 +418,8 @@ async function bootstrap(): Promise<void> {
   tray.update(backend.snapshot())
 
   try {
+    // 先把三个内嵌页面建好并开 CDP 端口，后端启动时才能连上来认领页面
+    createPlatformWindow()
     await backend.start()
     await openMainWindow()
     if (OPEN_LOGS_ON_START) openLogDrawer()
@@ -408,6 +434,14 @@ async function bootstrap(): Promise<void> {
 const OPEN_LOGS_ON_START = process.argv.includes('--open-logs')
 
 app.setAppUserModelId(APP_USER_MODEL_ID)
+
+/*
+ * CDP 调试端口必须在 app ready 之前开。Java 后端靠它连进来接管三个平台页面——
+ * 这是"页面真正跑在客户端里"和原来"屏幕外 Edge + 投屏"的分界线。
+ * 只在 127.0.0.1 监听，不暴露到局域网。
+ */
+app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT))
+app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1')
 
 /*
  * 主进程里漏网的异常不该弹 Electron 那个"JavaScript error occurred"对话框：
