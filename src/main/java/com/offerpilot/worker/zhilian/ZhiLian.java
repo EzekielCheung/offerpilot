@@ -1304,9 +1304,10 @@ public class ZhiLian {
             url.append(keyword);
         }
         appendFilter(url, "el", DEGREE_CODES, config.getDegree());
-        // 工作年限不放进搜索 URL（2026-12-04）：实测 we=0103,0305 会把智联相关性排序筛塌，
-        // 搜出来的全是"沾边不对口"的岗位；年限改由卡片文案本地判断（matchesExperienceFilter），
-        // 配置里的 experience 仍保留，供本地过滤用。
+        // 工作年限（2026-12-04 改）：重新放回搜索 URL 参与筛选，站方先按年限筛一遍；
+        // 后台再用 matchesExperienceFilter 按卡片年限文案二次过滤，两层都要满足。
+        // 配置选「不限」时 appendFilter 会忽略该值，URL 不带 we，即搜索不限年限。
+        appendFilter(url, "we", EXPERIENCE_CODES, config.getExperience());
         appendFilter(url, "cs", COMPANY_SIZE_CODES, config.getCompanySize());
         return url.toString();
     }
@@ -1322,7 +1323,8 @@ public class ZhiLian {
         java.util.List<String> picked = new java.util.ArrayList<>();
         for (String part : value.split(",")) {
             String v = part.trim();
-            if (v.isEmpty()) {
+            // 「不限」是前端显式选项，表示不加这个筛选条件，静默忽略（不当成未知值告警）
+            if (v.isEmpty() || "不限".equals(v)) {
                 continue;
             }
             String code = codes.get(v);

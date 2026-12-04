@@ -1137,7 +1137,8 @@ public class Liepin {
         java.util.List<String> invalid = new java.util.ArrayList<>();
         for (String part : value.split(",")) {
             String v = part.trim();
-            if (v.isEmpty()) continue;
+            // 「不限」是前端显式选项，表示不加这个筛选条件，静默忽略（不当成无效值告警）
+            if (v.isEmpty() || "不限".equals(v)) continue;
             String code = codes.get(v);
             if (code == null) {
                 invalid.add(v);
@@ -1207,7 +1208,8 @@ public class Liepin {
         }
         for (String part : v.split(",")) {
             String t = part.trim();
-            if (!t.isEmpty()) out.add(t);
+            // 「不限」= 不过滤；必须在这里剔除，否则 selected 非空但 matchYears 全 continue 会误杀所有岗位
+            if (!t.isEmpty() && !"不限".equals(t)) out.add(t);
         }
         return out;
     }

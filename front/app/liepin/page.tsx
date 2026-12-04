@@ -28,15 +28,23 @@ function toggleValue(cur: string | undefined, v: string): string {
   return arr.join(',')
 }
 
-/** 多选按钮组 */
-function ChipGroup({ label, options, value, onChange, hint }: {
+/** 多选按钮组；可选 exclusive 值（如"不限"），选中它时清空其他，选其他时移除它 */
+function ChipGroup({ label, options, value, onChange, hint, exclusive }: {
   label: string
   options: string[]
   value?: string
   onChange: (v: string) => void
   hint?: string
+  exclusive?: string
 }) {
   const selected = splitValues(value)
+  const toggle = (o: string) => {
+    if (!exclusive) return toggleValue(value, o)
+    if (o === exclusive) return exclusive
+    const rest = selected.filter((x) => x !== exclusive)
+    const next = rest.includes(o) ? rest.filter((x) => x !== o) : [...rest, o]
+    return next.length ? next.join(',') : exclusive
+  }
   return (
     <div className="space-y-2">
       <Label>{label}</Label>
@@ -47,7 +55,7 @@ function ChipGroup({ label, options, value, onChange, hint }: {
             type="button"
             size="sm"
             variant={selected.includes(o) ? 'default' : 'outline'}
-            onClick={() => onChange(toggleValue(value, o))}
+            onClick={() => onChange(toggle(o))}
           >
             {o}
           </Button>
@@ -698,10 +706,11 @@ export default function LiepinPage() {
               </div>
               <ChipGroup
                 label="工作年限"
-                options={['应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']}
+                options={['不限', '应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']}
                 value={config.experience}
                 onChange={(v) => setConfig({ ...config, experience: v })}
-                hint="可多选；全不选表示不限"
+                hint="选「不限」= 搜索与后台都不按年限筛；选具体年限同时用于搜索筛选和后台二次过滤"
+                exclusive="不限"
               />
             </div>
           </CardContent>
