@@ -1248,7 +1248,8 @@ public class Liepin {
         if (!matchEdu(splitCfg(config.getDegree()), e.getJobEduReq())) {
             return "学历要求【" + e.getJobEduReq() + "】不在所选范围";
         }
-        if (!matchYears(splitCfg(config.getExperience()), e.getJobExpReq())) {
+        if (!matchYears(splitCfg(config.getExperience()), e.getJobExpReq(),
+                containsUnlimited(config.getExperience()))) {
             return "工作年限【" + e.getJobExpReq() + "】不在所选范围";
         }
         if (!matchScale(splitCfg(config.getCompanySize()), e.getCompScale())) {
@@ -1454,9 +1455,20 @@ public class Liepin {
     }
 
     /** 工作年限匹配：按区间是否有交集判断；未选=不限；岗位"经验不限"视为符合 */
-    private boolean matchYears(java.util.List<String> selected, String actual) {
+    /** 配置串里是否勾了「不限」（可与其他年限共存，表示把经验不限的岗位也纳入） */
+    private boolean containsUnlimited(String v) {
+        if (v == null) return false;
+        for (String part : v.split(",")) {
+            if ("不限".equals(part.trim())) return true;
+        }
+        return false;
+    }
+
+    private boolean matchYears(java.util.List<String> selected, String actual, boolean allowUnlimited) {
         if (selected.isEmpty()) return true;
-        if (actual == null || actual.isBlank() || actual.contains("不限")) return true;
+        if (actual == null || actual.isBlank()) return true;
+        // 勾了「不限」时，卡片明确写「经验不限」的岗位也判为通过（与具体年限并列纳入）
+        if (allowUnlimited && actual.contains("不限")) return true;
         int[] a = parseYearRange(actual);
         if (a == null) return true; // 解析不了就不拦，避免误杀
         for (String s : selected) {

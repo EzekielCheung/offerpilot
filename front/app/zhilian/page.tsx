@@ -37,23 +37,15 @@ function toggleValue(cur: string | undefined, v: string): string {
   return arr.join(',')
 }
 
-/** 多选按钮组；可选 exclusive 值（如"不限"），选中它时清空其他，选其他时移除它 */
-function ChipGroup({ label, options, value, onChange, hint, exclusive }: {
+/** 多选按钮组 */
+function ChipGroup({ label, options, value, onChange, hint }: {
   label: string
   options: string[]
   value?: string
   onChange: (v: string) => void
   hint?: string
-  exclusive?: string
 }) {
   const selected = splitValues(value)
-  const toggle = (o: string) => {
-    if (!exclusive) return toggleValue(value, o)
-    if (o === exclusive) return exclusive
-    const rest = selected.filter((x) => x !== exclusive)
-    const next = rest.includes(o) ? rest.filter((x) => x !== o) : [...rest, o]
-    return next.length ? next.join(',') : exclusive
-  }
   return (
     <div className="space-y-2">
       <Label>{label}</Label>
@@ -64,7 +56,7 @@ function ChipGroup({ label, options, value, onChange, hint, exclusive }: {
             type="button"
             size="sm"
             variant={selected.includes(o) ? 'default' : 'outline'}
-            onClick={() => onChange(toggle(o))}
+            onClick={() => onChange(toggleValue(value, o))}
           >
             {o}
           </Button>
@@ -536,8 +528,7 @@ export default function ZhilianPage() {
                     options={['不限', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
                     value={config.experience}
                     onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-                    hint="选「不限」= 搜索不限年限；选具体年限会同时用于搜索筛选和后台二次过滤"
-                    exclusive="不限"
+                    hint="可多选；「不限」与具体年限可同时勾选，让经验不限的岗位也纳入（选「不限」时该项不加到搜索 URL）"
                   />
                 </div>
               </div>
