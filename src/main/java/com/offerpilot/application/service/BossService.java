@@ -874,18 +874,93 @@ public class BossService {
     /**
      * 更新投递状态（WHERE encrypt_id = ? AND encrypt_user_id = ?）
      */
-    public void updateDeliveryStatus(String encryptId, String encryptUserId, String status) {
-        if (encryptId == null || status == null) return;
+    /**
+     * 更新岗位的投递状态。
+     *
+     * @return 实际影响的行数。<b>0 表示库里没有这条岗位记录</b>（详情接口还没回写），
+     *         此时投递成功也不会进统计和日额度，调用方必须把 0 当成异常打出来 ——
+     *         以前这个返回值被丢掉，出现过「招呼发出去了但库里查不到」的静默漏算。
+     */
+    public int updateDeliveryStatus(String encryptId, String encryptUserId, String status) {
+        if (encryptId == null || status == null) return 0;
         BossJobDataEntity update = new BossJobDataEntity();
         update.setDeliveryStatus(status);
         update.setUpdatedAt(LocalDateTime.now());
+
+        int affected = doUpdateDeliveryStatus(encryptId, encryptUserId, status, update);
+        // 带 encrypt_user_id 没命中时退化为只按 encrypt_id 再试一次。
+        // 入库侧存在 encrypt_user_id 为空的行（详情接口没回写 bossInfo 时），
+        // 此时"encrypt_id + encrypt_user_id"永远匹配不上，投递成功也会被当成
+        // 「库里没有这条岗位」而漏统计；只按 encrypt_id 更新能把这类行救回来。
+        if (affected == 0 && encryptUserId != null) {
+            log.debug("投递状态更新按 encrypt_id+user_id 未命中，退化为按 encrypt_id 重试 | encryptId：{}", encryptId);
+            affected = doUpdateDeliveryStatus(encryptId, null, status, update);
+        }
+        return affected;
+    }
+
+    /**
+     * 真正执行更新。
+     *
+     * <p><b>失败状态不得覆盖已有成果（2026-12-04）：</b>
+     * 「投递失败」是无条件写库的，如果同一个岗位此前已经投递成功（例如重复沟通、
+     * 或 Boss 页面缓存导致同一岗位被处理两次），第二次发送失败会把
+     * {@code delivery_status} 从「已投递」改成「投递失败」——
+     * 历史投递记录凭空消失，累计和按日期统计都会少算。
+     * 所以失败类状态只在当前行还不是「已投递 / 重复沟通」时才写。</p>
+     */
+    private int doUpdateDeliveryStatus(String encryptId, String encryptUserId, String status,
+                                       BossJobDataEntity update) {
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<BossJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
         uw.eq("encrypt_id", encryptId);
         if (encryptUserId != null) {
             uw.eq("encrypt_user_id", encryptUserId);
         }
-        bossJobDataMapper.update(update, uw);
+        boolean success = "已投递".equals(status) || "重复沟通".equals(status);
+        if (!success) {
+            uw.and(w -> w.isNull("delivery_status")
+                    .or().notIn("delivery_status", "已投递", "重复沟通"));
+        }
+        return bossJobDataMapper.update(update, uw);
+    }
+
+    /**
+     * 投递已经发出去、但库里查不到这条岗位时的兜底补录。
+     *
+     * <p><b>为什么需要（2026-12-04）：</b>入库依赖"点击卡片 → 详情接口返回"，
+     * 接口超时/被缓存命中不返回时 {@code jobEncryptId} 为 null，这条岗位从未入库；
+     * 而投递走的是详情页 URL，照样能把招呼发出去。结果是 Boss 侧会话 +1、
+     * 库里 +0 —— 日额度、今日统计、累计统计全部少算，且只在日志里留一句 warn，
+     * 事后完全查不出是哪一条。这里直接补一条最小记录，保证统计口径不缺行。</p>
+     *
+     * <p>只补岗位键 + 状态：其余字段（JD、HR、公司规模等）下一轮扫描会被详情接口补全。
+     * 若按 encrypt_id 已存在则不动，避免把已有行的状态改坏。</p>
+     */
+    public void insertDeliveredJobIfAbsent(String encryptId, String encryptUserId, String status,
+                                           String companyName, String jobName, String salary) {
+        if (encryptId == null || encryptId.isBlank() || status == null) return;
+        try {
+            if (existsBossJobByEncryptId(encryptId)) {
+                // 有行但刚才没更新到（理论上不该出现，fallback 已覆盖），保持原样并留痕
+                log.warn("投递成功但状态未写进库（按 encrypt_id 已存在记录）| encryptId：{} | 公司：{}",
+                        encryptId, companyName);
+                return;
+            }
+            BossJobDataEntity entity = new BossJobDataEntity();
+            entity.setEncryptId(encryptId);
+            entity.setEncryptUserId(encryptUserId);
+            entity.setCompanyName(companyName);
+            entity.setJobName(jobName);
+            entity.setSalary(salary);
+            entity.setDeliveryStatus(status);
+            entity.setJobUrl("https://www.zhipin.com/job_detail/" + encryptId + ".html");
+            insertBossJob(entity);
+            log.warn("投递成功但库内无记录，已兜底补录并计入统计 | encryptId：{} | 公司：{} | 岗位：{} | 状态：{}",
+                    encryptId, companyName, jobName, status);
+        } catch (Exception e) {
+            log.warn("兜底补录投递记录失败：{}", e.getMessage());
+        }
     }
 
     /**

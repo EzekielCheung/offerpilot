@@ -920,6 +920,18 @@ public class Boss {
                     }
                 }
 
+                // 详情接口超时/被缓存命中不返回时，jobEncryptId 会是 null：
+                // 这条岗位既进不了「已沟通」去重集合，投递成功后也匹配不到库里的行
+                // （UPDATE 0 行 → 统计少一条）。卡片的详情链接里就带着 encryptId，
+                // 直接从这里兜底，保证每一条走完投递的岗位都有可用的岗位键。
+                if (jobEncryptId == null || jobEncryptId.isEmpty()) {
+                    try {
+                        String href = cards.nth(i).locator("a.more-job-btn").first().getAttribute("href");
+                        jobEncryptId = extractEncryptId(href);
+                    } catch (Throwable ignore) {
+                    }
+                }
+
                 // 地域原文采集（供"只投容城"这类区县级过滤用）。
                 //
                 // 数据源优先级：卡片 span.company-location > 详情 locationName + address。
@@ -1983,6 +1995,12 @@ public class Boss {
                 if (!checkDailyLimit(detailPage)) {
                     checkDailyLimit(page);
                 }
+                // 这是唯一"按钮已点、会话可能已建立、但我们什么都没记"的路径：
+                // Boss 侧「沟通过」+1、库里 +0。以前只有 BossChatNavigator 里一句
+                // 不含岗位信息的超时日志，事后无法定位是哪一条。这里补上岗位标识。
+                log.warn("已点击沟通入口但未进入聊天页，本条不计入投递（Boss 侧可能已产生会话）"
+                                + " | 公司：{} | 岗位：{} | encryptId：{}",
+                        job.getCompanyName(), job.getJobName(), job.getEncryptId());
                 return false;
             }
             detailPage = chat.page();
@@ -2081,34 +2099,58 @@ public class Boss {
             if (sendSuccess) {
                 // 从详情链接提取 encrypt_id，并映射到 encrypt_user_id
                 String encryptId = extractEncryptId(detailUrl);
+                // 详情页 URL 提取失败时退到列表阶段拿到的 encryptId（detail.json 里的同一个值）。
+                // 以前这里只要 URL 解析不出来就直接放弃落库，等于白投一次。
+                if (encryptId == null || encryptId.isBlank()) {
+                    encryptId = job.getEncryptId();
+                }
                 String encryptUserId = encryptId != null ? encryptIdToUserId.get(encryptId) : null;
-                if (encryptId != null && encryptUserId != null) {
+                // encryptUserId 缺失也要继续：updateDeliveryStatus 可以只按 encrypt_id 更新，
+                // 只是无法定位到具体 HR 行 —— 统计口径优先，别因为缺一个字段整条丢掉。
+                if (encryptId != null) {
                     try {
                         // 重复沟通必须和首次沟通分成两种状态：
                         // dailyQuotaReached() 只认 "已投递"，若重复沟通也写这个值，
                         // 一天里对被重复骚扰的 HR 也会把 150 的额度吃掉
                         // （11-30 实测：119 次沟通全部是重复沟通，额度被整段吃空，
                         //  真正的新岗位反而投不出去）。
-                        bossService.updateDeliveryStatus(encryptId, encryptUserId,
-                                repeatChat ? DELIVERY_STATUS_REPEAT : DELIVERY_STATUS_DELIVERED);
+                        String targetStatus = repeatChat ? DELIVERY_STATUS_REPEAT : DELIVERY_STATUS_DELIVERED;
+                        int affected = bossService.updateDeliveryStatus(encryptId, encryptUserId, targetStatus);
                         log.info("{} | 公司：{} | 岗位：{} | encryptId：{} | encryptUserId：{}",
                                 repeatChat ? "重复沟通成功（不占日额度）" : "投递成功",
                                 job.getCompanyName(), job.getJobName(), encryptId, encryptUserId);
+                        if (affected == 0) {
+                            // 招呼已经发出去了，但库里没有这条岗位（detail.json 没回写 / 接口超时）。
+                            // 以前只留一句 warn，等于这条投递从统计里永久消失；
+                            // 现在补一条最小记录，保证今日数量、累计数量和日额度都不缺行。
+                            log.warn("投递成功但库内无对应岗位记录（UPDATE 影响 0 行），改走兜底补录"
+                                            + " | 公司：{} | 岗位：{} | encryptId：{}",
+                                    job.getCompanyName(), job.getJobName(), encryptId);
+                            bossService.insertDeliveredJobIfAbsent(encryptId, encryptUserId, targetStatus,
+                                    job.getCompanyName(), job.getJobName(), job.getSalary());
+                        }
                     } catch (Exception e) {
                         log.warn("更新投递状态为已投递失败：{}", e.getMessage());
                     }
                 } else {
-                    log.debug("未能找到 encryptId/encryptUserId 用于更新投递状态，detailUrl: {}", detailUrl);
+                    log.warn("投递已发出但拿不到岗位 ID，无法落库"
+                                    + " | 公司：{} | 岗位：{} | detailUrl：{}",
+                            job.getCompanyName(), job.getJobName(), detailUrl);
                 }
                 resultList.add(job);
             } else {
-                // 若发生发送失败，也进行状态更新
+                // 若发生发送失败，也进行状态更新（不覆盖已投递/重复沟通，见 BossService）
                 String encryptId = extractEncryptId(detailUrl);
+                if (encryptId == null || encryptId.isBlank()) {
+                    encryptId = job.getEncryptId();
+                }
                 String encryptUserId = encryptId != null ? encryptIdToUserId.get(encryptId) : null;
-                if (encryptId != null && encryptUserId != null) {
+                if (encryptId != null) {
                     try {
-            bossService.updateDeliveryStatus(encryptId, encryptUserId, "投递失败");
-                        log.warn("投递失败 | 公司：{} | 岗位：{} | encryptId：{} | encryptUserId：{}", job.getCompanyName(), job.getJobName(), encryptId, encryptUserId);
+                        // 失败状态不会覆盖「已投递 / 重复沟通」，见 BossService#doUpdateDeliveryStatus
+                        int affected = bossService.updateDeliveryStatus(encryptId, encryptUserId, "投递失败");
+                        log.warn("投递失败 | 公司：{} | 岗位：{} | encryptId：{} | encryptUserId：{} | 影响行数：{}",
+                                job.getCompanyName(), job.getJobName(), encryptId, encryptUserId, affected);
                     } catch (Exception e) {
                         log.warn("更新投递状态为投递失败异常：{}", e.getMessage());
                     }
