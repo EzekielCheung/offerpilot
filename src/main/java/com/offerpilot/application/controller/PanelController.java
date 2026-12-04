@@ -1,6 +1,7 @@
 package com.offerpilot.application.controller;
 
 import com.offerpilot.worker.manager.PlaywrightManager;
+import com.offerpilot.worker.panel.ScreencastService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
@@ -12,12 +13,14 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * 内嵌浏览器画面的接口。
@@ -44,9 +47,11 @@ public class PanelController {
     private static final Set<String> PLATFORM_SET = Set.copyOf(PLATFORMS);
 
     private final PlaywrightManager playwrightManager;
+    private final ScreencastService screencastService;
 
-    public PanelController(PlaywrightManager playwrightManager) {
+    public PanelController(PlaywrightManager playwrightManager, ScreencastService screencastService) {
         this.playwrightManager = playwrightManager;
+        this.screencastService = screencastService;
     }
 
     /** 三个平台的状态：是否运行、当前页面、是否需要用户介入（登录/验证） */
@@ -83,6 +88,47 @@ public class PanelController {
             log.debug("[panel] 截图失败[{}]: {}", platform, e.getMessage());
             return ResponseEntity.status(503).build();
         }
+    }
+
+    /**
+     * 实时画面帧流（SSE）。每个 data 事件是一帧 JPEG 的 base64。
+     *
+     * <p>替代原来"每 700ms 要一张截图"的做法：由 Chromium 主动推帧，画面是连续真实的。
+     * 第一个订阅者触发 CDP screencast，最后一个断开时自动停流。</p>
+     */
+    @GetMapping(value = "/{platform}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter stream(@PathVariable String platform) {
+        SseEmitter emitter = new SseEmitter(0L);
+        if (!PLATFORM_SET.contains(platform)) {
+            emitter.completeWithError(new IllegalArgumentException("未知平台"));
+            return emitter;
+        }
+
+        Consumer<String> consumer = frame -> {
+            try {
+                emitter.send(SseEmitter.event().data(frame));
+            } catch (Exception e) {
+                // 标签页关了/网络断了，交由 onError/onCompletion 统一退订
+                try {
+                    emitter.complete();
+                } catch (Exception ignore) {
+                    // 已经结束
+                }
+            }
+        };
+
+        emitter.onCompletion(() -> screencastService.unsubscribe(platform, consumer));
+        emitter.onError(e -> screencastService.unsubscribe(platform, consumer));
+        emitter.onTimeout(() -> screencastService.unsubscribe(platform, consumer));
+
+        try {
+            // 先发一条注释，EventSource 立刻建连成功，不用等第一帧
+            emitter.send(SseEmitter.event().comment("connected"));
+            screencastService.subscribe(platform, consumer);
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+        return emitter;
     }
 
     /** 转发一次点击。坐标是页面 CSS 像素（与截图同尺度）。 */

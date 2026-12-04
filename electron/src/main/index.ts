@@ -11,7 +11,7 @@ import { BACKEND_PORT } from './constants'
 import { registerIpc } from './ipc'
 import { LogTailer } from './logTail'
 import { log, logSync, closeLogger } from './logger'
-import { resolveDataRoot } from './paths'
+import { resolveDataRoot, clientLogFile, launcherLogFile } from './paths'
 import { createTray, type TrayHandle } from './tray'
 import {
   createLogView,
@@ -35,7 +35,9 @@ let logDrawerOpen = false
 /** 展开高度（像素）；窗口太矮时按比例压缩，避免把小窗口挤没 */
 const LOG_DRAWER_HEIGHT = 280
 
-const logTailer = new LogTailer()
+const logTailer = new LogTailer(clientLogFile())
+/** 启动器（npm/tsc/Electron）的控制台输出，网页上点「控制台」时看的就是它 */
+const launcherTailer = new LogTailer(launcherLogFile())
 
 /** 自动弹画面的节流：按平台记，避免一个平台的弹窗压住另一个平台的求助 */
 const autoOpenedAt = new Map<string, number>()
@@ -97,14 +99,13 @@ function layoutLogDrawer(): void {
   logView.setBounds({ x: 0, y: height - panelHeight, width, height: panelHeight })
 }
 
-/** 展开底部日志面板；已展开则只聚焦 */
-function openLogDrawer(): void {
+/** 展开底部日志面板；已展开则只聚焦。source=launcher 时切到启动器输出 */
+function openLogDrawer(source: 'client' | 'launcher' = 'client'): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    // 主窗口还没建好（启动阶段按了快捷键），等它出来再展开
     return
   }
   if (!logView) {
-    logView = createLogView()
+    logView = createLogView(source)
     registerShortcuts(logView.webContents)
     logView.webContents.on('destroyed', () => {
       logView = null
@@ -116,7 +117,11 @@ function openLogDrawer(): void {
     mainWindow.contentView.addChildView(logView)
     logDrawerOpen = true
     logTailer.start()
+    launcherTailer.start()
     log.info('app', '已展开底部日志面板')
+  }
+  if (source !== 'client') {
+    logView.webContents.send('logs:source', source)
   }
   layoutLogDrawer()
   mainWindow.focus()
@@ -131,6 +136,7 @@ function closeLogDrawer(): void {
     log.info('app', '已收起底部日志面板')
   }
   logTailer.stop()
+  launcherTailer.stop()
 }
 
 function toggleLogDrawer(): void {
@@ -233,6 +239,7 @@ async function shutdown(reason: string): Promise<void> {
     attentionTimer = null
   }
   logTailer.stop()
+  launcherTailer.stop()
 
   const force = setTimeout(() => {
     logSync('app', '退出流程超过 9 秒，强制结束')
@@ -291,6 +298,7 @@ async function openMainWindow(): Promise<void> {
     // 这里不能用 closeLogDrawer()：它依赖 mainWindow，而上面刚把 mainWindow 置空，
     // 会直接 return，尾随定时器和视图就漏掉了
     logTailer.stop()
+    launcherTailer.stop()
     logDrawerOpen = false
     if (logView) {
       logView.webContents.close()
@@ -353,6 +361,8 @@ async function bootstrap(): Promise<void> {
     showMainWindow,
     openPanel: openPanelWindow,
     logsHistory: (limit) => logTailer.history(limit),
+    launcherHistory: (limit) => launcherTailer.history(limit),
+    openLauncherLog: () => openLogDrawer('launcher'),
     closeLogs: closeLogDrawer,
     quit: () => void shutdown('ipc'),
   })
@@ -361,6 +371,11 @@ async function bootstrap(): Promise<void> {
   logTailer.on('lines', (lines: string[]) => {
     if (logDrawerOpen && logView) {
       logView.webContents.send('logs:lines', lines)
+    }
+  })
+  launcherTailer.on('lines', (lines: string[]) => {
+    if (logDrawerOpen && logView) {
+      logView.webContents.send('logs:launcher-lines', lines)
     }
   })
 

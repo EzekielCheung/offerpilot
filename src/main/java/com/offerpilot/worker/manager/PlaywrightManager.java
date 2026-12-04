@@ -16,6 +16,7 @@ import com.microsoft.playwright.options.WaitForSelectorState;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.offerpilot.worker.panel.PanelDrainer;
 import com.offerpilot.worker.panel.PanelQueue;
+import com.offerpilot.worker.system.WindowsTaskbarHider;
 import com.google.gson.JsonObject;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -712,6 +713,13 @@ public class PlaywrightManager {
                 }
             }
             log.info("✓ [{}] 浏览器已启动（独立 profile: {}）", platform, dir);
+
+            // 屏幕外归屏幕外，Windows 还是会画任务栏图标；这里先抹一次，
+            // 后面的定时巡检负责兜住"窗口稍后才创建"和崩溃重建的新进程
+            int hidden = WindowsTaskbarHider.hide();
+            if (hidden > 0) {
+                log.info("[{}] 启动后已隐藏 {} 个浏览器窗口的任务栏图标", platform, hidden);
+            }
         }
 
         /** 用默认通道启动 */
@@ -2152,6 +2160,28 @@ public class PlaywrightManager {
      * 智联 10 秒的 waitForSelector）远超 3 秒，任务在专属线程上不断堆积，
      * 用户点「登录」触发的导航只能排在队尾 → 表现为"登录很卡、页面一直刷新"。
      */
+    /**
+     * 定时补一次任务栏样式。
+     *
+     * <p>启动那一下未必能抓到窗口：Chromium 有时在 launchPersistentContext 返回之后才把
+     * 顶层窗口挂出来；登录时新开标签页、浏览器崩溃重建进程也会带来新窗口。10 秒巡检一次，
+     * 没变化就不写日志，不会刷屏。</p>
+     */
+    @Scheduled(fixedDelay = 10_000L)
+    public void scheduledTaskbarHide() {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            return;
+        }
+        try {
+            int hidden = WindowsTaskbarHider.hide();
+            if (hidden > 0) {
+                log.info("补齐 {} 个浏览器窗口的任务栏样式", hidden);
+            }
+        } catch (Exception e) {
+            log.debug("隐藏任务栏图标失败（忽略）: {}", e.getMessage());
+        }
+    }
+
     @Scheduled(fixedDelay = 2000)
     public void scheduledLoginCheck() {
         if (sessions.isEmpty()) {
@@ -2466,6 +2496,106 @@ public class PlaywrightManager {
         }, PANEL_CALL_TIMEOUT_MS + 1_000L);
     }
 
+    /** 同一平台同时只允许一条 CDP screencast 会话 */
+    private final Map<String, CDPSession> screencastSessions = new ConcurrentHashMap<>();
+
+    /**
+     * 启动 CDP 实时帧流。
+     *
+     * <p>和截图轮询的区别：{@code Page.startScreencast} 让 Chromium 按帧推数据，
+     * 不再由我们每隔 700ms 去要一张图。帧事件本身就落在 Playwright 线程上，
+     * 回 ack 也是同一条 CDP 会话，不存在跨线程碰 Playwright 对象的问题。</p>
+     *
+     * <p>投递任务占着线程时帧会变少（事件要等线程空下来才处理），但连接不断，
+     * 任务一停就恢复——这正是"验证页等待时能看到画面"需要的。</p>
+     */
+    public void startScreencast(String platform, Consumer<String> onFrame) throws Exception {
+        ensureReady(platform);
+        PanelQueue.call(platform, page -> {
+            CDPSession previous = screencastSessions.remove(platform);
+            if (previous != null) {
+                try {
+                    previous.detach();
+                } catch (Exception ignore) {
+                    // 已经断开
+                }
+            }
+
+            CDPSession cdp = page.context().newCDPSession(page);
+            java.util.concurrent.atomic.AtomicInteger frames = new java.util.concurrent.atomic.AtomicInteger();
+            cdp.on("Page.screencastFrame", params -> {
+                try {
+                    if (frames.getAndIncrement() < 2) {
+                        log.debug("[{}] 收到实时帧 #{} keys={}", platform, frames.get(), params.keySet());
+                    }
+                    JsonObject ack = new JsonObject();
+                    if (params.has("sessionId")) {
+                        // sessionId 在 CDP 里是数字，转字符串会被判 Invalid parameters
+                        ack.add("sessionId", params.get("sessionId"));
+                    }
+                    // Chromium 不收到 ack 就不会推下一帧，这一步不能漏
+                    cdp.send("Page.screencastFrameAck", ack);
+                    if (params.has("data")) {
+                        onFrame.accept(params.get("data").getAsString());
+                    }
+                } catch (Exception e) {
+                    log.warn("[{}] 处理实时画面帧失败: {}", platform, e.getMessage());
+                }
+            });
+
+            // 屏幕外的窗口可能被 Chromium 当成后台标签，screencast 会一帧都不推。
+            // bringToFront 只切换标签的激活状态，窗口本身仍在屏幕外。
+            try {
+                page.bringToFront();
+            } catch (Exception e) {
+                log.debug("[{}] 激活标签页失败（忽略）: {}", platform, e.getMessage());
+            }
+            // 屏幕外的窗口即便关掉了遮挡判定，Chromium 仍可能把它当后台页，
+            // screencast 一帧都不推。这两条 CDP 命令强制它按"前台活跃页"渲染。
+            try {
+                JsonObject focus = new JsonObject();
+                focus.addProperty("enabled", true);
+                cdp.send("Emulation.setFocusEmulationEnabled", focus);
+                JsonObject lifecycle = new JsonObject();
+                lifecycle.addProperty("state", "active");
+                cdp.send("Page.setWebLifecycleState", lifecycle);
+            } catch (Exception e) {
+                log.debug("[{}] 强制页面活跃失败（忽略）: {}", platform, e.getMessage());
+            }
+
+            JsonObject options = new JsonObject();
+            options.addProperty("format", "jpeg");
+            options.addProperty("quality", 65);
+            options.addProperty("maxWidth", 1440);
+            options.addProperty("maxHeight", 900);
+            options.addProperty("everyNthFrame", 1);
+            cdp.send("Page.startScreencast", options);
+            screencastSessions.put(platform, cdp);
+            return Boolean.TRUE;
+        }, 6_000L);
+    }
+
+    /** 停掉帧流并断开 CDP 会话；没有订阅者时调用 */
+    public void stopScreencast(String platform) throws Exception {
+        PanelQueue.call(platform, page -> {
+            CDPSession cdp = screencastSessions.remove(platform);
+            if (cdp == null) {
+                return Boolean.FALSE;
+            }
+            try {
+                cdp.send("Page.stopScreencast");
+            } catch (Exception ignore) {
+                // 页面可能已经关了
+            }
+            try {
+                cdp.detach();
+            } catch (Exception ignore) {
+                // 同上
+            }
+            return Boolean.TRUE;
+        }, 6_000L);
+    }
+
     /**
      * 把真实浏览器窗口移回屏幕 / 移到屏幕外。
      *
@@ -2519,6 +2649,7 @@ public class PlaywrightManager {
         boolean attention = attentionAt != null && (System.currentTimeMillis() - attentionAt) < 300_000L;
         state.put("attention", attention);
         state.put("attentionAt", attentionAt);
+        state.put("taskbar", WindowsTaskbarHider.status());
         return state;
     }
 

@@ -16,6 +16,10 @@ export interface IpcContext {
   openPanel: () => void
   /** 读日志文件末尾若干行（日志面板展开时先铺一屏历史） */
   logsHistory: (limit: number) => string[]
+  /** 启动器控制台输出（黑框的内容） */
+  launcherHistory: (limit: number) => string[]
+  /** 网页上的「控制台」按钮：展开面板并切到启动器输出 */
+  openLauncherLog: () => void
   /** 收起底部日志面板 */
   closeLogs: () => void
   /** 走主进程统一的退出流程（停后端 + 落日志），不要直接调 app.quit() */
@@ -50,6 +54,14 @@ export function registerIpc(ctx: IpcContext): void {
   })
 
   ipcMain.handle('logs:history', (_event, limit: number) => ctx.logsHistory(Number(limit) || 800))
+  ipcMain.handle('logs:launcher-history', (_event, limit: number) =>
+    ctx.launcherHistory(Number(limit) || 800),
+  )
+
+  ipcMain.handle('logs:open-launcher', () => {
+    ctx.openLauncherLog()
+    return true
+  })
 
   ipcMain.handle('logs:close', () => {
     ctx.closeLogs()

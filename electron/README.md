@@ -140,6 +140,34 @@ Patchright 好不容易抹平的反自动化痕迹会被抹掉，账号被判成
 
 状态码：`200` 正常、`409` 浏览器未启动、`504` 平台正忙（前端应降频）、`503` 其他失败。
 
+## 页面是直接显示在客户端里的
+
+浏览器本体仍在屏幕外跑（反检测不变），但用户在客户端里看到的是**CDP 实时帧流**：
+`Page.startScreencast` 让 Chromium 一帧一帧推过来，客户端用 EventSource 直接显示，
+不再是"每 700ms 截一张图"那种卡顿感。截图、点击、拖动的坐标映射保持不变。
+
+两个实现细节值得记：
+
+- 屏幕外的窗口会被 Chromium 当后台页，screencast 一帧都不推。除了启动参数里的
+  `--disable-features=CalculateNativeWinOcclusion`，还要在开流前发
+  `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState(active)`；
+- `Page.screencastFrameAck` 的 `sessionId` 是**数字**，转字符串会被 CDP 判
+  `Invalid parameters`，必须原样转发。
+
+连接建立不起来时自动退回截图轮询，面板不会黑掉。投递任务占着平台线程时帧会变少，
+任务停下来的瞬间就恢复。
+
+## 任务栏里那三个 Edge 图标
+
+窗口虽然在屏幕外，Windows 还是会画任务栏图标。用 JNA 给这些窗口加
+`WS_EX_TOOLWINDOW`、清 `WS_EX_APPWINDOW`，任务栏和 Alt+Tab 里就都看不到了，
+但 CDP 截图和输入照常工作。
+
+怎么认出"哪些 Edge 是我们起的"：只处理**当前 JVM 的后代进程**里的 `msedge.exe`。
+不要试图按 `--user-data-dir` 匹配——Windows 上 `ProcessHandle.info().commandLine()`
+对别的进程返回空串，一个都匹配不到（`command()` 可执行文件路径倒是能读）。
+启动后抹一次，之后每 10 秒巡检，兜住窗口延迟创建和浏览器崩溃重建。
+
 ## 运行日志（主窗口底部面板）
 
 日志和投递界面在**同一个窗口**里，上下分屏——盯投递进度的同时就能看到后端在做什么，
@@ -147,7 +175,10 @@ Patchright 好不容易抹平的反自动化痕迹会被抹掉，账号被判成
 
 - 展开 / 收起：**Ctrl+Shift+L**，或托盘「运行日志（底部面板）」，或面板右上角的 ×；
 - 面板挂在主窗口底部，高度 280px（窗口被拉矮时按 55% 压缩），窗口缩放会自动跟随；
-- 启动时加 `--open-logs` 可以直接带着面板起来，排障时省一步。
+- 启动时加 `--open-logs` 可以直接带着面板起来，排障时省一步；
+- 网页顶部导航多了一个「控制台」按钮（只在客户端里出现）：点它展开面板并切到
+  **控制台输出**，看的是启动器（npm/tsc/Electron）写进 `launcher.log` 的黑框内容；
+  面板里也有「运行日志 / 控制台输出」两个标签可以来回切。
 
 实现上用的是 `WebContentsView` 挂在 `window.contentView` 上，**不是**往网页里注入 DOM：
 页面是 Next.js 构建产物，注入的节点随时可能被 React 的重渲染冲掉，原生视图不受页面结构影响。

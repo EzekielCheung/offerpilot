@@ -56,6 +56,28 @@
         white-space: nowrap;
       }
 
+      .sources {
+        display: flex;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 7px;
+        background: rgba(148, 163, 184, 0.1);
+      }
+
+      .sources button {
+        padding: 3px 9px;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        border-radius: 5px;
+        font-size: 11.5px;
+      }
+
+      .sources button.on {
+        background: rgba(13, 148, 136, 0.28);
+        color: #99f6e4;
+      }
+
       input[type="search"] {
         flex: 1;
         min-width: 120px;
@@ -253,7 +275,11 @@
   </head>
   <body>
     <header>
-      <div class="title">运行日志</div>
+      <div class="title" id="title">运行日志</div>
+      <div class="sources">
+        <button id="src-client" class="on">运行日志</button>
+        <button id="src-launcher">控制台输出</button>
+      </div>
       <input id="search" type="search" placeholder="搜索关键字（账号、岗位、平台…）" />
       <select id="level" title="最低日志级别">
         <option value="ALL">全部级别</option>
@@ -493,19 +519,61 @@
 
       // ---------------- 数据接入 ----------------
       const api = window.offerpilot
-      if (api?.logsHistory) {
-        api.logsHistory(800).then((lines) => {
+      const srcClientBtn = document.getElementById('src-client')
+      const srcLauncherBtn = document.getElementById('src-launcher')
+      const titleEl = document.getElementById('title')
+
+      let source = new URLSearchParams(location.search).get('source') === 'launcher'
+        ? 'launcher'
+        : 'client'
+
+      function receive(lines, from) {
+        // 两个来源都在推送，只认当前选中的那个
+        if (from !== source) return
+        const parsed = (lines || []).map(parse)
+        if (paused) {
+          pending.push(...parsed)
+          return
+        }
+        appendEntries(parsed)
+      }
+
+      let sourceLoadId = 0
+
+      function loadSource() {
+        const loadId = ++sourceLoadId
+        entries = []
+        pending = []
+        renderAll()
+        titleEl.textContent = source === 'launcher' ? '控制台输出' : '运行日志'
+        srcClientBtn.classList.toggle('on', source === 'client')
+        srcLauncherBtn.classList.toggle('on', source === 'launcher')
+        const getter = source === 'launcher' ? api.launcherHistory : api.logsHistory
+        if (!getter) return
+        getter(800).then((lines) => {
+          // 切换过程中用户又切了一次，别把旧来源的历史盖上来
+          if (loadId !== sourceLoadId) return
           entries = (lines || []).map(parse)
           renderAll()
+        }).catch(() => {
+          renderAll()
         })
-        api.onLogLines((lines) => {
-          const parsed = (lines || []).map(parse)
-          if (paused) {
-            pending.push(...parsed)
-            return
-          }
-          appendEntries(parsed)
-        })
+      }
+
+      function switchSource(next) {
+        if (next === source) return
+        source = next
+        loadSource()
+      }
+
+      if (api?.logsHistory) {
+        srcClientBtn.addEventListener('click', () => switchSource('client'))
+        srcLauncherBtn.addEventListener('click', () => switchSource('launcher'))
+        api.onLogLines((lines) => receive(lines, 'client'))
+        api.onLauncherLogLines?.((lines) => receive(lines, 'launcher'))
+        // 网页顶部「控制台」按钮走这条路：面板已经开着就直接切过去
+        api.onLogSource?.((next) => switchSource(next === 'launcher' ? 'launcher' : 'client'))
+        loadSource()
       } else {
         listEl.innerHTML = '<div class="empty">日志通道未就绪</div>'
       }

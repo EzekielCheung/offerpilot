@@ -311,11 +311,46 @@
         showOverlay('正在切换画面…', '')
         // 切到这个平台等于"用户已经看到了"，撤掉需要介入的标记
         post(`/api/panel/${id}/seen`, {}).catch(() => {})
-        loop(generation)
+        startStream(generation)
         refreshState()
       }
 
       // ---------------- 画面流 ----------------
+      /**
+       * 首选路径：CDP screencast 通过 SSE 一帧一帧推过来，是真·实时画面。
+       * 只在连接失败时退回下面的截图轮询，避免投递任务占着浏览器时面板全黑。
+       */
+      let stream = null
+
+      function startStream(gen) {
+        if (stream) {
+          stream.close()
+          stream = null
+        }
+        if (document.hidden) return
+        showOverlay('正在连接实时画面…', '')
+        try {
+          stream = new EventSource(`${BASE}/api/panel/${active}/stream`)
+        } catch (err) {
+          loop(gen)
+          return
+        }
+        stream.onmessage = (event) => {
+          if (gen !== generation || !event.data) return
+          img.src = 'data:image/jpeg;base64,' + event.data
+          hideOverlay()
+          setHint('实时画面（CDP 帧流）。扫码、点击、拖动可以直接在这里操作。', false)
+        }
+        stream.onerror = () => {
+          if (gen !== generation) return
+          if (stream) stream.close()
+          stream = null
+          showOverlay('实时画面中断，已退回截图轮询', '投递任务占用浏览器时会出现，点「立即刷新」可重试')
+          setHint('实时画面中断，当前为截图轮询模式。', true)
+          loop(gen)
+        }
+      }
+
       function schedule(gen, delay) {
         if (gen !== generation) return
         window.setTimeout(() => loop(gen), delay)
@@ -480,20 +515,20 @@
         generation += 1
         img.removeAttribute('src')
         showOverlay('正在刷新…', '')
-        loop(generation)
+        startStream(generation)
         refreshState()
       })
 
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           generation += 1
-          loop(generation)
+          startStream(generation)
         }
       })
 
       // ---------------- 启动 ----------------
       markActive()
-      loop(generation)
+      startStream(generation)
       refreshState()
       window.setInterval(refreshState, 3000)
       // 遮住拖拽时的原型图（避免浏览器把拖拽当成拖动图片）

@@ -162,6 +162,16 @@ export function clientLogFile(): string {
   return path.join(app.getPath('userData'), 'logs', 'client.log')
 }
 
+/**
+ * 无窗口启动器把 npm/tsc/Electron 的控制台输出重定向到这里。
+ * 打包后没有启动器脚本，这个文件不会存在，面板里会显示"暂无输出"。
+ */
+export function launcherLogFile(): string {
+  return app.isPackaged
+    ? path.join(app.getPath('userData'), 'logs', 'launcher.log')
+    : path.join(projectRoot, 'electron', 'launcher.log')
+}
+
 /** 后端的日志文件，供托盘「查看后端日志」打开 */
 export function backendLogFile(): string {
   return path.join(resolveDataRoot(), 'target', 'logs', 'offerpilot.log')

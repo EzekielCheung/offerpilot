@@ -47,6 +47,21 @@ const api = {
   },
   /** 收起底部日志面板（面板里的 × 按钮） */
   closeLogDrawer: () => ipcRenderer.invoke('logs:close'),
+
+  /** 启动器控制台输出（页面顶部第五个按钮用） */
+  openLauncherLog: () => ipcRenderer.invoke('logs:open-launcher'),
+  launcherHistory: (limit = 800): Promise<string[]> => ipcRenderer.invoke('logs:launcher-history', limit),
+  onLauncherLogLines: (callback: (lines: string[]) => void): (() => void) => {
+    const handler = (_event: unknown, lines: string[]) => callback(lines)
+    ipcRenderer.on('logs:launcher-lines', handler)
+    return () => ipcRenderer.removeListener('logs:launcher-lines', handler)
+  },
+  /** 主进程要求切到某个日志来源 */
+  onLogSource: (callback: (source: string) => void): (() => void) => {
+    const handler = (_event: unknown, source: string) => callback(source)
+    ipcRenderer.on('logs:source', handler)
+    return () => ipcRenderer.removeListener('logs:source', handler)
+  },
 }
 
 contextBridge.exposeInMainWorld('offerpilot', api)

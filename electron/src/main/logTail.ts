@@ -13,7 +13,6 @@
  */
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
-import { clientLogFile } from './paths'
 
 /** 一次最多读多少字节，防止第一次打开时把 8MB 日志整个灌进内存 */
 const MAX_CHUNK_BYTES = 512 * 1024
@@ -24,6 +23,10 @@ const HISTORY_BYTES = 192 * 1024
 const POLL_INTERVAL_MS = 400
 
 export class LogTailer extends EventEmitter {
+  constructor(private readonly filePath: string) {
+    super()
+  }
+
   private offset = 0
   private remainder = ''
   private timer: NodeJS.Timeout | null = null
@@ -50,7 +53,7 @@ export class LogTailer extends EventEmitter {
 
   /** 读末尾若干行作为初始内容 */
   history(maxLines = 800): string[] {
-    const file = clientLogFile()
+    const file = this.filePath
     let size = 0
     try {
       size = fs.statSync(file).size
@@ -80,14 +83,14 @@ export class LogTailer extends EventEmitter {
 
   private size(): number {
     try {
-      return fs.statSync(clientLogFile()).size
+      return fs.statSync(this.filePath).size
     } catch {
       return 0
     }
   }
 
   private poll(): void {
-    const file = clientLogFile()
+    const file = this.filePath
     let size = 0
     try {
       size = fs.statSync(file).size

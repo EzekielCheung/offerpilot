@@ -194,7 +194,7 @@ export function createPanelWindow(platform?: string): BrowserWindow {
  * 用 WebContentsView 而不是往页面里注入 DOM，是因为页面是第三方构建产物，
  * 注入的节点随时可能被 React 的重渲染冲掉；原生视图不受页面结构影响。
  */
-export function createLogView(): WebContentsView {
+export function createLogView(source = 'client'): WebContentsView {
   const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'index.js'),
@@ -205,7 +205,7 @@ export function createLogView(): WebContentsView {
   })
   view.setBackgroundColor('#0f172a')
   view.webContents.loadFile(path.join(__dirname, '..', 'renderer', 'logs.html'), {
-    query: { dock: '1' },
+    query: { dock: '1', source },
   })
   return view
 }

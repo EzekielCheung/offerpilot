@@ -3,11 +3,24 @@
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { useEffect, useState } from 'react'
-import { BiBriefcase, BiSearch, BiUserCircle, BiMoon, BiSun, BiGroup } from 'react-icons/bi'
+import { BiBriefcase, BiSearch, BiUserCircle, BiMoon, BiSun, BiGroup, BiTerminal } from 'react-icons/bi'
 import { motion } from 'framer-motion'
 import { useTheme } from 'next-themes'
 import { API_BASE } from '@/lib/api'
 import BrandMark from './BrandMark'
+
+/**
+ * 桌面客户端注入的桥接 API。浏览器版没有这个对象，
+ * 所以「控制台」按钮只在客户端里出现——它看的是客户端启动器的输出。
+ */
+declare global {
+  interface Window {
+    offerpilot?: {
+      isDesktop?: boolean
+      openLauncherLog?: () => void
+    }
+  }
+}
 
 /**
  * 顶部导航条。
@@ -25,10 +38,13 @@ export default function TopNav() {
   const pathname = usePathname()
   const { theme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
+  const [isDesktop, setIsDesktop] = useState(false)
   const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
 
   useEffect(() => {
     setMounted(true)
+    // 桥接对象是预加载脚本注入的，服务端渲染时拿不到，必须等客户端挂载后再判断
+    setIsDesktop(typeof window !== 'undefined' && !!window.offerpilot?.isDesktop)
   }, [])
 
   useEffect(() => {
@@ -116,6 +132,22 @@ export default function TopNav() {
               </motion.div>
             )
           })}
+          {isDesktop && (
+            <motion.div
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.04 * NAV_ITEMS.length + 0.1, duration: 0.25 }}
+            >
+              <button
+                onClick={() => window.offerpilot?.openLauncherLog?.()}
+                title="查看启动器控制台输出"
+                className="relative flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] whitespace-nowrap transition-colors duration-200 text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
+              >
+                <BiTerminal className="text-base" />
+                <span>控制台</span>
+              </button>
+            </motion.div>
+          )}
         </nav>
 
         {/* 右侧：状态 + 主题 */}

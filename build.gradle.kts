@@ -45,6 +45,10 @@ dependencies {
     implementation("io.github.cdimascio:dotenv-java:2.2.0")
     implementation("jakarta.annotation:jakarta.annotation-api:2.1.1")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
+    // 把三个自动化浏览器的窗口从任务栏抹掉（WS_EX_TOOLWINDOW），
+    // Playwright/CDP 没有窗口样式 API，只能走 Win32
+    implementation("net.java.dev.jna:jna:5.17.0")
+    implementation("net.java.dev.jna:jna-platform:5.17.0")
 
     // Lombok：两行不是重复声明，两个配置各管一段，缺一不可
     //   compileOnly         -> 只在编译期可见，不进运行时 classpath、不打进 jar
