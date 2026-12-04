@@ -32,10 +32,77 @@ public class OfferPilotApplication {
     /** 模板在磁盘上的位置：源码运行、便携版解压目录都可能有这一份 */
     private static final String TEMPLATE_FILE = "offerpilot.db.template";
 
+    /** 启动备份目录与保留份数 */
+    private static final String BACKUP_DIR = "db/backup";
+    private static final int KEEP_BACKUPS = 7;
+
     public static void main(String[] args) {
         migrateLegacyDatabase();
         ensureDatabaseExists();
+        backupDatabaseOnStartup();
         SpringApplication.run(OfferPilotApplication.class, args);
+    }
+
+    /**
+     * 每次启动把运行库复制一份到 {@code db/backup/}，按天去重，保留最近 7 份。
+     *
+     * <p><b>为什么加（2026-12-04）：</b>库里 {@code boss_data} 最早的记录是 12-03 14:59，
+     * 而 12-03 14:03 那次备份的库里 {@code boss_data} 是 <b>0 行</b> —— 说明 11-28~12-02
+     * 期间的投递记录已经随着一次建库/重建彻底消失了。表现就是 Boss 客户端显示"已沟通 120 位"，
+     * 库里只能查到 67 条，用户会以为是统计漏算。
+     *
+     * <p>SQLite 的库就是一个文件，误删、迁移覆盖、模板重建都会把它一次清空，而且没有任何提示。
+     * 每天留一份增量前的快照，才可能事后把数据捞回来。
+     *
+     * <p>放在 Spring 启动<b>之前</b>执行：此时还没有任何连接和写入，复制出来的文件一定是完整的。
+     */
+    private static void backupDatabaseOnStartup() {
+        File db = new File(DB_PATH);
+        if (!db.exists() || db.length() == 0) {
+            return;
+        }
+        try {
+            Path dir = java.nio.file.Paths.get(BACKUP_DIR);
+            Files.createDirectories(dir);
+
+            String name = "offerpilot-" + java.time.LocalDate.now() + ".db";
+            Path target = dir.resolve(name);
+            // 同一天多次重启不重复备份：挡不住反复重启，但也不该让备份目录被同一天的副本塞满
+            if (Files.exists(target)) {
+                return;
+            }
+
+            Files.copy(db.toPath(), target, StandardCopyOption.REPLACE_EXISTING);
+            // WAL 模式下最近的事务还留在 -wal 里，主库单独复制会丢掉最后一段写入
+            for (String suffix : new String[]{"-wal", "-shm"}) {
+                File side = new File(DB_PATH + suffix);
+                if (side.exists()) {
+                    Files.copy(side.toPath(), dir.resolve(name + suffix), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            System.out.println("[数据库] 启动备份已生成：" + target);
+
+            pruneOldBackups(dir);
+        } catch (Exception e) {
+            // 备份失败绝不该拦启动：最坏情况就是这次没备份
+            System.out.println("[数据库] 启动备份失败（不影响启动）：" + e.getMessage());
+        }
+    }
+
+    /** 只保留最近 {@link #KEEP_BACKUPS} 份，文件名是 offerpilot-yyyy-MM-dd.db，字典序即时间序 */
+    private static void pruneOldBackups(Path dir) {
+        try (var stream = Files.list(dir)) {
+            var backups = stream
+                    .filter(p -> p.getFileName().toString()
+                            .matches("offerpilot-\\d{4}-\\d{2}-\\d{2}\\.db"))
+                    .sorted(java.util.Comparator.reverseOrder())
+                    .toList();
+            for (int i = KEEP_BACKUPS; i < backups.size(); i++) {
+                Files.deleteIfExists(backups.get(i));
+            }
+        } catch (Exception ignore) {
+            // 清理失败只是多留几份，不影响使用
+        }
     }
 
     /**
