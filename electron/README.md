@@ -65,6 +65,26 @@ npm run dev          # tsc → electron .
 
 F12 / Ctrl+Shift+I 可开开发者工具（仅开发态生效）。
 
+### 两个启动器
+
+| 文件 | 表现 | 什么时候用 |
+| :--- | :--- | :--- |
+| `启动客户端（无窗口）.vbs` | 双击后**没有黑色控制台**，输出写进 `launcher.log` | 日常使用，推荐 |
+| `启动客户端.bat` | 保留控制台窗口，实时看到 npm/tsc 输出 | 排查启动失败、第一次装依赖 |
+
+`.vbs` 用 `WScript.Shell.Run(cmd, 0, True)` 把窗口隐藏，进程非零退出时弹对话框并指向
+`launcher.log`；客户端起来之后看日志用 `Ctrl+Shift+L` 的底部面板，不需要黑框。
+
+两个启动器都会先 `set "ELECTRON_RUN_AS_NODE="`：这个变量从父环境漏进来时，electron.exe
+会退化成纯 Node 运行，直接死在 `app is undefined`，报错信息和真实原因毫无关系。
+
+`.bat` 里还有 `chcp 65001`：后端日志是 UTF-8（java 写管道时用 UTF-8，Electron 原样转发），
+cmd 默认 936 代码页会把中文显示成乱码。
+
+> 两个启动器都必须是**纯 ASCII + CRLF**。含中文的 UTF-8 批处理会让 cmd 的解析器错位，
+> 把 `if (...)` 块拆成碎片逐条执行（`'exist' 不是内部或外部命令` 之类），仓库
+> `.gitattributes` 里也锁了 `*.bat text eol=crlf`。
+
 ## 浏览器窗口藏到哪里去了
 
 三个平台的真实浏览器**启动在屏幕外**（`--window-position=-26214,-26214`，实测 Windows 会把

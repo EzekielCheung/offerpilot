@@ -1,6 +1,15 @@
 @echo off
 setlocal EnableExtensions
 
+rem Backend output is UTF-8 (java writes UTF-8 to a pipe, Electron logs it as-is).
+rem Without this, cmd renders Chinese as mojibake under the default 936 codepage.
+chcp 65001 >nul
+title OfferPilot
+
+rem Electron must start as a GUI app. If this variable leaks in from the parent
+rem shell, electron.exe runs as plain Node instead and dies on "app is undefined".
+set "ELECTRON_RUN_AS_NODE="
+
 rem ============================================================
 rem  OfferPilot desktop client (dev mode)
 rem
