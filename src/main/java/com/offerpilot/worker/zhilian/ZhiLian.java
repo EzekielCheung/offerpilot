@@ -1005,10 +1005,10 @@ public class ZhiLian {
                     String relevanceSkip = JobRelevance.skipReason(jobTitle, null);
                     // 泛技术岗 JD 二次确认（2026-12-04）：标题看不出是不是 AI 岗时，
                     // 先不在这里判死，等详情面板加载后读 JD 正文再定。
-                    // 「技术专员」会被"专员"硬排除先杀掉，这里是它唯一的豁免口 ——
-                    // 其他硬排除词（销售/外包/经理/测试…）仍然照常拦，不放行。
+                    // 豁免范围见 JobRelevance.shouldExemptForJdConfirm：
+                    // 「未命中技术方向」和「专员」放行，其余硬排除（销售/外包/经理/测试…）照常拦。
                     boolean needJdConfirm = JobRelevance.needsAiContext(jobTitle);
-                    if (needJdConfirm && "岗位方向无关【专员】".equals(relevanceSkip)) {
+                    if (needJdConfirm && JobRelevance.shouldExemptForJdConfirm(relevanceSkip)) {
                         relevanceSkip = null;
                     }
                     if (relevanceSkip != null) {
@@ -1022,6 +1022,14 @@ public class ZhiLian {
                     if (!matchesDegreeFilter(degree)) {
                         log.info("岗位【{}】学历【{}】不在配置范围({})内，跳过", jobTitle, degree, config.getDegree());
                         if (abandonSlide(missStreak, to, keyword, i, "学历不符")) return to;
+                        continue;
+                    }
+
+                    // 工作年限：搜索 URL 不再带 we（年限一进 URL，智联的相关性排序就被筛塌，
+                    // 搜出来的全是沾边岗），改按卡片上的年限文案本地判断。
+                    if (!matchesExperienceFilter(experience)) {
+                        log.info("岗位【{}】工作年限【{}】不在配置范围({})内，跳过", jobTitle, experience, config.getExperience());
+                        if (abandonSlide(missStreak, to, keyword, i, "工作年限不符")) return to;
                         continue;
                     }
 
@@ -1296,7 +1304,9 @@ public class ZhiLian {
             url.append(keyword);
         }
         appendFilter(url, "el", DEGREE_CODES, config.getDegree());
-        appendFilter(url, "we", EXPERIENCE_CODES, config.getExperience());
+        // 工作年限不放进搜索 URL（2026-12-04）：实测 we=0103,0305 会把智联相关性排序筛塌，
+        // 搜出来的全是"沾边不对口"的岗位；年限改由卡片文案本地判断（matchesExperienceFilter），
+        // 配置里的 experience 仍保留，供本地过滤用。
         appendFilter(url, "cs", COMPANY_SIZE_CODES, config.getCompanySize());
         return url.toString();
     }
@@ -1763,6 +1773,72 @@ public class ZhiLian {
             }
         }
         return false;
+    }
+
+    /**
+     * 工作年限匹配（2026-12-04）：配置为空/不限 → 全放行；岗位未写年限或写"不限" → 放行；
+     * 岗位年限不是年限文案（那个位置偶尔被技能标签占了，如 Python/人工智能）→ 放行避免误杀；
+     * 有值时按区间交集判断，与猎聘 matchYears 口径一致。
+     * <p>智联卡片年限取自 skill-tag nth=1，实测格式为带换行的"1-3年"/"3-5年"。</p>
+     */
+    private boolean matchesExperienceFilter(String jobExperience) {
+        java.util.List<String> selected = new java.util.ArrayList<>();
+        if (config.getExperience() != null) {
+            for (String part : config.getExperience().split(",")) {
+                String v = part.trim();
+                if (!v.isEmpty() && !"不限".equals(v)) {
+                    selected.add(v);
+                }
+            }
+        }
+        if (selected.isEmpty()) {
+            return true;
+        }
+        if (jobExperience == null || jobExperience.isBlank()) {
+            return true;
+        }
+        String e = jobExperience.replaceAll("\\s+", "");
+        if (e.contains("不限")) {
+            return true;
+        }
+        int[] job = parseYearRange(e);
+        if (job == null) {
+            return true; // 不是年限文案（技能标签）或解析不了，放行
+        }
+        for (String s : selected) {
+            int[] want = parseYearRange(s);
+            if (want == null) {
+                continue;
+            }
+            if (Math.max(job[0], want[0]) <= Math.min(job[1], want[1])) {
+                return true; // 区间有交集
+            }
+        }
+        return false;
+    }
+
+    /** "1-3年"/"2年以上"/"1年以下"/"应届生" → [min,max]（年）；解析不了返回 null */
+    private int[] parseYearRange(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.replace(" ", "");
+        if (t.contains("应届")) {
+            return new int[]{0, 1};
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)-(\\d+)年").matcher(t);
+        if (m.find()) {
+            return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
+        }
+        m = java.util.regex.Pattern.compile("(\\d+)年以上").matcher(t);
+        if (m.find()) {
+            return new int[]{Integer.parseInt(m.group(1)), 99};
+        }
+        m = java.util.regex.Pattern.compile("(\\d+)年(以下|以内)").matcher(t);
+        if (m.find()) {
+            return new int[]{0, Integer.parseInt(m.group(1))};
+        }
+        return null;
     }
 
     /**

@@ -383,15 +383,16 @@ public final class JobRelevance {
             return false;
         }
         String t = normalize(jobTitle);
-        if (containsAny(t, STRONG_AI) || AI_TOKEN.matcher(t).find()) {
-            // 标题自带明确 AI 信号（含裸 "AI"），直接按标题判即可，不必读 JD
-            return false;
-        }
         // 用户只会 Python：标题明确写了其他语言的岗，即使 JD 有 AI 信号也投不了，
-        // 不给 JD 确认机会，直接维持原有判定（"未命中技术方向"=拦掉）。
+        // 不给 JD 确认机会，直接维持原有判定。
         if (containsAny(t, NON_PYTHON_LANG)) {
             return false;
         }
+        // 2026-12-04 修：只看有没有泛岗位词，不再用"标题自带 AI 信号"提前返回 false。
+        // 反例「AI人工智能技术专员」：有"人工智能"、也有"技术专员"，若因 AI 信号返回 false，
+        // 后面 skipReason 的"专员"硬排除会把它杀掉 —— AI 信号反而成了漏判的借口。
+        // 正确做法：有泛岗位词就走 JD 确认，让 JD 决定是不是真 AI 岗；
+        // 没有泛岗位词（如「大模型算法工程师」）标题信号足够，本来就能过闸，无需确认。
         return containsAny(t, JD_CONFIRM_TITLE);
     }
 
@@ -406,6 +407,24 @@ public final class JobRelevance {
             return false;
         }
         return containsAny(normalize(jdText), STRONG_AI);
+    }
+
+    /**
+     * JD 二次确认时，某个 skipReason 是否应该被豁免（2026-12-04 修）。
+     *
+     * <p>需要放行的两类：
+     * <ol>
+     *   <li>「岗位标题未命中大模型/Agent 技术方向」—— 这正是要靠 JD 重新判的那类岗；</li>
+     *   <li>「岗位方向无关【专员】」—— 给"技术专员"开的路。</li>
+     * </ol>
+     * 其余硬排除（销售/外包/经理/测试/产品/机器人…）一律不豁免，保持原样拦死。
+     */
+    public static boolean shouldExemptForJdConfirm(String skipReason) {
+        if (skipReason == null) {
+            return false;
+        }
+        return "岗位标题未命中大模型/Agent 技术方向".equals(skipReason)
+                || "岗位方向无关【专员】".equals(skipReason);
     }
 
     /** 与 skipReason 内部一致的归一化：小写 + 压缩所有空白 */
