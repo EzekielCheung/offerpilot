@@ -236,6 +236,12 @@ export default function LiepinPage() {
       if (data.config) {
         const normalized = { ...data.config }
         normalized.keywords = parseKeywordsFromDb(data.config.keywords)
+        // 兼容旧文案：智联的「今日活跃」等同猎聘「一天以内」，归一化后界面才能如实反映实际生效的活跃度筛选
+        if (normalized.activity) {
+          normalized.activity = splitValues(normalized.activity)
+            .map((v: string) => (v === '今日活跃' ? '一天以内' : v))
+            .join(',')
+        }
         setConfig(normalized)
         // 检查当前城市是否都在选项列表中（多选：逐个判断，任一不在就切到手动输入模式）
         if (data.options?.city && data.config.city) {
@@ -664,10 +670,10 @@ export default function LiepinPage() {
 
               <ChipGroup
                 label="招聘者活跃度"
-                options={['一天以内', '三天以内', '一周以内', '一个月以内']}
+                options={['不限', '一天以内', '三天以内', '一周以内', '一个月以内']}
                 value={config.activity}
                 onChange={(v) => setConfig({ ...config, activity: v })}
-                hint="可多选；对应猎聘页面上的「招聘者活跃」"
+                hint="与猎聘网站「招聘者活跃」一一对应；选「不限」= 不按活跃度筛（URL 不带 pubTime），可与其他档位同时勾选但不限优先"
               />
             </div>
           </CardContent>

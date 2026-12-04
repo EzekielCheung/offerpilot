@@ -232,9 +232,10 @@ public class ZhiLian {
     private static final java.util.Map<String, String> DEGREE_CODES = java.util.Map.of(
             "初中及以下", "9", "高中", "7", "中专/中技", "12", "大专", "5", "本科", "4", "硕士", "3");
 
-    /** 工作年限 → 智联 URL 参数 we 的取值 */
+    /** 工作年限 → 智联 URL 参数 we 的取值（实测：经验不限 = -1，可与具体年限逗号叠加） */
     private static final java.util.Map<String, String> EXPERIENCE_CODES = java.util.Map.of(
-            "1年以下", "0001", "1-3年", "0103", "3-5年", "0305", "5-10年", "0510", "10年以上", "1099");
+            "经验不限", "-1", "1年以下", "0001", "1-3年", "0103", "3-5年", "0305",
+            "5-10年", "0510", "10年以上", "1099");
 
     /** 公司人数 → 智联 URL 参数 cs 的取值（注意 300-499 是 8，跟顺序不一致） */
     private static final java.util.Map<String, String> COMPANY_SIZE_CODES = java.util.Map.of(
@@ -1788,7 +1789,9 @@ public class ZhiLian {
         if (config.getExperience() != null) {
             for (String part : config.getExperience().split(",")) {
                 String v = part.trim();
-                if (!v.isEmpty() && !"不限".equals(v)) {
+                // 「经验不限」的筛选由 URL 的 we=-1 交给站方完成；卡片取不到该标识，
+                // 后台区间匹配必须剔除它，否则只勾经验不限时 selected 非空却全解析失败 → 误杀所有岗位
+                if (!v.isEmpty() && !"不限".equals(v) && !"经验不限".equals(v)) {
                     selected.add(v);
                 }
             }

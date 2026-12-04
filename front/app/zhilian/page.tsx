@@ -525,10 +525,10 @@ export default function ZhilianPage() {
                 <div className="md:col-span-2 space-y-2">
                   <ChipGroup
                     label="工作年限（可多选）"
-                    options={['不限', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
+                    options={['经验不限', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
                     value={config.experience}
                     onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-                    hint="可多选；「不限」与具体年限可同时勾选，让经验不限的岗位也纳入（选「不限」时该项不加到搜索 URL）"
+                    hint="可多选；「经验不限」对应 URL 的 we=-1，可与具体年限叠加（如 经验不限+1-3年 = we=-1,0103）"
                   />
                 </div>
               </div>

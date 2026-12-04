@@ -1178,6 +1178,12 @@ public class Liepin {
         if (value == null || value.trim().isEmpty()) {
             return;
         }
+        // 「不限」优先：勾选后等于不按活跃度筛，URL 不带 pubTime，也不对共存的具体档位告警。
+        for (String part : value.split(",")) {
+            if ("不限".equals(part.trim())) {
+                return;
+            }
+        }
         int maxDays = -1;
         java.util.List<String> invalid = new java.util.ArrayList<>();
         for (String part : value.split(",")) {
