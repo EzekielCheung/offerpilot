@@ -117,6 +117,9 @@ export default function DeliveryOverview() {
           <CardTitle className="flex items-center gap-2 text-base">
             <BiBarChartAlt2 className="text-teal-600 dark:text-teal-400" />
             投递数量
+            <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-normal text-slate-500 dark:bg-white/[0.06] dark:text-slate-400">
+              仅本工具
+            </span>
             <span className="ml-auto text-[11px] font-normal text-slate-400 dark:text-slate-500">
               {failed ? '统计不可用，显示上次结果' : '每 5 秒刷新'}
             </span>
@@ -132,6 +135,11 @@ export default function DeliveryOverview() {
               累计 {(total?.total ?? 0).toLocaleString('zh-CN')} 份
             </span>
           </div>
+          {/* 这句是给数对不上的时候看的：Boss 客户端显示的「今日已沟通 N 位」是账号口径，
+              含手机 App 手动投递/一键投递，而这里只统计本工具真正发出去的那部分。 */}
+          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+            只统计本工具发出的投递，不含手机 App 手动投递；与 Boss 客户端「已沟通 N 位」口径不同
+          </p>
 
           <div className="mt-4 space-y-2">
             {PLATFORM_ORDER.map((platform) => {
@@ -237,6 +245,11 @@ export default function DeliveryOverview() {
               正在读取投递统计…
             </p>
           )}
+          {/* 状态框里的是「最近一次运行」的收尾文案，那句"发起 N 个聊天"只算当次运行，
+              和上方按日期聚合的今日数量天然不是同一个数，不写清楚容易被当成统计 bug。 */}
+          <p className="pt-1 text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+            此处为最近一次运行的收尾结果，「发起 N 个聊天」只算当次运行，与上方今日累计口径不同
+          </p>
         </CardContent>
       </Card>
     </section>

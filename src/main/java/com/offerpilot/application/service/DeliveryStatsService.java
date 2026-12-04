@@ -58,8 +58,13 @@ public class DeliveryStatsService {
         Map<String, Long> todayByPlatform = new LinkedHashMap<>();
         Map<String, Long> totalByPlatform = new LinkedHashMap<>();
 
+        // Boss 的成功状态有两种：首次投递写「已投递」，对已沟通过的 HR 再发一条写
+        // 「重复沟通」（见 Boss#DELIVERY_STATUS_REPEAT）。两者都是真的发出去了，
+        // 只统计前一种会让开了「允许重复沟通」的用户看到明显偏小的数字。
+        // 注意日额度（BossService#countDeliveredToday）故意只认「已投递」，
+        // 因为重复沟通不该吃掉 150 的额度 —— 这里是展示口径，不必和额度口径一致。
         todayByPlatform.put("boss", count(
-                "SELECT COUNT(*) FROM boss_data WHERE delivery_status = '已投递'"
+                "SELECT COUNT(*) FROM boss_data WHERE delivery_status IN ('已投递', '重复沟通')"
                         + " AND substr(updated_at, 1, 10) = ?", day));
         // 猎聘：delivered=1，时间列可能是 ISO 文本，也可能是 epoch 毫秒
         todayByPlatform.put("liepin", count(
@@ -72,7 +77,7 @@ public class DeliveryStatsService {
                         + " AND substr(update_time, 1, 10) = ?", day));
 
         totalByPlatform.put("boss", count(
-                "SELECT COUNT(*) FROM boss_data WHERE delivery_status = '已投递'"));
+                "SELECT COUNT(*) FROM boss_data WHERE delivery_status IN ('已投递', '重复沟通')"));
         totalByPlatform.put("liepin", count(
                 "SELECT COUNT(*) FROM liepin_data WHERE delivered = 1"));
         totalByPlatform.put("zhilian", count(
