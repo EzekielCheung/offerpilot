@@ -1112,9 +1112,11 @@ public class Liepin {
             sb.append("city=").append(cityCode).append("&");
             sb.append("dq=").append(cityCode).append("&");
         }
-        if (config.getSalary() != null && !config.getSalary().isEmpty()) {
-            sb.append("salary=").append(config.getSalary()).append("&");
-        }
+        // 薪资不放进搜索 URL（2026-12-04）：站点的 salary 档位是按"岗位薪资落在哪个档"
+        // 切的，期望 10-25k 时 18-35k 这类"下限在区间内、上限更高"的岗位会被站点直接
+        // 排除，本地判定根本没机会看到。改由 checkSalaryRange 做纯交集判定兜底：
+        // 搜索尽量宽，精准度交给本地，避免站点档位把对口岗位切掉。
+        // 配置里的 salary 仍保留，供本地判定用。
         appendFilter(sb, "workYearCode", WORK_YEAR_CODES, config.getExperience(), "工作年限");
         appendPubTime(sb, config.getActivity());
         appendFilter(sb, "eduLevel", EDU_LEVEL_CODES, config.getDegree(), "学历要求");
@@ -1370,16 +1372,12 @@ public class Liepin {
         if (job == null) {
             return null; // 面议 / 解析不出来：放行，避免误杀
         }
-        // 1) 交集判定：区间完全错开才判掉。
-        //    下限正好等于期望上限（如 25-40k vs 10-25k）算有交集，不能判掉。
+        // 纯交集判定（2026-12-04 按用户要求去掉上限兜底）：
+        // 只要岗位薪资区间和期望区间有任何重叠就放行，包括"下限落在期望区间内、上限更高"
+        // 的情况 —— 例如期望 10-25k、岗位 18-35k，18k 落在期望内，能谈，应当投。
+        // 只有两个区间完全错开（岗位下限 > 期望上限，或岗位上限 < 期望下限）才判掉。
         if (job[0] > want[1] || job[1] < want[0]) {
             return "薪资【" + salaryText + "】与期望 " + want[0] + "-" + want[1] + "k 无交集";
-        }
-        // 2) 上限兜底：预算明显高于期望上限的岗位投过去基本无效，留 N 倍谈判余量
-        double upperCap = want[1] * SALARY_UPPER_RATIO;
-        if (job[1] > upperCap) {
-            return "薪资【" + salaryText + "】上限超出期望上限 " + want[1] + "k 的 "
-                    + SALARY_UPPER_RATIO + " 倍（" + (int) upperCap + "k）";
         }
         return null;
     }

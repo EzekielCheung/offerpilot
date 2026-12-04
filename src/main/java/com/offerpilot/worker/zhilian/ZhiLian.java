@@ -10,6 +10,7 @@ import com.offerpilot.worker.utils.AccountBlockedException;
 import com.offerpilot.worker.utils.Job;
 import com.offerpilot.worker.utils.RiskGuard;
 import com.offerpilot.worker.utils.JobRelevance;
+import com.offerpilot.worker.utils.ActivityFreshness;
 import com.offerpilot.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
@@ -1002,6 +1003,14 @@ public class ZhiLian {
                     // 只靠黑名单穷举挡不住。这里做双向判定：命中销售/外包/设计/评测等硬排除词，或标题压根
                     // 没命中大模型/Agent/算法/后端这类方向词，都判为无关岗位。
                     String relevanceSkip = JobRelevance.skipReason(jobTitle, null);
+                    // 泛技术岗 JD 二次确认（2026-12-04）：标题看不出是不是 AI 岗时，
+                    // 先不在这里判死，等详情面板加载后读 JD 正文再定。
+                    // 「技术专员」会被"专员"硬排除先杀掉，这里是它唯一的豁免口 ——
+                    // 其他硬排除词（销售/外包/经理/测试…）仍然照常拦，不放行。
+                    boolean needJdConfirm = JobRelevance.needsAiContext(jobTitle);
+                    if (needJdConfirm && "岗位方向无关【专员】".equals(relevanceSkip)) {
+                        relevanceSkip = null;
+                    }
                     if (relevanceSkip != null) {
                         log.info("岗位【{}】/公司【{}】{}，跳过", jobTitle, companyName, relevanceSkip);
                         if (abandonSlide(missStreak, to, keyword, i, relevanceSkip)) return to;
@@ -1084,6 +1093,18 @@ public class ZhiLian {
                             log.info("岗位【{}】发布者不满足活跃度要求({})，活跃信号【{}】，跳过",
                                     jobTitle, config.getActivity(), activityText);
                             if (abandonSlide(missStreak, to, keyword, i, "活跃度不达标")) return to;
+                            continue;
+                        }
+                    }
+
+                    // 泛技术岗 JD 二次确认：标题只写「开发工程师/算法工程师/技术专员」
+                    // 这类泛岗位词、看不出 AI 属性时，按详情正文里有没有明确 AI 信号决定。
+                    // 注意读不到正文时一律放行（与活跃度筛选同策略），避免选择器漂移导致整批误杀。
+                    if (needJdConfirm) {
+                        String jdText = readJobDescription();
+                        if (!jdText.isEmpty() && !JobRelevance.jdHasAiSignal(jdText)) {
+                            log.info("岗位【{}】泛技术岗但 JD 无 AI 信号，跳过", jobTitle);
+                            if (abandonSlide(missStreak, to, keyword, i, "JD无AI信号")) return to;
                             continue;
                         }
                     }
@@ -1318,35 +1339,75 @@ public class ZhiLian {
      *   .job-detail-publisher__activity-tag  → "今日活跃" / "今日回复50+次"
      * 注意不要读整个面板，否则会混入"今日发布"（发布时间，不是活跃度）。
      *
+     * <p>2026-12-04 重写：原实现逐个枚举 class（__online / __activity-tag），
+     * 站点换个文案或换个节点就整个读不到 ——「13分钟前在线」「周一活跃」就是这样漏的。
+     * 现在改为读整个发布者块（BEM 命名下所有子元素都带 job-detail-publisher__ 前缀），
+     * 拿到一块文本后交给 {@link #matchOneActivity} 按"在线/活跃"关键词判断，
+     * 不再依赖具体文案。只有在发布者块读不到时才退回原来的精确节点。</p>
+     *
      * @return 拼接后的活跃信号文本；读不到返回空串（调用方会放行，避免误杀）
      */
     private String readPublisherActivity() {
         StringBuilder sb = new StringBuilder();
+        // 首选：整个发布者块，一次拿到所有在线/活跃文案，站点怎么改文案都不漏
         try {
-            Locator online = page.locator(".job-detail-publisher__online").first();
-            if (online.count() > 0) {
-                String t = safeText(online);
+            Locator block = page.locator(".job-detail-publisher").first();
+            if (block.count() > 0) {
+                String t = safeText(block);
                 if (!t.isEmpty()) {
                     sb.append(t);
                 }
             }
         } catch (Exception ignored) {
         }
-        try {
-            Locator tags = page.locator(".job-detail-publisher__activity-tag");
-            int n = tags.count();
-            for (int i = 0; i < n; i++) {
-                String t = safeText(tags.nth(i));
-                if (!t.isEmpty()) {
-                    if (sb.length() > 0) {
-                        sb.append(' ');
+        // 兜底：发布者块没读到时，退回原来的精确节点逐个读
+        if (sb.length() == 0) {
+            String[] fallbackSelectors = {
+                    ".job-detail-publisher__online",
+                    ".job-detail-publisher__activity-tag"
+            };
+            for (String selector : fallbackSelectors) {
+                try {
+                    Locator nodes = page.locator(selector);
+                    int n = nodes.count();
+                    for (int i = 0; i < n; i++) {
+                        String t = safeText(nodes.nth(i));
+                        if (!t.isEmpty() && !sb.toString().contains(t)) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(t);
+                        }
                     }
-                    sb.append(t);
+                } catch (Exception ignored) {
                 }
             }
-        } catch (Exception ignored) {
         }
         return sb.toString();
+    }
+
+    /**
+     * 读取详情面板里的职位描述正文（泛技术岗 JD 二次确认用）。
+     *
+     * <p>智联改版频繁，正文容器没有稳定单一选择器，所以按候选逐个试，取第一个非空：
+     * 先试语义化的职位详情块，再退回整个分栏面板。读不到返回空串 —— 调用方据此放行，
+     * 宁可漏判也不误杀。</p>
+     */
+    private String readJobDescription() {
+        String[] selectors = {
+                ".job-detail-summary__content",
+                ".job-detail-content",
+                ".job-describe",
+                ".jobs-split-page"
+        };
+        for (String selector : selectors) {
+            try {
+                String text = safeText(page.locator(selector).first());
+                if (!text.isEmpty()) {
+                    return text;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return "";
     }
 
     /** 元素文本，失败返回空串 */
@@ -1387,30 +1448,22 @@ public class ZhiLian {
      * activityText 来自 readPublisherActivity()，只包含发布者的真实活跃信号，
      * 例如："在线 今日活跃"、"在线 今日回复50+次"、"在线 6分钟前回复 今日回复50+次"。
      *
-     * 注意：智联目前只给出"在线 / 今日活跃 / 今日回复N次"这类**当日粒度**的信号，
-     * 并没有"3日内活跃 / 本周活跃"这种档位。因此：
-     * - 要求"在线" → 必须真的显示在线；
-     * - 要求"今日活跃" → 出现"今日活跃"或"今日回复"都算（回复过就说明今天活跃过）；
-     * - 要求更宽松的档位（3日/本周/2周）→ 只要有任一当日活跃信号就放行，
-     *   因为站点无法提供更细的区分，宁可多投也不误杀。
+     * <p>2026-12-04 重写：不再枚举具体文案（"今日活跃"/"13分钟前在线"/"周一活跃"…
+     * 永远补不全），改为把文案解析成新鲜度等级，按档位比较。
+     * 见 {@link ActivityFreshness}。</p>
      */
     private boolean matchOneActivity(String want, String activityText) {
         if (want.contains("在线")) {
-            return activityText.contains("在线");
+            return ActivityFreshness.within(activityText, ActivityFreshness.ONLINE);
         }
-        // 今日粒度：今日活跃 / 今日回复N次 / N分钟前回复 都属于今日有动作
-        boolean todayActive = activityText.contains("今日活跃")
-                || activityText.contains("今日回复")
-                || activityText.contains("分钟前回复")
-                || activityText.contains("刚刚活跃")
-                || activityText.contains("在线");
         if (want.contains("今日")) {
-            return todayActive;
+            return ActivityFreshness.within(activityText, ActivityFreshness.TODAY);
         }
-        if (want.contains("3日") || want.contains("三日")
-                || want.contains("2周") || want.contains("两周") || want.contains("周")) {
-            // 站点只提供当日粒度信号，无法区分 3日/本周/2周，有当日信号即放行
-            return todayActive;
+        if (want.contains("3日") || want.contains("三日")) {
+            return ActivityFreshness.within(activityText, ActivityFreshness.THREE_DAYS);
+        }
+        if (want.contains("周")) {
+            return ActivityFreshness.within(activityText, ActivityFreshness.WEEK);
         }
         // 未识别的档位：放行，避免误杀
         return true;
@@ -1723,13 +1776,11 @@ public class ZhiLian {
 
     /**
      * 薪资是否在可接受范围内。
-     * <p>规则与猎聘、Boss 对齐（2026-11-27）：
-     * <ol>
-     *   <li>与配置区间<b>有交集</b>（下限正好等于期望上限也算有交集）；</li>
-     *   <li>上限不超过期望上限的 {@link #SALARY_UPPER_RATIO} 倍。</li>
-     * </ol>
-     * 旧口径要求整个区间落在期望内，把「1.5-3万」（期望 1-2.5万）这类
-     * 只超一头的岗位全部判掉，是 0 投递的主因之一。
+     *
+     * <p>纯交集判定（2026-12-04 按用户要求，与猎聘、Boss 统一）：只要岗位薪资区间和
+     * 期望区间有重叠就放行，包括"下限落在期望内、上限更高"（如期望 1-2.5万、
+     * 岗位 1.8-3.5万）这类。只有两个区间完全错开才判掉。
+     * 解析不出来（如"面议"）时放行，避免误杀。</p>
      */
     private boolean matchesSalaryFilter(String salaryText) {
         int[] cfg = parseConfigSalary(config.getSalary());
@@ -1740,12 +1791,8 @@ public class ZhiLian {
         if (job == null) {
             return true;
         }
-        // 1) 交集判定：区间完全错开才判掉
-        if (job[0] > cfg[1] || job[1] < cfg[0]) {
-            return false;
-        }
-        // 2) 上限兜底：预算明显高于期望上限的仍挡掉
-        return job[1] <= cfg[1] * SALARY_UPPER_RATIO;
+        // 纯交集：区间完全错开才判掉
+        return job[0] <= cfg[1] && job[1] >= cfg[0];
     }
 
     /** "12000,50000" → {12000,50000}；"0"/"不限"/解析失败 → null */

@@ -257,11 +257,14 @@ public class Boss {
      * <p>平台的实际文案是「档位 + 活跃」的组合（今日活跃 / 刚刚活跃 / 3日内活跃 / 本周活跃），
      * 所以用子串匹配，同时覆盖阿拉伯数字与中文数字两种写法。</p>
      */
-    private static final List<String> ACTIVE_FRESH = List.of(
-            "今日", "今天", "刚刚", "在线",
-            "一天以内", "一日内", "1日内", "1天内",
-            "三天以内", "三日内", "3日内", "3天内"
-    );
+    /**
+     * HR 活跃度允许的最大新鲜度等级：今日 / 一日内 / 三日内（2026-12-04 改为等级判定）。
+     *
+     * <p>原来是枚举具体文案的白名单，站点换写法就漏（"13分钟前在线""周一活跃"等）。
+     * 现在统一用 {@link com.offerpilot.worker.utils.ActivityFreshness} 解析文案等级，
+     * 这里只保留"允许到第几档"的阈值。</p>
+     */
+    private static final int ACTIVE_FRESH_MAX_LEVEL = com.offerpilot.worker.utils.ActivityFreshness.THREE_DAYS;
 
     /** Boss 首页，UI 搜索的入口 */
     private static final String BOSS_HOME_URL = "https://www.zhipin.com";
@@ -937,13 +940,14 @@ public class Boss {
                     log.info("被过滤：职位黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName, term != null ? term : "");
                     continue;
                 }
-                // HR活跃状态过滤（白名单式）：开关开启时，只有活跃描述落在
+                // HR活跃状态过滤：开关开启时，只有活跃描述落在
                 // 「今日 / 一日内 / 三日内」三档才放行，其余（本周、本月、2周内、半年前、一年内……）
-                // 一律跳过。原来是 contains("年") 的黑名单式粗判，拦不住「2周内活跃」这类同样
-                // 联系不上的档位，2026-11-27 按用户要求改成白名单。
-                // 活跃描述为空（平台没给）时不当作不活跃，否则会把解析失败的岗位全部误杀。
+                // 一律跳过。2026-12-04 从枚举白名单改为解析新鲜度等级，站点换文案不再漏判。
+                // 活跃描述为空或认不出时不当作不活跃，避免把解析失败的岗位全部误杀。
                 if (Boolean.TRUE.equals(config.getFilterDeadHR()) && bossActive != null
-                        && !bossActive.isEmpty() && !containsAny(bossActive, ACTIVE_FRESH)) {
+                        && !bossActive.isEmpty()
+                        && !com.offerpilot.worker.utils.ActivityFreshness.within(
+                                bossActive, ACTIVE_FRESH_MAX_LEVEL)) {
                     log.info("被过滤：HR活跃状态不在【今日/一日内/三日内】 | 公司：{} | 岗位：{} | 活跃：{}",
                             bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossActive);
                     continue;
@@ -2356,15 +2360,15 @@ public class Boss {
             miniSalary = BigDecimal.valueOf(miniSalary).multiply(BigDecimal.valueOf(1000))
                     .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
         }
-        // 口径与猎聘、智联统一（2026-11-27）：
-        //   1) 岗位下限低于期望下限 → 投过去基本是降薪，跳过；
-        //   2) 岗位上限超过期望上限的 SALARY_UPPER_RATIO 倍 → 预算明显超出，跳过。
-        // 原来的判定是 "jobSalary[1] > maxSalary"（一点余量都没有），
-        // 配 10-25K 时 25-35K、30-60K 这类只超一头的岗位全被误杀。
-        if (jobSalary[0] < miniSalary) {
-            return true;
+        // 纯交集判定（2026-12-04 按用户要求，与猎聘、智联统一）：
+        // 只要岗位区间和期望区间有重叠就放行，包括"下限低于期望下限但上限落在期望内"
+        // （如期望 10-25K、岗位 8-12K）和"下限在期望内但上限更高"（18-35K）两种。
+        // 原来的两条额外限制（下限不能低于期望下限、上限不能超 2 倍）会把这类
+        // 有交集、完全可谈的岗位误杀。只有两区间完全错开才判掉。
+        if (miniSalary == null || maxSalary == null) {
+            return false; // 期望薪资不完整，无法判定 → 放行
         }
-        return maxSalary != null && jobSalary[1] > maxSalary * SALARY_UPPER_RATIO;
+        return jobSalary[0] > maxSalary || jobSalary[1] < miniSalary;
     }
 
     /**

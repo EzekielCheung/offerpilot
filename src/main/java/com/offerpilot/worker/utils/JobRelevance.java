@@ -190,6 +190,42 @@ public final class JobRelevance {
     private static final List<String> STRONG_TECH = List.of();
 
     /**
+     * 需要打开 JD 正文二次确认的"泛岗位标题词"（2026-12-04）。
+     *
+     * <p>为什么需要：这些标题本身看不出是不是 AI 岗 —— 「开发工程师」可能是传统后端，
+     * 也可能是 AI 应用开发；「算法工程师」可能是推荐算法，也可能是大模型算法。
+     * 只在标题层判定必然两头不讨好：要么把传统岗全放进来，要么把正经 AI 岗误杀。
+     * 命中本词表且标题没有明确 AI 信号时，交给调用方读 JD 正文再定。</p>
+     *
+     * <p>按用户要求纳入：python（只会 Python）、开发工程师、智能化工程师、
+     * 算法工程师、技术专员。注意「算法」在 TECH 里会让「算法工程师」直接放行，
+     * 所以这里显式覆盖 —— 算法工程师必须走 JD 确认。</p>
+     */
+    private static final List<String> JD_CONFIRM_TITLE = List.of(
+            "python", "开发工程师", "智能化工程师", "算法工程师", "技术专员"
+    );
+
+    /** 明确写了非 Python 语言的岗位（用户只会 Python，这类岗不进 JD 确认） */
+    private static final List<String> NON_PYTHON_LANG = List.of(
+            "java", "golang", "go开发", "c++", "c#", ".net", "php", "ruby", "rust",
+            "scala", "kotlin", "swift", "ios", "android", "鸿蒙", "flutter", "vue",
+            "前端", "嵌入式", "qt", "plc"
+    );
+
+    /**
+     * JD 二次确认用的强 AI 信号词：标题里出现这些词就直接放行，不必读 JD。
+     *
+     * <p>刻意不包含「算法」「全栈」「推理」「部署」这类泛工程词 —— 那正是要靠 JD 区分的。
+     * 也不包含裸 "ai"，避免「AI应用专员」靠两个字母绕过 JD 确认。</p>
+     */
+    private static final List<String> STRONG_AI = List.of(
+            "大模型", "llm", "大语言", "agent", "智能体", "rag", "检索增强",
+            "知识库", "向量", "微调", "提示词", "prompt", "多模态", "生成式",
+            "aigc", "人工智能", "ai应用", "ai开发", "ai工程师", "ai engineer",
+            "llmops", "mcp", "langchain", "dify"
+    );
+
+    /**
      * 技术方向词：标题必须命中至少一个，否则判为"跟大模型应用开发无关"。
      *
      * <p>这里刻意收窄到「大模型应用 / Agent / RAG / 微调 / 部署 / 算法」这几条线。
@@ -334,6 +370,47 @@ public final class JobRelevance {
             return null;
         }
         return "岗位标题未命中大模型/Agent 技术方向";
+    }
+
+    /**
+     * 标题是否需要读 JD 正文二次确认（2026-12-04）。
+     *
+     * @return true 表示标题命中泛岗位词（python/开发工程师/智能化工程师/算法工程师/技术专员）
+     *         且自身没有明确 AI 信号，调用方必须打开 JD 再判一次
+     */
+    public static boolean needsAiContext(String jobTitle) {
+        if (jobTitle == null || jobTitle.trim().isEmpty()) {
+            return false;
+        }
+        String t = normalize(jobTitle);
+        if (containsAny(t, STRONG_AI) || AI_TOKEN.matcher(t).find()) {
+            // 标题自带明确 AI 信号（含裸 "AI"），直接按标题判即可，不必读 JD
+            return false;
+        }
+        // 用户只会 Python：标题明确写了其他语言的岗，即使 JD 有 AI 信号也投不了，
+        // 不给 JD 确认机会，直接维持原有判定（"未命中技术方向"=拦掉）。
+        if (containsAny(t, NON_PYTHON_LANG)) {
+            return false;
+        }
+        return containsAny(t, JD_CONFIRM_TITLE);
+    }
+
+    /**
+     * JD 正文里是否出现明确 AI 信号。
+     *
+     * <p>只认 STRONG_AI 那一组，理由同上：泛工程词（算法/全栈/后端）在 JD 里随处可见，
+     * 拿来当信号等于不开闸门。调用方负责把 JD 文本归一化后传进来。</p>
+     */
+    public static boolean jdHasAiSignal(String jdText) {
+        if (jdText == null || jdText.trim().isEmpty()) {
+            return false;
+        }
+        return containsAny(normalize(jdText), STRONG_AI);
+    }
+
+    /** 与 skipReason 内部一致的归一化：小写 + 压缩所有空白 */
+    private static String normalize(String text) {
+        return text.toLowerCase(Locale.ROOT).replaceAll("[\\s\\u00A0\\u3000]+", "");
     }
 
     /** 文本是否命中词库中任意一个词（调用方已把文本归一化） */
