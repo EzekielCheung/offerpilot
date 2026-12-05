@@ -118,6 +118,21 @@ final class BossChatNavigator implements AutoCloseable {
             for (Page candidate : candidates) {
                 if (candidate.isClosed()) continue;
                 try {
+                    // 0) 先判聊天页是否已打开（2026-12-05 修）。
+                    //    Boss 首次沟通时点「立即沟通」会自动把招呼语发出去，之后页面上
+                    //    仍可能匹配到「继续沟通」字样（历史会话列表/按钮），旧顺序会把它
+                    //    误判成"已沟通过"直接 return null —— 消息发出去了却没写库。
+                    //    实测 12-05 有 61 次「正在投递」但 0 条「投递完成」，全是这个原因。
+                    //    输入框可见可编辑 = 沟通已建立，优先级高于确认框判定。
+                    boolean stillEntryPage = repeat && candidate == origin
+                            && candidate.url().equals(entryUrl);
+                    if (!stillEntryPage) {
+                        Locator earlyInput = candidate.locator(INPUT).first();
+                        if (earlyInput.isVisible()
+                                && earlyInput.isEditable(new Locator.IsEditableOptions().setTimeout(500))) {
+                            return new Chat(candidate, earlyInput, repeat);
+                        }
+                    }
                     Locator confirmation = !confirmed && System.nanoTime() < confirmationDeadline
                             ? findConfirmation(candidate) : null;
                     if (confirmation != null) {
@@ -153,8 +168,10 @@ final class BossChatNavigator implements AutoCloseable {
                     if (confirmed && candidate == confirmationPage && candidate.url().equals(confirmationUrl)) {
                         continue;
                     }
-                    if (repeat && candidate == origin && candidate.url().equals(entryUrl)) continue;
+                    if (stillEntryPage) continue;
                     // 每轮新建定位器，避免导航后继续使用旧 frame 的输入框。
+                    // （输入框判定已前移到本轮开头，这里只保留兜底：某些页面导航完成后
+                    //  输入框才可编辑，前面那一次可能读不到。）
                     Locator input = candidate.locator(INPUT).first();
                     if (input.isVisible() && input.isEditable(new Locator.IsEditableOptions().setTimeout(500))) {
                         return new Chat(candidate, input, repeat);
