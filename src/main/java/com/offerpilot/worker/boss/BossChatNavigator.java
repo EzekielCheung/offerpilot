@@ -10,12 +10,40 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/** 岗位详情 → 已沟通确认框 → 聊天页。不在此处输入或发送消息。 */
+/**
+ * 岗位详情 → 沟通弹窗 → 聊天页。不在此处输入或发送消息。
+ *
+ * <p><b>2026-12-06 重构（依据实测采样，v2 清单 P0-1/P0-3）：</b>
+ * 旧实现把「页面上同时有『留在此页』和『继续沟通』」当作"此前已沟通过"的判据，
+ * 但 Boss 的<b>投递成功通知</b>恰好也是这两个按钮，标题是「已向BOSS发送消息」。
+ * 结果：首次投递被误判成"已沟通"→ 上层直接 return false → 零记账。
+ * 12-04 的 91 次、12-06 的 3 次全部如此（手机显示 110+、库里只有 12）。</p>
+ *
+ * <p>现在改为<b>按弹窗标题分流</b>，并让 {@link #open} 返回{@link Outcome}，
+ * 让"是否已发出"和"是否已沟通过"这两个完全不同的事实分开表达。</p>
+ */
 @Slf4j
 final class BossChatNavigator implements AutoCloseable {
     static final String INPUT = "div#chat-input.chat-input[contenteditable='true'], textarea.input-area";
-    // 2026-10-21 从真实 Boss 页面 DOM 采集确认：两个沟通入口都可能出现此通知框。
-    static final String GREET_CONFIRM = ".greet-boss-dialog:visible .greet-boss-footer a.sure-btn";
+
+    /**
+     * 弹窗容器（2026-12-06 按真实 DOM 修正）。
+     *
+     * <p>采样到的祖先链：
+     * {@code btn-sure「继续沟通」 >> btns >> dialog-footer >> dialog-container
+     * >> dialog-wrap greet-pop greet-boss-pop}。
+     * 旧常量写的是 {@code .greet-boss-dialog ... .greet-boss-footer a.sure-btn}，
+     * 与站点实际的类名体系完全不同 —— 那条选择器<b>从未命中过</b>，
+     * 一直走的是下面的通用兜底路径。</p>
+     */
+    static final String DIALOG_CONTAINER =
+            ".dialog-container:visible, .greet-boss-pop:visible, .dialog-con:visible";
+    /** 按钮在容器内的定位（实测 class 为 btn-sure，不同版式下也可能是 a.sure-btn） */
+    static final String DIALOG_SURE_BTN =
+            ".btn-sure:visible, a.sure-btn:visible, [class*='sure-btn']:visible";
+    static final String DIALOG_TITLE =
+            ".dialog-title, .greet-boss-title, [class*='dialog-title'], [class*='greet-boss-title']";
+
     // 先定位可见的“留在此页”，再取同时包含两个按钮的最近共同祖先。
     // 排除 body/html，不能退化为全页面点击同名的岗位按钮。
     static final String STAY = ":text-is('留在此页'):visible";
@@ -23,61 +51,125 @@ final class BossChatNavigator implements AutoCloseable {
             "xpath=ancestor::*[not(self::body or self::html) and .//*[normalize-space(.)='继续沟通']][1]";
 
     /**
+     * 投递成功通知的专属文案（2026-12-06 采样原文标题：{@code 已向BOSS发送消息}）。
+     * <p>命中它 = 本次消息<b>确实已经发出</b>，绝不能据此判"此前已沟通"。</p>
+     */
+    static final String SUCCESS_NOTIFY_MARK = "已向BOSS发送消息";
+
+    /** 真正的"此前已沟通过"措辞（12-06 实测：已沟通岗位第二次点击直接跳对话，不弹窗；留着兜底）。 */
+    static final String[] ALREADY_CHAT_MARKS = {"已沟通过", "此前已沟通", "重复沟通", "已经沟通"};
+
+    /**
      * Boss「剩余沟通机会」提示的识别词。
      * <p>点「立即沟通」后会弹一个只带「好」按钮的提示框，正文是
      * 「今天已与 M 位BOSS沟通，还剩 N 次沟通机会。」。它<b>不是</b>配额耗尽
      * （还剩 N 次说明还能投），所以不该走 {@code checkDailyLimit} 那套"结束整轮任务"；
      * 但它是一个盖住整个详情页的遮罩，聊天输入框永远等不到，
-     * 表现就是 {@link #open} 干等 20 秒后打「等待聊天页超时」。</p>
+     * 表现就是 {@link #open} 干等后打「等待聊天页超时」。</p>
      */
     static final String QUOTA_HINT_MARK = "次沟通机会";
 
+    /** 弹窗类型 —— 只有这三类，判不出来就明确说判不出来，不猜。 */
+    enum DialogKind {
+        /** 「已向BOSS发送消息」：本次投递成功的结果通知 */
+        SUCCESS_NOTIFY,
+        /** 明确写了"已沟通过"之类的措辞：此前聊过 */
+        ALREADY_CHAT,
+        /** 认不出：按"已发出但未确认"处理，绝不判成已沟通 */
+        UNKNOWN
+    }
+
+    /**
+     * 一次点击的结果语义。
+     *
+     * <p>为什么要拆这么细：旧实现只有 {@code Chat / null} + 一个
+     * {@code detectedAlreadyChat} 布尔，把三种完全不同的事实混成一个
+     * "跳过"——"消息已经发出但没等到聊天页"因此被当成"不需要记账"，
+     * 这正是 12-04 漏记 91 条的根因。</p>
+     */
+    enum Outcome {
+        /** 消息已发出，且有确认证据（成功通知弹窗 / 进入聊天页） */
+        SENT,
+        /** 点击已执行，但没有拿到任何确认信号 —— 投递不可逆，仍按已发出记账 */
+        SENT_UNCONFIRMED,
+        /** 明确此前已沟通过，本次未发出 */
+        ALREADY_CHAT,
+        /** 压根没点击（停止指令 / 重复沟通开关关闭） */
+        NOT_CLICKED;
+
+        /** 这次点击是否应当记账（投递不可逆：点下去就等于发出去了）。 */
+        boolean sent() {
+            return this == SENT || this == SENT_UNCONFIRMED;
+        }
+    }
+
     record Chat(Page page, Locator input, boolean repeat) {}
 
+    record Dialog(Locator button, DialogKind kind, String title, String text) {}
+
+    record OpenResult(Chat chat, Outcome outcome, String evidence) {
+        boolean sent() {
+            return outcome != null && outcome.sent();
+        }
+
+        /** 已点击但没有确认信号：要记账，同时打 warn 提醒可能有识别缺口。 */
+        boolean unconfirmed() {
+            return outcome == Outcome.SENT_UNCONFIRMED;
+        }
+
+        boolean alreadyChat() {
+            return outcome == Outcome.ALREADY_CHAT;
+        }
+    }
+
     private final Page origin;
+    private final String jobContext;
     private final List<Page> popups = new ArrayList<>();
     private final Consumer<Page> popupListener = popups::add;
 
-    /**
-     * 本轮 {@link #open} 是否命中过「继续沟通」确认框 —— 也就是<b>该 BOSS 此前已沟通过</b>。
-     *
-     * <p><b>为什么必须单独暴露（2026-11-30）：</b>上层用详情页按钮文案判断是否已沟通
-     * （{@code buttonText.contains("继续沟通")}），但实测这个文案<b>不可靠</b> ——
-     * 对已沟通过的 BOSS，详情页按钮依然显示「立即沟通」，只有点下去之后站点才弹
-     * 「继续沟通」确认框。于是 12-30 的线上结果是：{@code allow_repeat_chat = 0}
-     * （用户明确关闭了重复沟通）的账号，当天 119 次投递<b>全部</b>命中了这个确认框、
-     * <b>全部</b>被点了下去，等于一天内对 119 个已沟通过的 HR 重新发起沟通，
-     * 既全部计入了"投递成功"占用日额度，也构成明显的异常行为特征。</p>
-     *
-     * <p>确认框才是"已沟通过"唯一可靠的证据，所以判定点必须前移到点击之前。</p>
-     */
-    private boolean detectedAlreadyChat = false;
-
     BossChatNavigator(Page origin) {
+        this(origin, "");
+    }
+
+    /**
+     * @param jobContext 岗位身份（公司 | 岗位 | encryptId）。日志必须带它 ——
+     *                   12-04 那 91 条日志只有一句状态描述，事后无法追溯是哪条岗位，
+     *                   等于把最关键的证据丢了（v2 清单 P1-4）。
+     */
+    BossChatNavigator(Page origin, String jobContext) {
         this.origin = origin;
+        this.jobContext = jobContext == null ? "" : jobContext;
         origin.onPopup(popupListener);
     }
 
-    /** 见 {@link #detectedAlreadyChat}：open 返回 null 后据此判断"该跳过"还是"该报错"。 */
-    boolean isDetectedAlreadyChat() {
-        return detectedAlreadyChat;
-    }
-
-    Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
-        if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
-        // 上层已从按钮文案认出"继续沟通"：同样是"该 BOSS 已沟通过"的证据，
-        // 也要置标记，否则调用方只会把它当普通跳过、不进"连续已沟通"计数。
+    OpenResult open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
+        if (stop != null && Boolean.TRUE.equals(stop.get())) {
+            return new OpenResult(null, Outcome.NOT_CLICKED, "收到停止指令");
+        }
+        // 上层已从按钮文案认出"继续沟通"：这是"该 BOSS 已沟通过"的证据，
+        // 但这条路径不会点击，所以不是"已发出"。
         if (repeat && !allowRepeat) {
-            detectedAlreadyChat = true;
-            return null;
+            return new OpenResult(null, Outcome.ALREADY_CHAT, "按钮文案显示「继续沟通」");
         }
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
         String entryUrl = origin.url();
+        long clickAtNanos = System.nanoTime();
+        boolean clickAttempted = false;
         try {
             button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
+            clickAttempted = true;
         } catch (PlaywrightException navigationError) {
+            // 点击后页面切换也会抛异常，不能据此认为"没点下去" —— 投递不可逆。
+            clickAttempted = true;
             log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
         }
+        log.info("[沟通] 已点击沟通入口 | {} | 按钮{} | 点击耗时 {}ms | 点击后 popups={} | 详情页={}",
+                jobContext, sampleButtonState(button), msSince(clickAtNanos), popups.size(), shortUrl(entryUrl));
+
+        // 点击已执行但还没任何确认信号：先按"已发出但未确认"，后面拿到证据再升级为 SENT。
+        Outcome outcome = clickAttempted ? Outcome.SENT_UNCONFIRMED : Outcome.NOT_CLICKED;
+        String evidence = clickAttempted ? "仅点击，无确认信号" : "未执行点击";
+
         // 弹框只在点击后的1秒内检测；聊天页面加载仍使用独立的总超时。
         long confirmationDeadline = Math.min(deadline, System.nanoTime() + 1_000_000_000L);
         Page confirmationPage = null;
@@ -89,13 +181,22 @@ final class BossChatNavigator implements AutoCloseable {
         // 提示框检测节流：读 body 正文是重操作，循环 100ms 一次时不能每轮都读，
         // 否则 20 秒里会打上百次 innerText，把本来就紧张的等待窗口吃掉。
         long nextHintCheckAt = 0L;
+        boolean firstSampleDone = false;
         while (System.nanoTime() < deadline) {
-            if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
+            if (stop != null && Boolean.TRUE.equals(stop.get())) {
+                return new OpenResult(null, outcome, evidence + " ; 收到停止指令");
+            }
             long nowNanos = System.nanoTime();
             boolean checkHint = nowNanos >= nextHintCheckAt;
             if (checkHint) nextHintCheckAt = nowNanos + 400_000_000L;
             List<Page> candidates = new ArrayList<>(popups);
             if (candidates.stream().allMatch(Page::isClosed)) candidates.add(origin);
+            if (!firstSampleDone) {
+                firstSampleDone = true;
+                log.debug("[采样] 首轮扫描 | 距点击 {}ms | popups={} | 详情页参与弹窗扫描={} | 窗口={}",
+                        msSince(clickAtNanos), popups.size(),
+                        candidates.stream().anyMatch(p -> p == origin), popupUrls());
+            }
             // 2026-11-29 修：原来 origin 只在"所有 popup 都关了"时才进候选。
             // 但「剩余沟通机会」提示框是弹在**详情页（origin）**上的 ——
             // 用户截图就是 job_detail 页中间一个遮罩。只要点「立即沟通」开出了新标签页，
@@ -118,35 +219,66 @@ final class BossChatNavigator implements AutoCloseable {
             for (Page candidate : candidates) {
                 if (candidate.isClosed()) continue;
                 try {
-                    Locator confirmation = !confirmed && System.nanoTime() < confirmationDeadline
-                            ? findConfirmation(candidate) : null;
-                    if (confirmation != null) {
-                        // “已向BOSS发送消息”也是首次打招呼的结果通知，不能据此改成旧会话。
+                    Dialog dialog = !confirmed && System.nanoTime() < confirmationDeadline
+                            ? findDialog(candidate) : null;
+                    if (dialog != null) {
                         if (!confirmed) {
-                            // 「继续沟通」确认框 = 该 BOSS 此前已沟通过。
-                            // 必须在这里就判 allowRepeat：这是"已沟通过"唯一可靠的证据，
-                            // 详情页按钮文案并不反映这个状态（见 detectedAlreadyChat 的说明）。
-                            // 不允许重复沟通时立刻放弃本岗位，绝不点这个按钮 ——
-                            // 点下去就是对已沟通过的 HR 重新发起沟通，会计入当日额度、并抬高风控特征。
-                            detectedAlreadyChat = true;
-                            if (!allowRepeat) {
-                                log.info("命中「继续沟通」确认框，该 BOSS 此前已沟通过；"
-                                        + "重复沟通开关为关闭，跳过本岗位（不会点击确认）");
-                                return null;
+                            log.info("[弹窗] 命中 | 类型={} | 标题=「{}」| 距点击 {}ms | 页面={} | 含成功通知={} | {} | 正文=「{}」",
+                                    dialog.kind(), dialog.title(), msSince(clickAtNanos),
+                                    candidate == origin ? "详情页" : "新窗口",
+                                    dialog.text().contains(SUCCESS_NOTIFY_MARK),
+                                    jobContext, shorten(dialog.text(), 260));
+
+                            if (dialog.kind() == DialogKind.SUCCESS_NOTIFY) {
+                                // ===== 2026-12-06 核心修复（P0-1）=====
+                                // 「已向BOSS发送消息」= 本次投递成功通知。
+                                // 绝不置"已沟通"，按已发出处理。
+                                outcome = Outcome.SENT;
+                                evidence = "成功通知：「" + dialog.title() + "」";
+                                confirmed = true;
+                                confirmationPage = candidate;
+                                confirmationUrl = candidate.url();
+                                long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
+                                if (clickQuietly(dialog.button(), remainingMs)) {
+                                    log.info("识别为投递成功通知，已点击【继续沟通】进入聊天页（本次已发出） | {}", jobContext);
+                                } else {
+                                    // 点不动也不影响记账：消息在点击「立即沟通」那一刻就发出去了
+                                    log.info("识别为投递成功通知，但【继续沟通】未点动；消息已发出，按已发出记账 | {}", jobContext);
+                                }
+                                continue;
                             }
+
+                            if (dialog.kind() == DialogKind.ALREADY_CHAT) {
+                                outcome = Outcome.ALREADY_CHAT;
+                                evidence = "确认框：「" + dialog.title() + "」";
+                                if (!allowRepeat) {
+                                    log.info("命中已沟通确认框（标题「{}」），重复沟通开关为关闭，跳过本岗位（不会点击确认） | {}",
+                                            dialog.title(), jobContext);
+                                    return new OpenResult(null, Outcome.ALREADY_CHAT, evidence);
+                                }
+                                confirmed = true;
+                                confirmationPage = candidate;
+                                confirmationUrl = candidate.url();
+                                long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
+                                if (!clickQuietly(dialog.button(), remainingMs)) {
+                                    log.warn("弹框确认未在1秒检测窗口内完成，跳过当前岗位 | {}", jobContext);
+                                    return new OpenResult(null, Outcome.ALREADY_CHAT, evidence);
+                                }
+                                log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转 | {}", jobContext);
+                                continue;
+                            }
+
+                            // UNKNOWN：标题既不是成功通知也不是已沟通 ——
+                            // 默认按"已发出但未确认"记账（两种误判中，把成功当已沟通的代价最大），
+                            // 且不点击（点错可能变成重复沟通）。
+                            outcome = Outcome.SENT_UNCONFIRMED;
+                            evidence = "未识别弹窗：「" + dialog.title() + "」";
+                            confirmed = true;
                             confirmationPage = candidate;
                             confirmationUrl = candidate.url();
-                            // 每次只点击一次；弹框仍在或跳转未完成时继续等待，不能发送。
-                            confirmed = true;
-                            long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
-                            if (remainingMs <= 0) continue;
-                            try {
-                                confirmation.click(new Locator.ClickOptions().setTimeout(remainingMs));
-                            } catch (PlaywrightException clickError) {
-                                log.warn("弹框确认未在1秒检测窗口内完成，跳过当前岗位");
-                                return null;
-                            }
-                            log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转");
+                            log.warn("命中未识别弹窗，按【已发出但未确认】记账，不判为已沟通、不点击确认 | {} | 正文=「{}」",
+                                    jobContext, shorten(dialog.text(), 260));
+                            continue;
                         }
                         continue;
                     }
@@ -157,7 +289,10 @@ final class BossChatNavigator implements AutoCloseable {
                     // 每轮新建定位器，避免导航后继续使用旧 frame 的输入框。
                     Locator input = candidate.locator(INPUT).first();
                     if (input.isVisible() && input.isEditable(new Locator.IsEditableOptions().setTimeout(500))) {
-                        return new Chat(candidate, input, repeat);
+                        log.debug("[采样] 进入聊天页 | 页面={} | 距点击 {}ms | popups={}",
+                                candidate == origin ? "详情页" : "新窗口", msSince(clickAtNanos), popups.size());
+                        return new OpenResult(new Chat(candidate, input, repeat),
+                                Outcome.SENT, evidence + " ; 已进入聊天页");
                     }
                 } catch (PlaywrightException navigationError) {
                     log.debug("聊天页正在切换，继续等待：{}", navigationError.getMessage());
@@ -167,8 +302,8 @@ final class BossChatNavigator implements AutoCloseable {
             if (pump == null) {
                 // 所有窗口都没了：原本会一直 waitForTimeout 到总超时（20 秒），
                 // 每个岗位白等一轮，几十个岗位就是十几分钟。
-                log.warn("聊天页所有窗口都已关闭，放弃本岗位（不再空等超时）");
-                return null;
+                log.warn("聊天页所有窗口都已关闭，放弃本岗位（不再空等超时） | {}", jobContext);
+                return new OpenResult(null, outcome, evidence + " ; 窗口全部关闭");
             }
             try {
                 pump.waitForTimeout(100);
@@ -192,20 +327,33 @@ final class BossChatNavigator implements AutoCloseable {
             }
             long retryDeadline = System.nanoTime() + 5_000_000_000L;
             while (System.nanoTime() < retryDeadline) {
-                if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
-                // 重试窗口里同样要判「继续沟通」确认框：确认框可能晚于 1 秒窗口才出现，
-                // 漏判就会走进"没进聊天页 → 当作配额/未知失败"，原因是错的；
-                // 若此时被点下去，更是直接重犯"重复沟通"。
+                if (stop != null && Boolean.TRUE.equals(stop.get())) {
+                    return new OpenResult(null, outcome, evidence + " ; 收到停止指令");
+                }
+                // 重试窗口里同样要判弹窗：它可能晚于 1 秒窗口才出现。
+                // 注意这里不能再无条件置"已沟通"——必须走同一套标题分流。
                 for (Page candidate : new ArrayList<>(popups)) {
                     if (candidate.isClosed()) continue;
                     try {
-                        Locator confirmation = findConfirmation(candidate);
-                        if (confirmation != null) {
-                            detectedAlreadyChat = true;
-                            if (!allowRepeat) {
-                                log.info("重试窗口内命中「继续沟通」确认框，该 BOSS 此前已沟通过；"
-                                        + "重复沟通开关为关闭，跳过本岗位（不会点击确认）");
-                                return null;
+                        Dialog dialog = findDialog(candidate);
+                        if (dialog != null) {
+                            if (dialog.kind() == DialogKind.SUCCESS_NOTIFY) {
+                                outcome = Outcome.SENT;
+                                evidence = "成功通知（重试窗口）：「" + dialog.title() + "」";
+                                clickQuietly(dialog.button(), 3_000);
+                            } else if (dialog.kind() == DialogKind.ALREADY_CHAT) {
+                                outcome = Outcome.ALREADY_CHAT;
+                                evidence = "确认框（重试窗口）：「" + dialog.title() + "」";
+                                if (!allowRepeat) {
+                                    log.info("重试窗口内命中已沟通确认框，重复沟通开关为关闭，跳过本岗位（不会点击确认） | {}",
+                                            jobContext);
+                                    return new OpenResult(null, Outcome.ALREADY_CHAT, evidence);
+                                }
+                            } else {
+                                outcome = Outcome.SENT_UNCONFIRMED;
+                                evidence = "未识别弹窗（重试窗口）：「" + dialog.title() + "」";
+                                log.warn("重试窗口命中未识别弹窗，按【已发出但未确认】记账 | {} | 正文=「{}」",
+                                        jobContext, shorten(dialog.text(), 260));
                             }
                         }
                     } catch (PlaywrightException ignored) {}
@@ -216,21 +364,202 @@ final class BossChatNavigator implements AutoCloseable {
                         if (dismissQuotaHint(candidate)) continue;
                         Locator input = candidate.locator(INPUT).first();
                         if (input.isVisible() && input.isEditable(new Locator.IsEditableOptions().setTimeout(500))) {
-                            log.info("提示框点掉后重新进入聊天页成功");
-                            return new Chat(candidate, input, repeat);
+                            log.debug("[采样] 重试窗口进入聊天页 | 距点击 {}ms | popups={}",
+                                    msSince(clickAtNanos), popups.size());
+                            log.info("提示框点掉后重新进入聊天页成功 | {}", jobContext);
+                            return new OpenResult(new Chat(candidate, input, repeat),
+                                    Outcome.SENT, evidence + " ; 重试进入聊天页");
                         }
                     } catch (PlaywrightException ignored) {}
                 }
                 // 重试窗口里 detail 页（origin）也要扫，弹窗就在这一页上
                 if (!origin.isClosed() && dismissQuotaHint(origin)) {
-                    log.info("重试窗口内点掉详情页上的提示框");
+                    log.info("重试窗口内点掉详情页上的提示框 | {}", jobContext);
                     continue;
                 }
                 try { origin.waitForTimeout(100); } catch (PlaywrightException ignored) {}
             }
         }
-        log.warn("等待聊天页超时，未发送消息；请检查是否存在未识别的弹框");
+        if (outcome.sent()) {
+            log.warn("[沟通] 未进入聊天页，但点击已生效，按【{}】记账 | {} | 证据：{}",
+                    outcome, jobContext, evidence);
+        } else {
+            log.warn("[沟通] 等待聊天页超时且无发出证据 | {} | 结果={} | popups={} | 详情页存活={}",
+                    jobContext, outcome, popups.size(), !origin.isClosed());
+        }
+        return new OpenResult(null, outcome, evidence + " ; 未进入聊天页");
+    }
+
+    // ---- 2026-12-06 采样辅助：全部只读，不参与任何判定 ----
+
+    private long msSince(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000L;
+    }
+
+    private String shortUrl(String url) {
+        if (url == null) return "null";
+        return url.length() > 130 ? url.substring(0, 130) + "…" : url;
+    }
+
+    private String shorten(String text, int max) {
+        if (text == null) return "null";
+        String one = text.replaceAll("\\s+", " ").trim();
+        return one.length() > max ? one.substring(0, max) + "…" : one;
+    }
+
+    private boolean clickQuietly(Locator locator, long timeoutMs) {
+        if (locator == null) return false;
+        try {
+            long budget = Math.max(300L, Math.min(timeoutMs > 0 ? timeoutMs : 3_000L, 3_000L));
+            locator.click(new Locator.ClickOptions().setTimeout(budget));
+            return true;
+        } catch (PlaywrightException e) {
+            log.debug("点击弹窗按钮失败（忽略）：{}", e.getMessage());
+            return false;
+        }
+    }
+
+    private String popupUrls() {
+        if (popups.isEmpty()) return "无";
+        StringBuilder sb = new StringBuilder();
+        for (Page popup : popups) {
+            try {
+                sb.append(popup.isClosed() ? "[已关闭]" : shortUrl(popup.url())).append(" ; ");
+            } catch (PlaywrightException e) {
+                sb.append("[读取失败] ; ");
+            }
+        }
+        return sb.toString();
+    }
+
+    private String sampleButtonState(Locator button) {
+        try {
+            Object state = button.evaluate("""
+                    (el) => {
+                      const text = ((el.innerText || el.textContent || '').replace(/\\s+/g, ' ')).trim();
+                      const href = el.getAttribute('href') || '';
+                      return '文案「' + text + '」 class=' + String(el.className || '')
+                             + (href ? ' href=' + href : '');
+                    }
+                    """);
+            return String.valueOf(state);
+        } catch (PlaywrightException e) {
+            return "读取按钮失败(" + e.getMessage() + ")";
+        }
+    }
+
+    /**
+     * 定位并分类沟通弹窗。
+     *
+     * <p>两条路径：</p>
+     * <ol>
+     *   <li>真实 DOM 的容器（{@link #DIALOG_CONTAINER}）—— 采样已确认；</li>
+     *   <li>旧兜底（「留在此页」+ 最近共同祖先）：容器类名再换时还能抓到。</li>
+     * </ol>
+     * <p>拿到容器后必须<b>按正文分类</b>，不能只看按钮文案 —— 两类弹窗的按钮都叫「继续沟通」。</p>
+     */
+    private Dialog findDialog(Page page) {
+        Dialog dialog = findDialogByContainer(page);
+        if (dialog != null) return dialog;
+        return findDialogByStayFallback(page);
+    }
+
+    private Dialog findDialogByContainer(Page page) {
+        Locator containers = page.locator(DIALOG_CONTAINER);
+        int count;
+        try {
+            count = containers.count();
+        } catch (PlaywrightException e) {
+            return null;
+        }
+        for (int i = 0; i < count; i++) {
+            Locator container = containers.nth(i);
+            try {
+                if (!container.isVisible()) continue;
+                String text = safeInnerText(container);
+                if (text.isEmpty()) continue;
+                Locator sure = container.locator(DIALOG_SURE_BTN).first();
+                if (!exists(sure)) continue;
+                if (!"继续沟通".equals(safeText(sure))) continue;
+                return new Dialog(sure, classify(text), titleOf(container, text), text);
+            } catch (PlaywrightException ignored) {
+            }
+        }
         return null;
+    }
+
+    private Dialog findDialogByStayFallback(Page page) {
+        try {
+            Locator stays = page.locator(STAY);
+            int count = stays.count();
+            for (int i = 0; i < count; i++) {
+                Locator container = stays.nth(i).locator(CONFIRM_CONTAINER);
+                Locator confirm = container
+                        .locator("xpath=.//*[normalize-space(.)='继续沟通'][not(.//*[normalize-space(.)='继续沟通'])]")
+                        .first();
+                if (!exists(confirm) || !confirm.isVisible()) continue;
+                String text = safeInnerText(container);
+                if (text.isEmpty()) continue;
+                return new Dialog(confirm, classify(text), titleOf(container, text), text);
+            }
+        } catch (PlaywrightException ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 按正文分类。顺序很重要：成功通知优先 ——
+     * 它是最明确、最高频的信号，且正文里不会出现"已沟通过"字眼。
+     */
+    private DialogKind classify(String text) {
+        if (text == null || text.isEmpty()) return DialogKind.UNKNOWN;
+        if (text.contains(SUCCESS_NOTIFY_MARK)) return DialogKind.SUCCESS_NOTIFY;
+        for (String mark : ALREADY_CHAT_MARKS) {
+            if (text.contains(mark)) return DialogKind.ALREADY_CHAT;
+        }
+        return DialogKind.UNKNOWN;
+    }
+
+    /** 取标题节点文本；取不到就退化成正文首行（成功通知的标题就是首行）。 */
+    private String titleOf(Locator container, String fallbackText) {
+        try {
+            Locator title = container.locator(DIALOG_TITLE).first();
+            if (exists(title)) {
+                String t = safeText(title);
+                if (!t.isEmpty()) return shorten(t, 60);
+            }
+        } catch (PlaywrightException ignored) {
+        }
+        String one = fallbackText.replaceAll("\\s+", " ").trim();
+        int cut = one.indexOf(' ');
+        String head = cut > 0 ? one.substring(0, cut) : one;
+        return shorten(head, 60);
+    }
+
+    private boolean exists(Locator locator) {
+        try {
+            return locator.count() > 0;
+        } catch (PlaywrightException e) {
+            return false;
+        }
+    }
+
+    private String safeText(Locator locator) {
+        try {
+            String text = locator.textContent();
+            return text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        } catch (PlaywrightException e) {
+            return "";
+        }
+    }
+
+    private String safeInnerText(Locator locator) {
+        try {
+            String text = locator.innerText(new Locator.InnerTextOptions().setTimeout(800));
+            return text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        } catch (PlaywrightException e) {
+            return "";
+        }
     }
 
     /**
@@ -240,23 +569,11 @@ final class BossChatNavigator implements AutoCloseable {
      * 文案含「今天」「沟通」但<b>不含</b>「上限/已满/用完」，所以
      * {@code checkDailyLimit} 正确地判定它「不是配额耗尽」——还剩 30 次说明还能投。
      * 但它是个全页遮罩：不点掉，聊天输入框永远不可见，
-     * {@link #open} 只会干等 20 秒然后打「等待聊天页超时」，一个岗位白丢。</p>
+     * {@link #open} 只会干等然后打「等待聊天页超时」，一个岗位白丢。</p>
      *
-     * <p><b>不能按"点掉一切可见弹框"来写：</b>「继续沟通」确认框也带按钮，
-     * 无差别点击会把确认框当成提示框点掉，反而进不去聊天页。
+     * <p><b>不能按"点掉一切可见弹框"来写：</b>沟通弹窗也带按钮，
+     * 无差别点击会把成功通知/确认框点掉，反而进不去聊天页。
      * 所以只在正文命中 {@link #QUOTA_HINT_MARK} 时才动手，且只点文字确实是「好」的按钮。</p>
-     *
-     * <p><b>2026-11-29 重写实现方式（原来的版本点不掉）：</b>旧版本用
-     * {@code page.locator("button, a")} 取前 40 个元素，逐个读 textContent 比对「好」。
-     * 实测这个提示框<b>一次都没点掉过</b>（日志里「已点掉」出现 0 次），
-     * 而连续 3 个岗位各空等 20 秒超时。两个原因：
-     * <ul>
-     *   <li>Boss 弹窗按钮常常是 {@code div/span}，压根不在 {@code button, a} 里；</li>
-     *   <li>即使算 {@code a}，详情页按钮几十个，「好」很容易排到 40 个之外。</li>
-     * </ul>
-     * 而且失败是<b>静默</b>的（只在命中时打日志），所以一直查不出原因。
-     * 现在改成在页面内一次性定位并 click：不受标签类型和数量上限限制，
-     * 命中不到「好」按钮时打 warn + 弹窗结构，下次能直接定位。</p>
      *
      * @return true 表示本次点掉了一个提示框（调用方应继续下一轮循环）
      */
@@ -297,13 +614,14 @@ final class BossChatNavigator implements AutoCloseable {
                     """, QUOTA_HINT_MARK);
             String outcome = result == null ? "no-result" : String.valueOf(result);
             if (outcome.startsWith("clicked")) {
-                log.info("已点掉「剩余沟通机会」提示框（来源 {}），继续进入聊天页",
-                        outcome.length() > 8 ? outcome.substring(8) : "?");
+                log.info("已点掉「剩余沟通机会」提示框（来源 {}），继续进入聊天页 | {}",
+                        outcome.length() > 8 ? outcome.substring(8) : "?", jobContext);
                 return true;
             }
             // 文案命中但没有「好」按钮：旧实现这里是静默 false，也正是查不出原因的地方。
             if (outcome.startsWith("no-btn")) {
-                log.warn("命中「次沟通机会」提示但找不到可点的「好」按钮（{}），弹窗结构见下", outcome);
+                log.warn("命中「次沟通机会」提示但找不到可点的「好」按钮（{}），弹窗结构见下 | {}",
+                        outcome, jobContext);
                 try {
                     String html = String.valueOf(page.evaluate("""
                             () => {
@@ -319,19 +637,6 @@ final class BossChatNavigator implements AutoCloseable {
             log.debug("点掉提示框失败：{}", e.getMessage());
             return false;
         }
-    }
-
-    private Locator findConfirmation(Page page) {
-        Locator greetConfirm = page.locator(GREET_CONFIRM);
-        if (greetConfirm.count() == 1 && greetConfirm.isVisible()
-                && "继续沟通".equals(greetConfirm.textContent().trim())) return greetConfirm;
-        Locator stays = page.locator(STAY);
-        for (int i = 0; i < stays.count(); i++) {
-            Locator container = stays.nth(i).locator(CONFIRM_CONTAINER);
-            Locator confirm = container.getByText("继续沟通", new Locator.GetByTextOptions().setExact(true));
-            if (confirm.count() == 1 && confirm.isVisible()) return confirm;
-        }
-        return null;
     }
 
     @Override

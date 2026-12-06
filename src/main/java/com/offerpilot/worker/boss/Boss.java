@@ -115,6 +115,25 @@ public class Boss {
      */
     private volatile int deliveredThisRun = 0;
     /**
+     * 最近一小时内的记账时间戳（2026-12-06 P1-2 小时级节流）。
+     * <p>日额度 150 已贴官方上限，但"几小时内连续投满"本身就是异常画像：
+     * 真人不会从早到晚匀速刷。这里按滑动窗口限速，超了就停一轮。</p>
+     */
+    private final java.util.Deque<Long> deliveryTimestamps = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    /**
+     * 站点「今天已与 M 位BOSS沟通，还剩 N 次沟通机会」的校准节流计数。
+     * <p>12-04 的账实差距（手机 110+ / 库里 12）说明只靠本地计数不可信，
+     * 需要定期用站点的权威数字对一次账（P1-1）。</p>
+     */
+    private int quotaProbeTick = 0;
+    /**
+     * 站点权威数字与库内计数偏差过大时置位（2026-12-06 P1-1）。
+     * <p>记账修好后一般不会触发；一旦触发就说明仍有漏记路径，
+     * 继续投只会让账越差越多、把日额度安全网继续废掉，所以直接停本轮。</p>
+     */
+    private volatile boolean quotaDriftDetected = false;
+
+    /**
      * 站点提示"今日沟通/投递已达上限"时置位，让任务主动退出。
      * <p>这类配额上限当天不会恢复，继续跑只会全是无效请求、界面上还像卡死；
      * 这是<b>唯一</b>允许任务自行结束的场景（其余情况一律不中断）。</p>
@@ -355,6 +374,8 @@ public class Boss {
         riskGuard.setStopChecker(() -> shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()));
         // 调整 boss_data 表结构：将 encrypt_id、encrypt_user_id 前置
         try { bossService.ensureBossDataColumnOrder(); } catch (Throwable ignore) {}
+        // 2026-12-06：建索引（此前这张表一个索引都没有，见 ensureBossDataIndexes 说明）
+        try { bossService.ensureBossDataIndexes(); } catch (Throwable ignore) {}
         // 从数据库加载黑名单
         this.blackCompanies = bossService.getBlackCompanies();
         this.blackRecruiters = bossService.getBlackRecruiters();
@@ -1103,6 +1124,11 @@ public class Boss {
                     waitForSliderVerify(page);
                     if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                         progressCallback.accept("用户取消投递", i, count);
+                        return;
+                    }
+                    // 2026-12-06 P1-3：人工过验证等待超时 → 硬停本轮，不重新加载列表继续撞。
+                    if (riskControlAbort) {
+                        progressCallback.accept("Boss滑块验证等待超时，本轮已停止", i, count);
                         return;
                     }
                     // 验证通过后当前页面已不是岗位列表，重新进入列表页再接着投剩余的岗位
@@ -1898,11 +1924,23 @@ public class Boss {
             return false;
         }
         String detailUrl = "https://www.zhipin.com" + href;
+        // 岗位身份，供本方法内所有日志与弹窗判定共用。
+        // 2026-12-06：12-04 那 91 条日志只有一句状态描述、没有公司/岗位/ID，
+        // 事后完全无法定位是哪条岗位 —— 这个上下文必须每条日志都带。
+        String jobContext = "公司：" + job.getCompanyName()
+                + " | 岗位：" + job.getJobName()
+                + " | encryptId：" + job.getEncryptId();
         // 2. 在新窗口打开详情页
         Page detailPage = page.context().newPage();
-        try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+        try (BossChatNavigator navigator = new BossChatNavigator(detailPage, jobContext)) {
             detailPage.navigate(detailUrl);
-            PlaywrightUtil.sleep(1);
+            // 2026-12-06：详情页停留从固定 1 秒改为 3-8 秒随机。
+            // 原来 navigate 完 1 秒就点按钮，"打开详情→立即点击"的阅读时长恒为 0，
+            // 本身就是脚本特征；同时 1 秒常常读到按钮的旧文案（2026-12-06 采样：
+            // 打开后 51-68ms 读到「立即沟通」，之后是否翻转成「继续沟通」来不及观察）。
+            dwellOnDetailPage();
+            // 2026-12-06 采样基准：后面所有耗时都以"详情页打开"为起点。
+            long detailOpenedAt = System.currentTimeMillis();
 
             // 详情页打开后先看有没有配额提示：Boss 达到当日沟通上限时，
             // 会在详情页/沟通入口处弹"今日沟通次数已达上限"之类的提示，
@@ -1911,49 +1949,85 @@ public class Boss {
                 try { detailPage.close(); } catch (Exception ignore) {}
                 return false;
             }
+            // 2026-12-06 P1-1：每 10 个岗位用站点的「今日已与 M 位BOSS沟通」
+            // 与库内计数对一次账，偏差过大就停下（不再让日额度安全网形同虚设）。
+            probeQuotaBaseline(detailPage);
 
             // 3. 根据开关选择是否允许对已沟通过的Boss再次发送消息
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
             boolean foundChatBtn = false;
             boolean repeatChat = false;
             String repeatMessage = null;
-            for (int i = 0; i < 5; i++) {
+            // 按钮文案稳定判定用（见下方轮询说明）
+            String previousButtonText = null;
+            String stableButtonText = null;
+            for (int i = 0; i < 8; i++) {
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     log.info("停止指令已触发，结束查找聊天按钮 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                     try { detailPage.close(); } catch (Exception ignore) {}
                     return false;
                 }
+                String buttonText = null;
                 if (chatBtn.count() > 0) {
-                    String buttonText = chatBtn.first().textContent();
-                    if (buttonText != null && buttonText.contains("继续沟通")
-                            && !Boolean.TRUE.equals(config.getAllowRepeatChat())) {
-                        log.info("已关闭重复沟通，跳过已沟通Boss | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
-                        // 交给调用方统计"连续已沟通"，用于提前结束已经投完的关键词
-                        lastSkipWasAlreadyChat = true;
-                        try { detailPage.close(); } catch (Exception ignore) {}
-                        return false;
-                    }
-                    // 「已沟通过 / 已沟通 / 继续沟通（开关已关）」这类文案都表示沟通过，
-                    // 一并按"已沟通"跳过。原来只认"继续沟通"三个字，其它写法会漏进
-                    // foundChatBtn=false 的路径，最后被当成"未找到沟通按钮 → 疑似日上限"，
-                    // 既误报配额、又不计入连续已沟通（关键词永远判定不了"已投完"）。
-                    if (buttonText != null && (buttonText.contains("已沟通过")
-                            || buttonText.contains("已沟通")
-                            || buttonText.contains("已投递"))) {
-                        log.info("详情页按钮显示【{}】，该 BOSS 此前已沟通过，跳过 | 公司：{} | 岗位：{}",
-                                buttonText.trim(), job.getCompanyName(), job.getJobName());
-                        lastSkipWasAlreadyChat = true;
-                        try { detailPage.close(); } catch (Exception ignore) {}
-                        return false;
-                    }
-                    if (buttonText != null && (buttonText.contains("立即沟通")
-                            || (buttonText.contains("继续沟通") && Boolean.TRUE.equals(config.getAllowRepeatChat())))) {
-                        foundChatBtn = true;
-                        repeatChat = buttonText.contains("继续沟通");
-                        break;
-                    }
+                    buttonText = chatBtn.first().textContent();
+                    // 2026-12-06 采样：记录每次轮询读到的原始文案，用来确认按钮是否
+                    // 先渲染「立即沟通」、加载完才翻转成「继续沟通」。只读，不影响分支。
+                    log.debug("[采样] 按钮轮询 #{} | 距打开详情页 {}ms | {}",
+                            i + 1, System.currentTimeMillis() - detailOpenedAt,
+                            sampleButtonState(chatBtn.first()));
+                }
+                // ===== 2026-12-06 P0-3：文案要"连续两次读到同一个值"才算稳定 =====
+                // 2026-12-06 采样实测：详情页打开后 51-68ms 读到的是「立即沟通」，
+                // 而页面完全加载后，已沟通过的岗位显示的是「继续沟通」。
+                // 旧实现"首次读到就 break"，于是在拿到旧文案的那一刻就把已沟通岗位
+                // 当成未沟通去点了 —— 既产生无效点击，也让"按钮文案"这条判据看起来像失效。
+                String normalized = buttonText == null ? null : buttonText.replaceAll("\\s+", "");
+                boolean stable = normalized != null && normalized.equals(previousButtonText);
+                previousButtonText = normalized;
+                if (stable) {
+                    stableButtonText = normalized;
+                    break;
                 }
                 PlaywrightUtil.sleep(1);
+            }
+            // 兜底：8 次轮询都没读到连续两次相同（页面一直在变），用最后读到的值判定，
+            // 但只用来"跳过"，绝不用来"点击"——避免拿未确定的文案去投递。
+            if (stableButtonText == null) {
+                if (previousButtonText != null
+                        && (previousButtonText.contains("继续沟通")
+                            || previousButtonText.contains("已沟通过")
+                            || previousButtonText.contains("已沟通")
+                            || previousButtonText.contains("已投递"))) {
+                    stableButtonText = previousButtonText;
+                }
+            }
+            if (stableButtonText != null) {
+                if (stableButtonText.contains("继续沟通")
+                        && !Boolean.TRUE.equals(config.getAllowRepeatChat())) {
+                    log.info("已关闭重复沟通，跳过已沟通Boss | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
+                    // 交给调用方统计"连续已沟通"，用于提前结束已经投完的关键词
+                    lastSkipWasAlreadyChat = true;
+                    try { detailPage.close(); } catch (Exception ignore) {}
+                    return false;
+                }
+                // 「已沟通过 / 已沟通 / 继续沟通（开关已关）」这类文案都表示沟通过，
+                // 一并按"已沟通"跳过。原来只认"继续沟通"三个字，其它写法会漏进
+                // foundChatBtn=false 的路径，最后被当成"未找到沟通按钮 → 疑似日上限"，
+                // 既误报配额、又不计入连续已沟通（关键词永远判定不了"已投完"）。
+                if (stableButtonText.contains("已沟通过")
+                        || stableButtonText.contains("已沟通")
+                        || stableButtonText.contains("已投递")) {
+                    log.info("详情页按钮显示【{}】，该 BOSS 此前已沟通过，跳过 | 公司：{} | 岗位：{}",
+                            stableButtonText, job.getCompanyName(), job.getJobName());
+                    lastSkipWasAlreadyChat = true;
+                    try { detailPage.close(); } catch (Exception ignore) {}
+                    return false;
+                }
+                if (stableButtonText.contains("立即沟通")
+                        || (stableButtonText.contains("继续沟通") && Boolean.TRUE.equals(config.getAllowRepeatChat()))) {
+                    foundChatBtn = true;
+                    repeatChat = stableButtonText.contains("继续沟通");
+                }
             }
             if (!foundChatBtn) {
                 // 沟通按钮消失常常就是"今日已达上限"的表现：Boss 会把按钮换成
@@ -1980,27 +2054,47 @@ public class Boss {
                     log.info("重复沟通文案未配置，该岗位只建立沟通、不发送消息：{}", job.getJobName());
                 }
             }
-            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
+            log.info("[沟通] 即将点击 | {} | 距打开详情页 {}ms | repeatChat={} | allowRepeat={} | url={}",
+                    jobContext, System.currentTimeMillis() - detailOpenedAt, repeatChat,
+                    Boolean.TRUE.equals(config.getAllowRepeatChat()), detailUrl);
+            BossChatNavigator.OpenResult openResult = navigator.open(chatBtn.first(), repeatChat,
                     Boolean.TRUE.equals(config.getAllowRepeatChat()), shouldStopCallback, 20_000);
+            BossChatNavigator.Chat chat = openResult.chat();
             if (chat == null) {
-                // 确认框命中 = 这个 BOSS 此前已沟通过，且重复沟通开关是关的。
-                // 这不是故障，是本该跳过的岗位；置上标记让上层走"连续已沟通"计数，
-                // 否则这类岗位会被当成普通失败，关键词永远不会判定"已投完"。
-                if (navigator.isDetectedAlreadyChat()) {
+                // 明确"此前已沟通过"：这不是故障，是本该跳过的岗位。
+                // 置上标记让上层走"连续已沟通"计数，否则这类岗位会被当成普通失败，
+                // 关键词永远不会判定"已投完"。这条路径不记账（本次没发出）。
+                if (openResult.alreadyChat()) {
                     lastSkipWasAlreadyChat = true;
+                    log.info("该 BOSS 此前已沟通过，跳过本岗位 | {} | 证据：{}", jobContext, openResult.evidence());
+                    try { detailPage.close(); } catch (Exception ignore) {}
                     return false;
                 }
-                // 点击「立即沟通」后没能进入聊天页，看是不是配额满了（Boss 会在这一步
-                // 直接拦掉并弹提示），是的话标记后由上层结束整轮任务
-                if (!checkDailyLimit(detailPage)) {
-                    checkDailyLimit(page);
+                // ===== 2026-12-06 P0-2：点击即记账 =====
+                // 投递不可逆。只要点击已生效，消息就已经发出去了；"没等到聊天页"只说明
+                // 我们没法继续发自定义文案，不代表"没投出去"。12-04 的 91 次就是在这里
+                // 被整段丢弃的（手机 110+、库里 12）。
+                if (openResult.sent()) {
+                    // 唯一需要反悔的情况：没进聊天页、且页面提示今日已达上限——
+                    // 那说明点「立即沟通」被站点拦下了，本次实际没发出，不能记假账。
+                    if (openResult.unconfirmed()
+                            && (checkDailyLimit(detailPage) || hasDailyLimitSignal(detailPage))) {
+                        log.warn("未进入聊天页且提示今日已达上限，判定本次未发出、不记账 | {}", jobContext);
+                        try { detailPage.close(); } catch (Exception ignore) {}
+                        return false;
+                    }
+                    boolean recorded = recordDelivery(job, detailUrl, repeatChat, "点击已生效");
+                    log.warn("已点击沟通入口但未进入聊天页，按投递成功记账（不再丢弃）"
+                                    + " | {} | 结果={} | 记账={} | 证据：{}",
+                            jobContext, openResult.outcome(), recorded, openResult.evidence());
+                    try { detailPage.close(); } catch (Exception ignore) {}
+                    return recorded;
                 }
-                // 这是唯一"按钮已点、会话可能已建立、但我们什么都没记"的路径：
-                // Boss 侧「沟通过」+1、库里 +0。以前只有 BossChatNavigator 里一句
-                // 不含岗位信息的超时日志，事后无法定位是哪一条。这里补上岗位标识。
-                log.warn("已点击沟通入口但未进入聊天页，本条不计入投递（Boss 侧可能已产生会话）"
-                                + " | 公司：{} | 岗位：{} | encryptId：{}",
-                        job.getCompanyName(), job.getJobName(), job.getEncryptId());
+                // 未执行点击（停止指令等）
+                log.info("未执行点击，跳过本岗位 | {} | 结果={} | 证据：{}",
+                        jobContext, openResult.outcome(), openResult.evidence());
+                checkDailyLimit(detailPage);
+                try { detailPage.close(); } catch (Exception ignore) {}
                 return false;
             }
             detailPage = chat.page();
@@ -2097,46 +2191,9 @@ public class Boss {
 
             // 10. 更新数据库投递状态 & 成功投递加入结果
             if (sendSuccess) {
-                // 从详情链接提取 encrypt_id，并映射到 encrypt_user_id
-                String encryptId = extractEncryptId(detailUrl);
-                // 详情页 URL 提取失败时退到列表阶段拿到的 encryptId（detail.json 里的同一个值）。
-                // 以前这里只要 URL 解析不出来就直接放弃落库，等于白投一次。
-                if (encryptId == null || encryptId.isBlank()) {
-                    encryptId = job.getEncryptId();
-                }
-                String encryptUserId = encryptId != null ? encryptIdToUserId.get(encryptId) : null;
-                // encryptUserId 缺失也要继续：updateDeliveryStatus 可以只按 encrypt_id 更新，
-                // 只是无法定位到具体 HR 行 —— 统计口径优先，别因为缺一个字段整条丢掉。
-                if (encryptId != null) {
-                    try {
-                        // 重复沟通必须和首次沟通分成两种状态：
-                        // dailyQuotaReached() 只认 "已投递"，若重复沟通也写这个值，
-                        // 一天里对被重复骚扰的 HR 也会把 150 的额度吃掉
-                        // （11-30 实测：119 次沟通全部是重复沟通，额度被整段吃空，
-                        //  真正的新岗位反而投不出去）。
-                        String targetStatus = repeatChat ? DELIVERY_STATUS_REPEAT : DELIVERY_STATUS_DELIVERED;
-                        int affected = bossService.updateDeliveryStatus(encryptId, encryptUserId, targetStatus);
-                        log.info("{} | 公司：{} | 岗位：{} | encryptId：{} | encryptUserId：{}",
-                                repeatChat ? "重复沟通成功（不占日额度）" : "投递成功",
-                                job.getCompanyName(), job.getJobName(), encryptId, encryptUserId);
-                        if (affected == 0) {
-                            // 招呼已经发出去了，但库里没有这条岗位（detail.json 没回写 / 接口超时）。
-                            // 以前只留一句 warn，等于这条投递从统计里永久消失；
-                            // 现在补一条最小记录，保证今日数量、累计数量和日额度都不缺行。
-                            log.warn("投递成功但库内无对应岗位记录（UPDATE 影响 0 行），改走兜底补录"
-                                            + " | 公司：{} | 岗位：{} | encryptId：{}",
-                                    job.getCompanyName(), job.getJobName(), encryptId);
-                            bossService.insertDeliveredJobIfAbsent(encryptId, encryptUserId, targetStatus,
-                                    job.getCompanyName(), job.getJobName(), job.getSalary());
-                        }
-                    } catch (Exception e) {
-                        log.warn("更新投递状态为已投递失败：{}", e.getMessage());
-                    }
-                } else {
-                    log.warn("投递已发出但拿不到岗位 ID，无法落库"
-                                    + " | 公司：{} | 岗位：{} | detailUrl：{}",
-                            job.getCompanyName(), job.getJobName(), detailUrl);
-                }
+                // 记账逻辑抽到 recordDelivery：另一条路径（点击已生效但没进聊天页）
+                // 也要记同一笔账，不能两处各写一遍（2026-12-06 P0-2）。
+                recordDelivery(job, detailUrl, repeatChat, "已进入聊天页");
                 resultList.add(job);
             } else {
                 // 若发生发送失败，也进行状态更新（不覆盖已投递/重复沟通，见 BossService）
@@ -2198,7 +2255,22 @@ public class Boss {
             java.io.File dir = new java.io.File("target");
             if (!dir.exists()) dir.mkdirs();
             java.io.File file = new java.io.File(dir, "job.txt");
+            // ===== 2026-12-06 P2：加时间戳 + 按 encryptId 当日去重 =====
+            // 原来 1115 条记录没有任何时间信息，同一岗位最多被写入 28 遍，
+            // 事后既无法把日志和记录对上，也看不出重复。
+            // 时间戳单独写一行 "# " 注释，JSON 行保持原样 —— 现有解析脚本
+            // 都是"跳过不以 { 开头的行"，读法不受影响。
+            String encryptId = extractRawJsonEncryptId(body);
+            String today = java.time.LocalDate.now().toString();
+            if (encryptId != null && !encryptId.isBlank()) {
+                if (!rawJsonWrittenKeys.add(today + "|" + encryptId)) {
+                    return; // 今天已经写过这个岗位的详情，跳过
+                }
+            }
             try (java.io.FileWriter fw = new java.io.FileWriter(file, true)) {
+                fw.write("# " + java.time.LocalDateTime.now()
+                        + " | encryptId=" + (encryptId == null ? "?" : encryptId));
+                fw.write(System.lineSeparator());
                 fw.write(body);
                 fw.write(System.lineSeparator());
                 fw.write("\n");
@@ -2206,6 +2278,85 @@ public class Boss {
         } catch (Exception e) {
             log.debug("写入 target/job.txt 失败：{}", e.getMessage());
         }
+    }
+
+    /**
+     * job.txt 当日已写过的岗位键（P2 去重用）；进程内缓存，重启后重新计数。
+     * <p>用并发集合：写入有两个来源 —— 点击卡片的主线程，以及详情响应监听线程
+     * （{@code responseBodyExecutor}），普通 HashSet 并发 add 会丢键或损坏。</p>
+     */
+    private final java.util.Set<String> rawJsonWrittenKeys =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** 从详情接口响应里取第一个 encryptId（通常是 jobInfo.encryptId）。 */
+    private String extractRawJsonEncryptId(String body) {
+        if (body == null || body.isEmpty()) return null;
+        java.util.regex.Matcher matcher = RAW_ENCRYPT_ID_PATTERN.matcher(body);
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    private static final java.util.regex.Pattern RAW_ENCRYPT_ID_PATTERN =
+            java.util.regex.Pattern.compile("\"encryptId\"\\s*:\\s*\"([^\"]+)\"");
+
+    /**
+     * 2026-12-06 P0-2：把"消息已发出"这一事实落库。
+     *
+     * <p>抽成独立方法是因为现在有<b>两条</b>路径都要记账：正常进入聊天页，
+     * 以及"点击已生效但没等到聊天页"。后者旧实现直接 {@code return false}，
+     * 正是 12-04 漏记 91 条（手机 110+、库里 12）的根因。</p>
+     *
+     * @param source 哪条路径记的账，写进日志方便事后核对
+     * @return 是否成功落库
+     */
+    private boolean recordDelivery(Job job, String detailUrl, boolean repeatChat, String source) {
+        String encryptId = extractEncryptId(detailUrl);
+        // 详情页 URL 提取失败时退到列表阶段拿到的 encryptId（detail.json 里的同一个值）。
+        if (encryptId == null || encryptId.isBlank()) {
+            encryptId = job.getEncryptId();
+        }
+        if (encryptId == null || encryptId.isBlank()) {
+            log.warn("投递已发出但拿不到岗位 ID，无法落库 | 公司：{} | 岗位：{} | detailUrl：{} | 来源：{}",
+                    job.getCompanyName(), job.getJobName(), detailUrl, source);
+            return false;
+        }
+        String encryptUserId = encryptIdToUserId.get(encryptId);
+        // 重复沟通必须和首次沟通分成两种状态：dailyQuotaReached() 只认「已投递」，
+        // 若重复沟通也写这个值，一天里对被重复骚扰的 HR 也会把 150 的额度吃掉
+        // （11-30 实测：119 次沟通全部是重复沟通，额度被整段吃空）。
+        String targetStatus = repeatChat ? DELIVERY_STATUS_REPEAT : DELIVERY_STATUS_DELIVERED;
+        try {
+            int affected = bossService.updateDeliveryStatus(encryptId, encryptUserId, targetStatus);
+            log.info("{} | 来源：{} | 公司：{} | 岗位：{} | encryptId：{} | encryptUserId：{}",
+                    repeatChat ? "重复沟通成功（不占日额度）" : "投递成功",
+                    source, job.getCompanyName(), job.getJobName(), encryptId, encryptUserId);
+            if (affected == 0) {
+                // 招呼已经发出去了，但库里没有这条岗位（detail.json 没回写 / 接口超时）。
+                // 补一条最小记录，保证今日数量、累计数量和日额度都不缺行。
+                log.warn("投递成功但库内无对应岗位记录（UPDATE 影响 0 行），改走兜底补录"
+                                + " | 公司：{} | 岗位：{} | encryptId：{}",
+                        job.getCompanyName(), job.getJobName(), encryptId);
+                bossService.insertDeliveredJobIfAbsent(encryptId, encryptUserId, targetStatus,
+                        job.getCompanyName(), job.getJobName(), job.getSalary());
+            }
+            deliveryTimestamps.add(System.currentTimeMillis());
+            return true;
+        } catch (Exception e) {
+            log.warn("更新投递状态为{}失败：{}", targetStatus, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 详情页停留：3-8 秒随机（debugger 模式 1 秒，方便调试）。
+     *
+     * <p>原来固定 {@code sleep(1)}：打开详情页 1 秒就点按钮，"阅读时长"恒为 0，
+     * 是清晰的脚本特征；而且 1 秒常常读到按钮的旧文案（2026-12-06 采样：
+     * 详情页打开 51-68ms 时读到的是「立即沟通」）。</p>
+     */
+    private void dwellOnDetailPage() {
+        int seconds = Boolean.TRUE.equals(config.getDebugger())
+                ? 1 : ThreadLocalRandom.current().nextInt(3, 9);
+        PlaywrightUtil.sleep(seconds);
     }
 
     /**
@@ -2223,6 +2374,28 @@ public class Boss {
             return detailUrl.substring(start, end);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /**
+     * 2026-12-06 采样用：只读一次按钮的文案 / class / href，不参与任何判定。
+     * <p>存在的目的只有一个——确认详情页按钮是否先渲染「立即沟通」、
+     * 等异步数据回来才翻转成「继续沟通」。旧逻辑首次读到「立即沟通」就 break，
+     * 如果翻转发生在这之后，就会把"已沟通"的岗位当成"未沟通"点下去。</p>
+     */
+    private String sampleButtonState(Locator button) {
+        try {
+            Object state = button.evaluate("""
+                    (el) => {
+                      const text = ((el.innerText || el.textContent || '').replace(/\\s+/g, ' ')).trim();
+                      const href = el.getAttribute('href') || '';
+                      return '文案「' + text + '」 class=' + String(el.className || '')
+                             + (href ? ' href=' + href : '');
+                    }
+                    """);
+            return String.valueOf(state);
+        } catch (Exception e) {
+            return "读取按钮失败(" + e.getMessage() + ")";
         }
     }
 
@@ -2566,11 +2739,35 @@ public class Boss {
      * 配合"永不超时"的等待，让任务能在人不在电脑前时也自己恢复。
      * 间隔不宜太短：过于频繁的自动尝试本身会被判为机器。</p>
      */
-    private static final long SLIDER_AUTO_RETRY_CYCLE_MS = 60_000L;
+    /**
+     * 人工过验证的最长等待（2026-12-06 P1-3）。
+     * <p>旧版是"每 60 秒自动重试一次 + 永不超时"。12-04 实测：首次自动尝试失败后，
+     * 账号在 {@code verify.html?code=36} 上挂了 40 分钟 —— 合成轨迹过不了极验，
+     * 而"滑块被机器反复拖动"本身会被记录，每 60 秒重试等于持续补证据。
+     * 现在既不做周期性重试，也不做进入时的那 1 次（{@link #AUTO_SLIDER_PASS_ENABLED}=false），
+     * 纯等人工；超过这个上限就硬停本轮。</p>
+     */
+    private static final long SLIDER_MANUAL_WAIT_MAX_MS = 15 * 60_000L;
     /** 等待期间重复提示的间隔 */
     private static final long SLIDER_VERIFY_NOTIFY_INTERVAL_MS = 20_000L;
-    /** 自动过滑块的尝试次数：单轮内试一次，失败就交还人工（周期性地再来一轮） */
+    /** 自动过滑块的尝试次数：单轮内试一次，失败就交还人工（不再周期性重试） */
     private static final int AUTO_SLIDER_ATTEMPTS = 1;
+
+    /**
+     * <b>是否允许机器去拖滑块。默认关闭，即纯人工。</b>
+     *
+     * <p>2026-12-06 定案依据：12-04 那次验证在 {@code verify.html?code=36} 上挂了
+     * 40 分钟，期间机器自动拖了 <b>29 次、28 次失败</b>（成功 0 次）。合成轨迹过不了
+     * 极验的距离/时间模型，这一点用 29 个样本已经证伪了"多试几次总能过"的假设。</p>
+     *
+     * <p>而每次拖动都会被极验记录一份设备指纹与轨迹特征 —— 也就是说，自动拖动
+     * <b>收益接近零、成本明确为正</b>：它给风控补的证据，比它可能通过的概率更有价值。
+     * 关掉之后只剩一条路径：提示用户手动过一次，几秒钟的事，且轨迹是真人。</p>
+     *
+     * <p>保留这个开关而不是删掉整段代码，是为了万一某天极验降级、真人轨迹不再必需时，
+     * 可以一键打开而不用重写。</p>
+     */
+    private static final boolean AUTO_SLIDER_PASS_ENABLED = false;
 
     /**
      * 在安全验证页上先尝试自动过一次滑块，不行再等人工。
@@ -2589,6 +2786,10 @@ public class Boss {
      * 这样自动尝试只是"多给一次机会"，不改变原有的兜底语义。
      */
     private boolean tryAutoPassSlider(Page page, String url) {
+        if (!AUTO_SLIDER_PASS_ENABLED) {
+            log.info("【滑块验证】自动拖动已禁用（避免给风控补机器轨迹），等待人工完成");
+            return false;
+        }
         for (int attempt = 1; attempt <= AUTO_SLIDER_ATTEMPTS; attempt++) {
             try {
                 if (page == null || page.isClosed()) {
@@ -2743,13 +2944,15 @@ public class Boss {
     }
 
     /**
-     * 在安全验证页上等待人工通过（自动尝试失败后的兜底）。
+     * 在安全验证页上等待人工通过。
      * <p>
-     * <b>2026-11-26 修正：不再超时终止。</b>旧实现等满 5 分钟就置
-     * {@code riskControlAbort = true} 并抛异常，外层据此结束整轮 ——
-     * 表现就是"任务跑着跑着自己变回「开始投递」"，必须手动再点一次。
-     * 现在改为：先自动试一次，不行就一直等（每 60 秒重试一次自动过），
-     * 只有用户点「停止投递」才结束。人不在电脑前就一直挂着，人回来过了验证就继续。
+     * <b>2026-12-06 最终形态：</b>撞到 verify 页后，提示用户到浏览器里手动过一次，
+     * 之后纯等待 —— <b>不再自动拖动滑块，也不再周期性重试</b>（{@link #AUTO_SLIDER_PASS_ENABLED}）。
+     * 12-04 实测 29 次自动拖动 0 成功，只会持续给账号补机器轨迹证据。
+     * <p>
+     * 等待上限 {@link #SLIDER_MANUAL_WAIT_MAX_MS}（15 分钟），超过就置
+     * {@code riskControlAbort} 硬停本轮 —— 长时间挂在验证页上本身也是一种异常信号。
+     * 用户点「停止投递」可随时结束，不计入风控失败。
      */
     private void waitForSliderVerify(Page page) {
         // 先给自动过一次的机会：过了就不用停，也不用等人
@@ -2760,7 +2963,10 @@ public class Boss {
         }
         if (entryUrl != null && isSecurityVerifyUrl(entryUrl)) {
             if (progressCallback != null) {
-                progressCallback.accept("检测到Boss安全验证，正在尝试自动通过", 0, 0);
+                progressCallback.accept(AUTO_SLIDER_PASS_ENABLED
+                        ? "检测到Boss安全验证，先尝试自动通过"
+                        : "检测到Boss安全验证，请在浏览器中手动完成（最多等 "
+                                + (SLIDER_MANUAL_WAIT_MAX_MS / 60_000L) + " 分钟）", 0, 0);
             }
             if (tryAutoPassSlider(page, entryUrl)) {
                 return;
@@ -2769,7 +2975,6 @@ public class Boss {
 
         long waitStart = System.currentTimeMillis();
         long lastNotify = 0L;
-        long lastAutoRetry = System.currentTimeMillis();
         while (true) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 log.info("等待滑块验证期间收到停止指令，结束等待");
@@ -2791,35 +2996,30 @@ public class Boss {
 
             long now = System.currentTimeMillis();
 
-            // 每 60 秒给一次自动化重试的机会，过了就立刻继续投递
-            if (now - lastAutoRetry >= SLIDER_AUTO_RETRY_CYCLE_MS) {
-                lastAutoRetry = now;
-                log.info("【滑块验证】自动重试一次（已等待 {} 秒）", (now - waitStart) / 1000);
-                try {
-                    if (tryAutoPassSlider(page, url)) {
-                        log.info("【滑块验证】自动重试通过，继续投递");
-                        return;
-                    }
-                } catch (Exception e) {
-                    log.debug("【滑块验证】自动重试异常（忽略）：{}", e.getMessage());
+            // ===== 2026-12-06 P1-3：不再周期性自动重试 =====
+            // 12-04 首次自动尝试失败后账号在 verify.html?code=36 挂了 40 分钟。
+            // 合成轨迹过不了极验，而"滑块被机器反复拖动"本身会被记录，
+            // 等于每 60 秒主动给风控补一次证据。现在只保留进入时的那 1 次尝试。
+            if (now - waitStart >= SLIDER_MANUAL_WAIT_MAX_MS) {
+                riskControlAbort = true;
+                log.warn("【滑块验证】等待人工验证已超过 {} 分钟仍未通过，硬停本轮"
+                                + "（继续挂机只会让账号在验证页上停留更久，加深风控标记）",
+                        SLIDER_MANUAL_WAIT_MAX_MS / 60_000L);
+                if (progressCallback != null) {
+                    progressCallback.accept("Boss滑块验证等待超时，本轮已停止", 0, 0);
                 }
-                try {
-                    url = page.url();
-                } catch (Exception ignored) {
-                }
-                if (url != null && !isSecurityVerifyUrl(url)) {
-                    log.info("已离开安全验证页，继续投递：{}", url);
-                    return;
-                }
+                return;
             }
 
             if (now - lastNotify >= SLIDER_VERIFY_NOTIFY_INTERVAL_MS) {
                 lastNotify = now;
                 long waited = (now - waitStart) / 1000;
-                log.warn("【滑块验证】等待人工完成验证（已等待 {} 秒，任务不会自行结束）：{}", waited, url);
+                log.warn("【滑块验证】等待人工完成验证（已等待 {} 秒，最多等 {} 分钟）：{}",
+                        waited, SLIDER_MANUAL_WAIT_MAX_MS / 60_000L, url);
                 if (progressCallback != null) {
                     progressCallback.accept("等待Boss滑块验证（已等待" + waited
-                            + "秒，任务不会中断；完成验证后自动继续，点「停止投递」才会结束）", 0, 0);
+                            + "秒，请在浏览器中手动完成，最多等待 "
+                            + (SLIDER_MANUAL_WAIT_MAX_MS / 60_000L) + " 分钟）", 0, 0);
                 }
             }
             // 等待期间也要打心跳，否则看门狗会把"人工过验证"误判成线程卡死
@@ -2853,7 +3053,114 @@ public class Boss {
         if (deliveredThisRun >= RUN_DELIVERY_QUOTA) {
             return true;
         }
+        // 2026-12-06 P1-2：新增小时级节流与静默时段。
+        // 日额度 150 已贴官方上限，但"几小时内匀速刷满"本身就是异常画像；
+        // 凌晨持续活跃更不像人。两道都只结束"本轮"，不做账号级判定。
+        if (hourlyQuotaReached()) {
+            return true;
+        }
+        if (inQuietHours()) {
+            return true;
+        }
+        if (quotaDriftDetected) {
+            return true;
+        }
         return dailyQuotaReached();
+    }
+
+    /** 站点「今天已与 M 位BOSS沟通，还剩 N 次沟通机会。」的数字提取（P1-1 校准用）。 */
+    private static final java.util.regex.Pattern SITE_QUOTA_PATTERN =
+            java.util.regex.Pattern.compile("已与\\s*(\\d+)\\s*位\\s*BOSS\\s*沟通[^\\d]{0,12}(\\d+)\\s*次");
+
+    /**
+     * 2026-12-06 P1-1：用站点的权威数字给本地账本做一次体检。
+     *
+     * <p>12-04 的账实差距（手机 110+ / 库里 12）说明<b>只靠本地计数不可信</b>。
+     * 站点提示里的「今天已与 M 位BOSS沟通」是服务端口径，拿它和
+     * {@code countDeliveredToday()} 一比，就知道账本还缺不缺。</p>
+     *
+     * <p>每 10 个岗位才读一次 body（innerText 是重操作，不能进热路径）。</p>
+     */
+    private void probeQuotaBaseline(Page scope) {
+        if (quotaProbeTick++ % 10 != 0 || scope == null || scope.isClosed()) {
+            return;
+        }
+        try {
+            String text = scope.locator("body").innerText(
+                    new Locator.InnerTextOptions().setTimeout(800));
+            java.util.regex.Matcher matcher = SITE_QUOTA_PATTERN.matcher(text);
+            if (!matcher.find()) {
+                return;
+            }
+            int siteUsed = Integer.parseInt(matcher.group(1));
+            int siteLeft = Integer.parseInt(matcher.group(2));
+            long dbCount = bossService.countDeliveredToday();
+            long diff = Math.abs(siteUsed - dbCount);
+            log.info("额度校准：站点显示今日已沟通 {} 位、还剩 {} 次；库内记为 {} | 差额 {}",
+                    siteUsed, siteLeft, dbCount, diff);
+            if (siteLeft <= 0) {
+                log.warn("站点显示还剩 0 次沟通机会，按日上限收尾");
+                dailyLimitReached = true;
+                localQuotaReached = true;
+                return;
+            }
+            long tolerance = Math.max(10L, Math.round(siteUsed * 0.2));
+            if (diff > tolerance) {
+                quotaDriftDetected = true;
+                log.warn("账实不符：站点 {} / 库内 {}，差 {} 条（容差 {}）—— 说明仍有漏记路径，"
+                                + "继续投只会把日额度安全网彻底废掉，本轮收尾",
+                        siteUsed, dbCount, diff, tolerance);
+            }
+        } catch (Exception e) {
+            log.debug("额度校准读取失败（忽略）：{}", e.getMessage());
+        }
+    }
+
+    /** 最近 60 分钟内的投递数上限（P1-2）。 */
+    private static final int HOURLY_DELIVERY_QUOTA = 40;
+    /** 静默时段：凌晨 1 点到 7 点不投递（P1-2）。 */
+    private static final int QUIET_START_HOUR = 1;
+    private static final int QUIET_END_HOUR = 7;
+    /** 小时级节流是否已经因超限停过本轮的标记（避免每轮重复刷日志） */
+    private volatile boolean hourlyQuotaHit = false;
+    private volatile boolean quietHoursHit = false;
+
+    /**
+     * 滑动窗口小时配额：清掉一小时前的记录，剩下的就是"最近 60 分钟投了多少"。
+     * <p>只做节流、不写库：进程重启后窗口清零，但那意味着人工重开，本身已构成中断。</p>
+     */
+    private boolean hourlyQuotaReached() {
+        long hourAgo = System.currentTimeMillis() - 3_600_000L;
+        Long head = deliveryTimestamps.peekFirst();
+        while (head != null && head < hourAgo) {
+            deliveryTimestamps.pollFirst();
+            head = deliveryTimestamps.peekFirst();
+        }
+        int lastHour = deliveryTimestamps.size();
+        if (lastHour >= HOURLY_DELIVERY_QUOTA) {
+            if (!hourlyQuotaHit) {
+                hourlyQuotaHit = true;
+                log.warn("Boss最近 60 分钟已投递 {} 个，达到小时上限 {}，本轮收尾"
+                                + "（长时间高频活跃本身是风控特征，不是投得越多越好）",
+                        lastHour, HOURLY_DELIVERY_QUOTA);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** 是否处于静默时段（凌晨不跑）。 */
+    private boolean inQuietHours() {
+        int hour = java.time.LocalTime.now().getHour();
+        if (hour >= QUIET_START_HOUR && hour < QUIET_END_HOUR) {
+            if (!quietHoursHit) {
+                quietHoursHit = true;
+                log.info("当前处于静默时段（{}:00-{}:00），Boss 本轮不投递",
+                        QUIET_START_HOUR, QUIET_END_HOUR);
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -2879,6 +3186,17 @@ public class Boss {
         }
         if (dailyLimitReached) {
             return "Boss今日沟通次数已被站点判定达上限";
+        }
+        // 2026-12-06：小时级/时段限制也必须有自己的文案，
+        // 否则会误报成"本轮已投递 N 个，达到单轮上限 30"（N 远小于 30）。
+        if (hourlyQuotaHit) {
+            return "Boss最近 60 分钟投递已达小时上限 " + HOURLY_DELIVERY_QUOTA + " 个";
+        }
+        if (quietHoursHit) {
+            return "当前处于静默时段（" + QUIET_START_HOUR + ":00-" + QUIET_END_HOUR + ":00），Boss 不投递";
+        }
+        if (quotaDriftDetected) {
+            return "站点沟通数与库内记账偏差过大（疑似漏记），本轮先停下等核对";
         }
         return "本轮已投递 " + deliveredThisRun + " 个，达到单轮上限 " + RUN_DELIVERY_QUOTA;
     }
