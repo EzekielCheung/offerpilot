@@ -753,6 +753,32 @@ public class BossService {
     // ==================== boss_data（岗位数据）相关方法 ====================
 
     /**
+     * 2026-12-06：给 boss_data 建索引。
+     *
+     * <p>此前这张表<b>一个索引都没有</b>，而两个高频操作都按列查：
+     * 去重判断（{@code shouldSkipAsAlreadyChat} 按 encrypt_id）、
+     * 记账（{@code updateDeliveryStatus} 按 encrypt_id / encrypt_user_id）、
+     * 日额度统计（{@code countDeliveredToday} 按 delivery_status + updated_at）。
+     * 表长到几千行后，每个岗位都全表扫一次，会实打实拖慢投递节奏。</p>
+     *
+     * <p>用 {@code IF NOT EXISTS}，重复启动无副作用；失败只 warn，不影响投递。</p>
+     */
+    public void ensureBossDataIndexes() {
+        try (java.sql.Connection conn = dataSource.getConnection();
+             java.sql.Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_boss_data_encrypt_id "
+                    + "ON boss_data(encrypt_id)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_boss_data_user_id "
+                    + "ON boss_data(encrypt_user_id)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_boss_data_status_updated "
+                    + "ON boss_data(delivery_status, updated_at)");
+            log.info("boss_data 索引已就绪（encrypt_id / encrypt_user_id / status+updated_at）");
+        } catch (Exception e) {
+            log.warn("创建 boss_data 索引失败（忽略，不影响投递）：{}", e.getMessage());
+        }
+    }
+
+    /**
      * 确保 boss_data 表的列顺序以 encrypt_id、encrypt_user_id 开头。
      * 若不满足，则进行一次在线迁移：创建新表、复制数据、替换旧表。
      */
