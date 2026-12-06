@@ -79,3 +79,6 @@ docs/.vitepress/dist/
 .timing.py
 tmp_analyze.py
 *.lnk
+
+# 本地工作目录（会话记忆、临时分析产物，仅本机有效）
+.workbuddy/
