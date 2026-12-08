@@ -179,8 +179,13 @@ public class ZhiLian {
      *
      * <p><b>口径：只算"方向对口、真正投递成功"的数量。</b>
      * 查 {@code zhilian_data.delivery_status = '已投递'} 且 {@code update_time} 落在今天
+     * 且 {@code account_key} 属于当前账号
      * （见 {@code ZhilianService#countDeliveredToday()}）。被过滤的岗位不写这个状态，
      * 不占额度。跨进程有效 —— 重启不会把计数清零。</p>
+     *
+     * <p><b>2026-12-08 修正口径：100 是"单个账号"的额度。</b>智联按账号计配额，
+     * 统计也跟着账号走 —— 换号即重新起算，新号不继承旧号当天已投的数量
+     * （原来按平台统计，换号后新号一启动就"已满"，两个号的实际产量被摊薄）。</p>
      *
      * <p>取 100 而不是和 Boss 一样 150：智联实测产出极低（11-29 六轮 90 分钟只投 4 个，
      * 库存 1014 个岗位已投 1012 个），100 已经远高于它一天能投出的量，
@@ -2062,7 +2067,7 @@ public class ZhiLian {
             }
         }
         if (cachedTodayCount >= DAILY_DELIVERY_QUOTA) {
-            log.warn("智联今日累计已投递 {} 个，达到日上限 {}，主动收尾（不依赖站点弹窗）",
+            log.warn("智联当前账号今日累计已投递 {} 个，达到日上限 {}，主动收尾（不依赖站点弹窗）",
                     cachedTodayCount, DAILY_DELIVERY_QUOTA);
             localQuotaHit = true;
             isLimit = true;

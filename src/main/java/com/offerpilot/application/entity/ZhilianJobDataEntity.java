@@ -44,6 +44,15 @@ public class ZhilianJobDataEntity {
     @TableField("delivery_status")
     private String deliveryStatus; // 未投递 / 已投递 / 已过滤 / 投递失败
 
+    /**
+     * 投出这条岗位的账号作用域 key（默认账号是 {@code zhilian}，新账号是 {@code zhilian#id}）。
+     *
+     * <p>日投递额度按账号计算，统计"今天投了多少"要能区分是哪个号投的；
+     * 升级前的老数据为空值，一律归默认账号。</p>
+     */
+    @TableField("account_key")
+    private String accountKey;
+
     @TableField("create_time")
     private LocalDateTime createTime;
 

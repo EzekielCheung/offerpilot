@@ -331,7 +331,8 @@ public class Boss {
      * <b>单日投递量上限：150 个</b>（2026-11-29 按用户要求从 90 上调）。
      *
      * <p><b>口径：只统计"方向对口、真正投递成功"的数量。</b>
-     * 查的是 {@code boss_data.delivery_status = '已投递'} 且 {@code updated_at} 落在今天 ——
+     * 查的是 {@code boss_data.delivery_status = '已投递'} 且 {@code updated_at} 落在今天
+     * 且 {@code account_key} 属于当前账号 ——
      * 被过滤掉的（方向无关 / 薪资不相交 / 黑名单）根本不写这个状态，
      * 所以不会占用额度。11-29 实测：当天库里 110 条 Boss 记录、其中 88 条是"已投递"，
      * 差的 22 条正是被过滤掉的岗位。</p>
@@ -342,6 +343,11 @@ public class Boss {
      * （11-29 截图实测），上限 150 与它同一量级，属于"用满真实额度但不越界"。
      * 注意官方那个数字含"已沟通"（点过立即沟通就算），比我们只算"投递成功"的口径更宽 ——
      * 所以到 150 时官方那侧通常也见底了，两边不会打架。</p>
+     *
+     * <p><b>2026-12-08 修正口径：这是"单个账号"的额度，不是整台机器的。</b>
+     * 站点按账号计配额，所以统计也跟着 {@code boss_data.account_key} 走 ——
+     * 换一个号就是一份新额度，新号不该继承旧号当天已投的数量
+     * （见 {@code BossService#countDeliveredToday()}）。</p>
      *
      * <p>11-28 投了 269 个被 403 拦，说明那个量级远超账号承受力；
      * 150 是"留余量、但绝不重演 269"的量级。</p>
@@ -3080,6 +3086,11 @@ public class Boss {
      * {@code countDeliveredToday()} 一比，就知道账本还缺不缺。</p>
      *
      * <p>每 10 个岗位才读一次 body（innerText 是重操作，不能进热路径）。</p>
+     *
+     * <p><b>两边口径必须都是"单账号"（2026-12-08）：</b>站点这个 M 是当前账号的，
+     * {@code countDeliveredToday()} 改成按 {@code account_key} 统计之后两者才对得上。
+     * 早先库内按平台统计，多账号用户会被算成"库内比站点多"，白触发一次
+     * {@code quotaDriftDetected} 把本轮收掉。</p>
      */
     private void probeQuotaBaseline(Page scope) {
         if (quotaProbeTick++ % 10 != 0 || scope == null || scope.isClosed()) {
@@ -3182,7 +3193,7 @@ public class Boss {
     private String describeQuotaStop() {
         // 日上限优先：它是"今天到此为止"，比"该歇一轮"更强
         if (isLocalQuotaReached()) {
-            return "Boss今日累计投递已达设定上限 " + DAILY_DELIVERY_QUOTA + " 个";
+            return "Boss 当前账号今日累计投递已达设定上限 " + DAILY_DELIVERY_QUOTA + " 个";
         }
         if (dailyLimitReached) {
             return "Boss今日沟通次数已被站点判定达上限";
@@ -3213,7 +3224,7 @@ public class Boss {
         try {
             long todayCount = bossService.countDeliveredToday();
             if (todayCount >= DAILY_DELIVERY_QUOTA) {
-                log.warn("Boss今日累计已投递 {} 个，达到日上限 {}，主动收尾（不依赖站点弹窗）",
+                log.warn("Boss当前账号今日累计已投递 {} 个，达到日上限 {}，主动收尾（不依赖站点弹窗）",
                         todayCount, DAILY_DELIVERY_QUOTA);
                 localQuotaReached = true;
                 dailyLimitReached = true;

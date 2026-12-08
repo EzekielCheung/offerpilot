@@ -32,6 +32,13 @@ public class ZhilianService {
     private final ZhilianOptionMapper zhilianOptionMapper;
     private final ZhilianJobDataMapper zhilianJobDataMapper;
     private final DataSource dataSource;
+    /** 当前激活账号：日额度、投递记录归属都要按它区分（同一平台可以存多个智联号） */
+    private final AccountScope accountScope;
+
+    /** 日额度统计用的 JdbcTemplate（懒建，见 {@link #quotaJdbc()}） */
+    private volatile org.springframework.jdbc.core.JdbcTemplate quotaJdbc;
+
+    private static final String PLATFORM = "zhilian";
 
     /**
      * 区县级城市名 → 父级地级市码（智联：保定 = 570）。
@@ -314,7 +321,8 @@ public class ZhilianService {
                 " company_name VARCHAR(200)," +
                 " delivery_status VARCHAR(20) DEFAULT '未投递'," +
                 " create_time DATETIME," +
-                " update_time DATETIME" +
+                " update_time DATETIME," +
+                " account_key TEXT" +
                 ")";
         // 配置表兜底建表：列必须与 ZhilianConfigEntity 一致。
         // 注意 city_code 与 salary 是智联自己的列名（不是 city/salary_code）。
@@ -340,6 +348,10 @@ public class ZhilianService {
             SqliteSchemaSupport.ensureColumns(conn, "zhilian_config",
                     SqliteSchemaSupport.columnsOf("TEXT",
                             "experience", "degree", "company_size", "activity", "blacklist"));
+            // 日额度改成按账号之后，投递记录要能区分"是哪个号投的"。
+            // 老库补列时留空，空值按默认账号算（口径见 countDeliveredToday）。
+            SqliteSchemaSupport.ensureColumns(conn, "zhilian_data",
+                    SqliteSchemaSupport.columnsOf("TEXT", "account_key"));
             log.info("确保 zhilian_data / zhilian_config 表已存在");
         } catch (Exception e) {
             log.warn("创建 zhilian_data 表失败: {}", e.getMessage());
@@ -416,6 +428,7 @@ public class ZhilianService {
         if (jobId == null || jobId.trim().isEmpty()) return;
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setDeliveryStatus("已投递");
+        upd.setAccountKey(currentAccountKey());
         upd.setUpdateTime(LocalDateTime.now());
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
@@ -427,6 +440,7 @@ public class ZhilianService {
         if (jobTitle == null || companyName == null) return;
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setDeliveryStatus("已投递");
+        upd.setAccountKey(currentAccountKey());
         upd.setUpdateTime(LocalDateTime.now());
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
@@ -435,7 +449,7 @@ public class ZhilianService {
     }
 
     /**
-     * 统计今天（本地时间 00:00 起）已投递的岗位数。
+     * 统计今天（本地时间 00:00 起）<b>当前账号</b>已投递的岗位数。
      *
      * <p><b>口径：只算"方向对口、真正投递成功"的数量。</b>
      * 查 {@code zhilian_data.delivery_status = '已投递'} 且 {@code update_time} 落在今天 ——
@@ -447,18 +461,51 @@ public class ZhilianService {
      * 11-28 一天里进程重启了 15 次，靠内存计数等于没有上限。
      * {@link #markDeliveredByJobId} / {@link #markDeliveredByTitleAndCompany}
      * 每次投递成功都会写 {@code update_time = now()}，按它落今天统计就是真实当日投递量。</p>
+     *
+     * <p><b>为什么必须按账号隔离（2026-12-08 修正）：</b>100 次/天是智联给<b>单个账号</b>
+     * 的配额。原来只按平台统计，A 号投的会算进 B 号的额度 —— 换号后新号一启动就"已满"，
+     * 一天里实际能投的总量被两个号摊薄。现在按 {@code account_key} 过滤，换号即重新起算。</p>
+     *
+     * <p>存量的空 {@code account_key} 归默认账号（升级前的记录没有账号信息，无从回溯）。</p>
      */
     public long countDeliveredToday() {
         try {
-            LocalDateTime startOfDay = LocalDate.now().atStartOfDay();
-            QueryWrapper<ZhilianJobDataEntity> w = new QueryWrapper<>();
-            w.eq("delivery_status", "已投递")
-                    .ge("update_time", startOfDay);
-            Long count = zhilianJobDataMapper.selectCount(w);
+            // 与 Boss 侧保持同一写法：区间比较（update_time 是 ISO 文本，字典序即时间序），
+            // 不用 substr(update_time,1,10)=日期 —— 后者一旦将来补索引就用不上了。
+            String startOfDay = LocalDate.now().atStartOfDay().toString();
+            String key = currentAccountKey();
+            StringBuilder sql = new StringBuilder(
+                    "SELECT COUNT(*) FROM zhilian_data WHERE delivery_status = '已投递'"
+                            + " AND update_time >= ?");
+            List<Object> args = new ArrayList<>();
+            args.add(startOfDay);
+            if (accountScope == null || accountScope.isDefaultScope(PLATFORM)) {
+                // 默认账号：升级前的存量行没有 account_key，归它
+                sql.append(" AND (account_key IS NULL OR account_key = ?)");
+            } else {
+                sql.append(" AND account_key = ?");
+            }
+            args.add(key);
+            Long count = quotaJdbc().queryForObject(sql.toString(), Long.class, args.toArray());
             return count == null ? 0L : count;
         } catch (Exception e) {
             log.warn("统计智联今日投递数失败（按 0 处理，不阻断投递）：{}", e.getMessage());
             return 0L;
         }
+    }
+
+    /** 日额度统计用的 JdbcTemplate（懒建；用 SQL 拼括号条件，口径一眼可见且可在单测里跑真实 SQLite） */
+    private org.springframework.jdbc.core.JdbcTemplate quotaJdbc() {
+        org.springframework.jdbc.core.JdbcTemplate jdbc = quotaJdbc;
+        if (jdbc == null) {
+            jdbc = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+            quotaJdbc = jdbc;
+        }
+        return jdbc;
+    }
+
+    /** 当前激活账号的作用域 key；没有 Spring 上下文（单测）时退化为平台名 */
+    private String currentAccountKey() {
+        return accountScope == null ? PLATFORM : accountScope.key(PLATFORM);
     }
 }

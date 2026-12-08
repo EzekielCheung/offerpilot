@@ -90,6 +90,13 @@ public class BossService {
     private final BlacklistMapper blacklistMapper;
     private final BossJobDataMapper bossJobDataMapper;
     private final javax.sql.DataSource dataSource;
+    /** 当前激活账号：日额度、投递记录归属都要按它区分（同一个软件可以存多个 Boss 号） */
+    private final AccountScope accountScope;
+
+    /** 日额度统计用的 JdbcTemplate（懒建，见 {@link #quotaJdbc()}） */
+    private volatile org.springframework.jdbc.core.JdbcTemplate quotaJdbc;
+
+    private static final String PLATFORM = "boss";
 
     /** 为旧数据库补充开关，不覆盖已有配置；新空库也会在首次启动时补齐。 */
     @jakarta.annotation.PostConstruct
@@ -113,6 +120,27 @@ public class BossService {
             }
         } catch (java.sql.SQLException e) {
             throw new IllegalStateException("无法初始化Boss重复沟通配置", e);
+        }
+    }
+
+    /**
+     * boss_data 补 {@code account_key} 列：日投递额度改成「按账号」之后，
+     * 统计今日投递量必须知道每一条是哪个号投的。
+     *
+     * <p><b>为什么老数据留空</b>：升级前的记录没有账号信息，也无从回溯（同一台机器上
+     * 之前可能先后用过几个号）。空值统一按「默认账号」的额度算，对应
+     * {@link AccountScope#isDefaultScope(String)} 为 true 的分支 ——
+     * 老用户的默认账号不会因为加了这个列就突然变成「今天投了 0 个」。</p>
+     */
+    @jakarta.annotation.PostConstruct
+    public void ensureBossDataAccountKeyColumn() {
+        try (Connection connection = dataSource.getConnection()) {
+            SqliteSchemaSupport.ensureColumns(connection, "boss_data", Map.of(
+                    "account_key", "TEXT"
+            ));
+        } catch (Exception e) {
+            // 表还没建（全新库由模板创建）也不该拦住启动
+            log.warn("boss_data 补充 account_key 列失败（不影响启动）: {}", e.getMessage());
         }
     }
 
@@ -833,19 +861,28 @@ public class BossService {
                         "financing_stage TEXT, " +
                         "company_scale TEXT, " +
                         "created_at TEXT, " +
-                        "updated_at TEXT" +
+                        "updated_at TEXT, " +
+                        "account_key TEXT" +
                         ")";
                 stmt.execute(createSql);
 
+                // 老库可能还没有 account_key 列（升级前重建过一次表的极端情况）：
+                // 有就原样带过来，没有就补 NULL（NULL = 默认账号投的），
+                // 否则重建会把启动时刚补上的列连同账号归属一起丢掉。
+                boolean hasAccountKey = cols.stream()
+                        .anyMatch(c -> c != null && "account_key".equalsIgnoreCase(c));
+                String accountKeyCopy = hasAccountKey ? ", account_key" : ", NULL";
                 String copySql = "INSERT INTO boss_data_new (" +
                         "id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location, experience, degree, " +
                         "hr_name, hr_position, hr_active_status, delivery_status, job_description, job_url, recruitment_status, " +
-                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at" +
+                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at, " +
+                        "account_key" +
                         ") SELECT " +
                         "id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location, experience, degree, " +
                         "hr_name, hr_position, hr_active_status, delivery_status, job_description, job_url, recruitment_status, " +
-                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at " +
-                        "FROM boss_data";
+                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at" +
+                        accountKeyCopy +
+                        " FROM boss_data";
                 stmt.execute(copySql);
 
                 stmt.execute("DROP TABLE boss_data");
@@ -912,6 +949,11 @@ public class BossService {
         BossJobDataEntity update = new BossJobDataEntity();
         update.setDeliveryStatus(status);
         update.setUpdatedAt(LocalDateTime.now());
+        // 投递成功要记下"是哪个号投的"：日额度按账号算，没有这一列就分不清
+        // 今天这 150 个额度是谁用掉的（换号后也就没法重新起算）。
+        if (isSuccessStatus(status)) {
+            update.setAccountKey(currentAccountKey());
+        }
 
         int affected = doUpdateDeliveryStatus(encryptId, encryptUserId, status, update);
         // 带 encrypt_user_id 没命中时退化为只按 encrypt_id 再试一次。
@@ -943,12 +985,17 @@ public class BossService {
         if (encryptUserId != null) {
             uw.eq("encrypt_user_id", encryptUserId);
         }
-        boolean success = "已投递".equals(status) || "重复沟通".equals(status);
+        boolean success = isSuccessStatus(status);
         if (!success) {
             uw.and(w -> w.isNull("delivery_status")
                     .or().notIn("delivery_status", "已投递", "重复沟通"));
         }
         return bossJobDataMapper.update(update, uw);
+    }
+
+    /** 「已投递 / 重复沟通」= 招呼真的发出去了，只有这两种进统计 */
+    private static boolean isSuccessStatus(String status) {
+        return "已投递".equals(status) || "重复沟通".equals(status);
     }
 
     /**
@@ -980,6 +1027,7 @@ public class BossService {
             entity.setJobName(jobName);
             entity.setSalary(salary);
             entity.setDeliveryStatus(status);
+            entity.setAccountKey(currentAccountKey());
             entity.setJobUrl("https://www.zhipin.com/job_detail/" + encryptId + ".html");
             insertBossJob(entity);
             log.warn("投递成功但库内无记录，已兜底补录并计入统计 | encryptId：{} | 公司：{} | 岗位：{} | 状态：{}",
@@ -990,26 +1038,73 @@ public class BossService {
     }
 
     /**
-     * 统计今天（本地时间 00:00 起）已投递的岗位数。
+     * 统计今天（本地时间 00:00 起）<b>当前账号</b>已投递的岗位数。
      *
      * <p><b>为什么要查库而不是用内存计数：</b>日配额必须扛得住进程重启。
      * 内存变量一重启就归零，用户关掉程序重开就等于把配额重置了 ——
      * 11-28 一天里进程重启了 15 次，靠内存计数等于没有上限。
      * 库里 {@code boss_data.delivery_status = '已投递'} 是每次投递成功都会写的，
      * 按 {@code updated_at} 落今天来统计，就是真实的当日投递量。</p>
+     *
+     * <p><b>为什么必须按账号隔离（2026-12-08 修正）：</b>上限是<b>站点给单个账号</b>的
+     * 日配额，不是给这台机器的。原来只按平台统计，等于把 A 号投的算进 B 号的额度：
+     * 换号之后新号一启动就发现"已经投了 100 个"，直接被硬停 —— 明明这个号一次都没投。
+     * 现在按 {@code account_key} 过滤，换号即重新起算。</p>
+     *
+     * <p><b>存量行的归属：</b>{@code account_key} 是后加的列，升级前的记录为空。
+     * 默认账号（老 profile）统计时把空值一起算上，新账号只认自己的 {@code boss#id}。
+     * 至于"升级前就已经用多个号投过"的那一天，历史数据没有账号信息、无从回溯，
+     * 那段只能按默认账号算 —— 升级当天的首次换号可能少算或多算一次，次日起即准确。</p>
      */
     public long countDeliveredToday() {
         try {
-            java.time.LocalDateTime startOfDay = java.time.LocalDate.now().atStartOfDay();
-            QueryWrapper<BossJobDataEntity> wrapper = new QueryWrapper<>();
-            wrapper.eq("delivery_status", "已投递")
-                    .ge("updated_at", startOfDay);
-            Long count = bossJobDataMapper.selectCount(wrapper);
+            // 用区间而不是 substr(updated_at,1,10)=日期：这样能吃上
+            // idx_boss_data_status_updated(delivery_status, updated_at) 的索引
+            // （见 ensureBossDataIndexes），否则每天投几百个、每投一个查一次，
+            // 都会退化成"把历史上所有已投递行扫一遍"。
+            // 库里 updated_at 是 ISO 文本（2026-12-08T13:36:38.…），按字典序比较即时间序。
+            String startOfDay = java.time.LocalDate.now().atStartOfDay().toString();
+            String key = currentAccountKey();
+            StringBuilder sql = new StringBuilder(
+                    "SELECT COUNT(*) FROM boss_data WHERE delivery_status = '已投递'"
+                            + " AND updated_at >= ?");
+            java.util.List<Object> args = new ArrayList<>();
+            args.add(startOfDay);
+            if (accountScope == null || accountScope.isDefaultScope(PLATFORM)) {
+                // 默认账号：升级前的存量行没有 account_key，归它
+                sql.append(" AND (account_key IS NULL OR account_key = ?)");
+            } else {
+                sql.append(" AND account_key = ?");
+            }
+            args.add(key);
+            Long count = quotaJdbc().queryForObject(sql.toString(), Long.class, args.toArray());
             return count == null ? 0L : count;
         } catch (Exception e) {
             log.warn("统计今日投递数失败（按 0 处理，不阻断投递）：{}", e.getMessage());
             return 0L;
         }
+    }
+
+    /**
+     * 日额度统计专用 JdbcTemplate（懒建，避免把一个只在日额度里用到的对象塞进构造器）。
+     *
+     * <p><b>为什么用 SQL 而不是 {@code QueryWrapper}：</b>「默认账号要把空的
+     * {@code account_key} 一起算上」是一条 {@code (x IS NULL OR x = ?)} 的括号条件，
+     * 用包装器拼可读性差、也不好在单测里跑真实 SQLite 验证（{@code BaseMapper}
+     * 在纯 JUnit 里没有 MyBatis-Plus 的注入环境）。这里写成 SQL，口径一眼可见、可测。</p>
+     */
+    private org.springframework.jdbc.core.JdbcTemplate quotaJdbc() {
+        org.springframework.jdbc.core.JdbcTemplate jdbc = quotaJdbc;
+        if (jdbc == null) {
+            jdbc = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+            quotaJdbc = jdbc;
+        }
+        return jdbc;
+    }
+
+    /** 当前激活账号的作用域 key；没有 Spring 上下文（单测）时退化为平台名 */
+    private String currentAccountKey() {
+        return accountScope == null ? PLATFORM : accountScope.key(PLATFORM);
     }
 
     /**

@@ -53,6 +53,15 @@ public class BossJobDataEntity {
     @TableField("delivery_status")
     private String deliveryStatus; // 默认 未投递 / 已投递 / 已过滤 / 投递失败
 
+    /**
+     * 投出这条岗位的账号作用域 key（默认账号是 {@code boss}，新账号是 {@code boss#id}）。
+     *
+     * <p>日投递额度是<b>按账号</b>算的（站点给的是单账号配额），所以统计"今天投了多少"
+     * 必须能区分是哪個号投的。升级前的老数据这一列是空值，一律归默认账号。</p>
+     */
+    @TableField("account_key")
+    private String accountKey;
+
     @TableField("job_description")
     private String jobDescription;
 
