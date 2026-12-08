@@ -10,6 +10,15 @@ import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** 仅使用路由拦截的模拟网页，不连接招聘网站，也不发送任何消息。 */
+/*
+ * 2026-12-08：12-06 的 P0-1 重构把 {@code open()} 的返回值从 {@code Chat} 换成了
+ * {@code OpenResult}（多带一个 Outcome，用来区分"已发出/已沟通过/没点击"），
+ * 这个测试文件没跟着改，导致 <b>测试源码编译不过</b>（主源码不受影响）。
+ *
+ * 这里只做<b>等价适配</b>：断言仍然看"拿没拿到可用的聊天页"，也就是
+ * {@code open(...).chat()}，不改变任何断言的含义 ——
+ * Outcome 语义（SENT / SENT_UNCONFIRMED / ALREADY_CHAT）由 Boss 侧的记账测试覆盖。
+ */
 @EnabledIfEnvironmentVariable(named = "BOSS_CHAT_DOM_TEST", matches = "true")
 class BossChatNavigatorDomTest {
     static Playwright playwright;
@@ -70,7 +79,7 @@ class BossChatNavigatorDomTest {
     @Test void firstContactCanStillUseInlineChatWithoutNavigation() {
         page.setContent("<button id='start' onclick=\"document.querySelector('#mount').innerHTML=&#34;&lt;textarea class='input-area'&gt;&lt;/textarea&gt;&#34;\">立即沟通</button><div id='mount'></div>");
         try (var navigator = new BossChatNavigator(page)) {
-            var chat = navigator.open(page.locator("#start"), false, false, null, 3_000);
+            var chat = navigator.open(page.locator("#start"), false, false, null, 3_000).chat();
             assertNotNull(chat);
             assertFalse(chat.repeat());
             assertEquals(page, chat.page());
@@ -82,7 +91,7 @@ class BossChatNavigatorDomTest {
     void entersReadyChatInSameTabOrPopup(boolean popup, boolean modal) {
         fixture(popup, modal, true, true);
         try (var navigator = new BossChatNavigator(page)) {
-            var chat = navigator.open(page.locator("#job-button"), true, true, null, 5_000);
+            var chat = navigator.open(page.locator("#job-button"), true, true, null, 5_000).chat();
             assertNotNull(chat);
             assertTrue(chat.repeat());
             assertEquals("http://offerpilot.test/chat", chat.page().url());
@@ -95,7 +104,7 @@ class BossChatNavigatorDomTest {
     @Test void confirmationDoesNotChangeFirstContactIntoRepeatChat() {
         fixture(false, true, true, true);
         try (var navigator = new BossChatNavigator(page)) {
-            var chat = navigator.open(page.locator("#job-button"), false, true, null, 5_000);
+            var chat = navigator.open(page.locator("#job-button"), false, true, null, 5_000).chat();
             assertNotNull(chat);
             assertFalse(chat.repeat());
         }
@@ -104,7 +113,7 @@ class BossChatNavigatorDomTest {
     @Test void disabledSwitchDoesNotConfirmModal() {
         fixture(false, true, true, true);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#job-button"), true, false, null, 3_000));
+            assertNull(navigator.open(page.locator("#job-button"), true, false, null, 3_000).chat());
             assertEquals(0, page.locator("#confirm-dialog").count());
             assertEquals("http://offerpilot.test/job", page.url());
         }
@@ -113,7 +122,7 @@ class BossChatNavigatorDomTest {
     @Test void existingChatMustLeaveJobPageEvenIfAnInputIsVisible() {
         page.setContent("<button id='start'>继续沟通</button><textarea class='input-area'></textarea>");
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#start"), true, true, null, 400));
+            assertNull(navigator.open(page.locator("#start"), true, true, null, 400).chat());
         }
     }
 
@@ -124,7 +133,7 @@ class BossChatNavigatorDomTest {
                 <div id="mount"></div>
                 """);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#start"), false, true, null, 2_100));
+            assertNull(navigator.open(page.locator("#start"), false, true, null, 2_100).chat());
             assertEquals(1, page.locator(".greet-boss-dialog").count());
             assertNotEquals(true, page.evaluate("() => window.confirmClicked === true"));
         }
@@ -136,27 +145,27 @@ class BossChatNavigatorDomTest {
                 .setBody("<div id='mount'></div><script>setTimeout(()=>{document.querySelector('#mount').innerHTML=\"<textarea class='input-area'></textarea>\"},1400)</script>")));
         page.setContent("<button id='start' onclick=\"location.href='http://offerpilot.test/slow-chat'\">继续沟通</button>");
         try (var navigator = new BossChatNavigator(page)) {
-            assertNotNull(navigator.open(page.locator("#start"), true, true, null, 3_000));
+            assertNotNull(navigator.open(page.locator("#start"), true, true, null, 3_000).chat());
         }
     }
 
     @Test void doesNotUseOldInputWhenNavigationFails() {
         fixture(false, true, false, true);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#job-button"), true, true, null, 800));
+            assertNull(navigator.open(page.locator("#job-button"), true, true, null, 800).chat());
         }
     }
 
     @Test void noInputOrStopDoesNotReturnReadyChat() {
         fixture(true, true, true, false);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#job-button"), true, true, null, 1_000));
+            assertNull(navigator.open(page.locator("#job-button"), true, true, null, 1_000).chat());
         }
         assertTrue(context.pages().isEmpty());
         page = context.newPage();
         fixture(false, true, true, true);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#job-button"), true, true, () -> true, 1_000));
+            assertNull(navigator.open(page.locator("#job-button"), true, true, () -> true, 1_000).chat());
         }
     }
 }
