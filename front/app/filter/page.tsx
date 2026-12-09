@@ -90,7 +90,6 @@ interface LocalFilterConfig {
   relevance?: number
   /** 投递方向白名单（逗号分隔）：标题命中其一才投 */
   relevanceInclude?: string
-  relevanceExclude?: string
   updatedAt?: string
 }
 
@@ -104,7 +103,6 @@ export default function FilterPage() {
     activity: '',
     relevance: 1,
     relevanceInclude: 'Agent,智能体,大模型,LLM,RAG,AI应用',
-    relevanceExclude: '',
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -145,7 +143,6 @@ export default function FilterPage() {
             activity: data.data.activity || '',
             relevance: data.data.relevance ?? 1,
             relevanceInclude: data.data.relevanceInclude || 'Agent,智能体,大模型,LLM,RAG,AI应用',
-            relevanceExclude: data.data.relevanceExclude || '',
           })
         }
       } catch (e) {

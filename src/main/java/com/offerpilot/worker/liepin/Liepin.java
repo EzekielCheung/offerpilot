@@ -693,6 +693,23 @@ public class Liepin {
      * <p>公司类只用于匹配公司名，岗位类只用于匹配岗位名——混用会误杀，
      * 例如岗位黑名单里的「产品」会拦掉「AI产品经理」。</p>
      */
+    /**
+     * 本轮配置快照（2026-12-09）。
+     * <p>此前 multiFilterSkipReason 每个岗位都调一次 localFilterService.get()，
+     * 等于逐岗位查库。配置一轮内不变，缓存到实例字段即可。</p>
+     */
+    private com.offerpilot.application.entity.LocalFilterConfigEntity localFilterSnapshot;
+
+    private com.offerpilot.application.entity.LocalFilterConfigEntity localFilter() {
+        if (localFilterService == null) {
+            return new com.offerpilot.application.entity.LocalFilterConfigEntity();
+        }
+        if (localFilterSnapshot == null) {
+            localFilterSnapshot = localFilterService.get();
+        }
+        return localFilterSnapshot;
+    }
+
     private java.util.List<String> blackByType(String type) {
         return blackCache.computeIfAbsent(type, t -> {
             java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
@@ -715,48 +732,11 @@ public class Liepin {
         });
     }
 
-    private java.util.List<String> effectiveBlacklist() {
-        if (cachedBlacklist != null) {
-            return cachedBlacklist;
-        }
-
-        java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
-
-        // 1) 新表：自动拉黑在这里，必须优先覆盖
-        try {
-            if (blacklistService != null) {
-                java.util.Set<String> fromTable =
-                        blacklistService.getValues(BlacklistService.PLATFORM_LIEPIN,
-                                BlacklistService.TYPE_COMPANY);
-                merged.addAll(fromTable);
-                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_LIEPIN,
-                        BlacklistService.TYPE_JOB));
-                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_LIEPIN,
-                        BlacklistService.TYPE_RECRUITER));
-            }
-        } catch (Exception e) {
-            log.warn("[猎聘] 读取黑名单表失败，仅使用配置里的关键词：{}", e.getMessage());
-        }
-
-        // 2) 旧文本框：老用户填过的词
-        if (config != null && config.getBlacklist() != null) {
-            for (String kw : config.getBlacklist()) {
-                if (kw != null && !kw.trim().isEmpty()) {
-                    merged.add(kw.trim());
-                }
-            }
-        }
-
-        cachedBlacklist = new java.util.ArrayList<>(merged);
-        log.info("[猎聘] 生效的黑名单关键词共 {} 条", cachedBlacklist.size());
-        return cachedBlacklist;
-    }
 
     /**
      * 本轮生效的黑名单关键词缓存。用 volatile 是因为扫描线程与投递线程可能先后访问，
      * 缓存失效只在任务实例重建时发生（Liepin 是 prototype 作用域，每轮重新取 Bean）。
      */
-    private volatile java.util.List<String> cachedBlacklist = null;
     /** 按类型缓存的黑名单（company / job / recruiter），每轮开头清空 */
     private final java.util.Map<String, java.util.List<String>> blackCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -1375,7 +1355,7 @@ public class Liepin {
         }
         // 2026-12-09：筛选条件统一从「本地判定」配置读（三平台共用一套），
         // 不再读平台自己的 degree/experience/company_size——那些字段已不参与判定。
-        com.offerpilot.application.entity.LocalFilterConfigEntity lf = localFilterService.get();
+        com.offerpilot.application.entity.LocalFilterConfigEntity lf = localFilter();
         // 2026-12-09：统一走 LocalFilterMatcher —— 学历按等级、年限/规模/薪资按区间交集，
         // 不再用字符串 contains / equals（旧实现里「5000-9999人」vs「5000-10000人」会被误杀）。
         if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchDegree(

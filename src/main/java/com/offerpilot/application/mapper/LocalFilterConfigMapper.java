@@ -26,15 +26,10 @@ public interface LocalFilterConfigMapper extends BaseMapper<LocalFilterConfigEnt
             " salary_max    INTEGER," +
             " activity      TEXT," +
             " relevance     INTEGER DEFAULT 1," +
-            " relevance_exclude TEXT," +
             " relevance_include TEXT," +
             " updated_at    DATETIME" +
             ")")
     void ensureTable();
-
-    /** 老库补列：relevance_exclude 是 2026-12-09 新增的，已存在的表不会自动加 */
-    @Update("ALTER TABLE local_filter_config ADD COLUMN relevance_exclude TEXT")
-    void addRelevanceExcludeColumn();
 
     /** 老库补列：relevance_include（投递方向白名单）2026-12-09 新增 */
     @Update("ALTER TABLE local_filter_config ADD COLUMN relevance_include TEXT")

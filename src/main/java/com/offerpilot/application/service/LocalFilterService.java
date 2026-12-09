@@ -51,11 +51,6 @@ public class LocalFilterService {
         // 老库补列：表已经存在时 CREATE TABLE IF NOT EXISTS 不会加新列，
         // 缺列会让 MyBatis-Plus 的全列查询直接 500。
         try {
-            mapper.addRelevanceExcludeColumn();
-        } catch (Exception ignored) {
-            // 列已存在，忽略
-        }
-        try {
             mapper.addRelevanceIncludeColumn();
         } catch (Exception ignored) {
             // 列已存在，忽略

@@ -300,6 +300,8 @@ public class ConfigService {
         config.setExperience(blankToNull(entity == null ? null : entity.getExperience()));
         config.setDegree(blankToNull(entity == null ? null : entity.getDegree()));
         config.setCompanySize(blankToNull(entity == null ? null : entity.getCompanySize()));
+        // 2026-12-09：智联站点没有活跃度筛选参数，该字段不再参与搜索与判定
+        // （活跃度统一由 local_filter_config.activity 控制）。保留赋值只为兼容老配置的读写链路。
         config.setActivity(blankToNull(entity == null ? null : entity.getActivity()));
 
         // 黑名单（2026-12-09 统一）：数据源改为 blacklist 表，查询范围「本平台 + 全局」，

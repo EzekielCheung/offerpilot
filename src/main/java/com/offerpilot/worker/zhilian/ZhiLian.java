@@ -438,7 +438,6 @@ public class ZhiLian {
         // 复位风控计数（单次上限 / 连续失败）
         riskGuard.reset();
         // 每轮重新加载黑名单缓存（统一黑名单在「本地判定」维护，含平台历史数据）
-        cachedBlacklist = null;
         blackTypeCache.clear();
         // 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         riskGuard.setHeartbeat(() -> {
@@ -1766,53 +1765,8 @@ public class ZhiLian {
         });
     }
 
-    /**
-     * 合并两个来源的黑名单关键词。
-     *
-     * <p>历史上智联的黑名单是配置表里的一个多行文本框（{@code config.blacklist}），
-     * 现在改成结构化独立表（与 Boss 共用 {@code boss_blacklist}，靠 platform 区分）。
-     * 老用户填过的词不能丢，所以取**并集**：新表（含自动拉黑写入的）+ 旧文本框。
-     *
-     * <p>结果在任务内缓存：一个任务要判定上千个岗位，每次都查库既慢也没必要
-     * （拉黑发生在任务收尾之后，运行期间黑名单不会变）。
-     */
-    private java.util.List<String> effectiveBlacklist() {
-        if (cachedBlacklist != null) {
-            return cachedBlacklist;
-        }
-
-        java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
-
-        // 1) 新表：自动拉黑在这里
-        try {
-            if (blacklistService != null) {
-                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
-                        BlacklistService.TYPE_COMPANY));
-                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
-                        BlacklistService.TYPE_JOB));
-                merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN,
-                        BlacklistService.TYPE_RECRUITER));
-            }
-        } catch (Exception e) {
-            log.warn("[智联] 读取黑名单表失败，仅使用配置里的关键词：{}", e.getMessage());
-        }
-
-        // 2) 旧文本框：老用户填过的词
-        if (config != null && config.getBlacklist() != null) {
-            for (String kw : config.getBlacklist()) {
-                if (kw != null && !kw.trim().isEmpty()) {
-                    merged.add(kw.trim());
-                }
-            }
-        }
-
-        cachedBlacklist = new java.util.ArrayList<>(merged);
-        log.info("[智联] 生效的黑名单关键词共 {} 条", cachedBlacklist.size());
-        return cachedBlacklist;
-    }
 
     /** 本轮生效的黑名单关键词缓存（智联是 prototype 作用域，每轮重新取 Bean 自动刷新） */
-    private volatile java.util.List<String> cachedBlacklist = null;
     /** 按类型缓存的黑名单（company / job），每轮 execute 开头清空 */
     private final java.util.Map<String, java.util.List<String>> blackTypeCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -1822,11 +1776,21 @@ public class ZhiLian {
      * 读取统一本地判定配置（三平台共用）。
      * <p>未注入时返回空对象，等价"全部不限"，保证单测/独立运行时不会 NPE。</p>
      */
+    /**
+     * 本轮配置快照（2026-12-09）。
+     * <p>此前每个岗位过滤都调一次 localFilterService.get()，等于逐岗位查库；
+     * 配置一轮内不变，缓存到实例字段即可（Worker 是 prototype，每轮新实例天然刷新）。</p>
+     */
+    private com.offerpilot.application.entity.LocalFilterConfigEntity localFilterSnapshot;
+
     private com.offerpilot.application.entity.LocalFilterConfigEntity lf() {
         if (localFilterService == null) {
             return new com.offerpilot.application.entity.LocalFilterConfigEntity();
         }
-        return localFilterService.get();
+        if (localFilterSnapshot == null) {
+            localFilterSnapshot = localFilterService.get();
+        }
+        return localFilterSnapshot;
     }
 
     /**

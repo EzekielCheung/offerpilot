@@ -1380,19 +1380,20 @@ public class Boss {
             String companyName = entity.getCompanyName() != null ? entity.getCompanyName() : "";
             String positionName = entity.getJobName() != null ? entity.getJobName() : "";
             String hrPosition = entity.getHrPosition() != null ? entity.getHrPosition() : "";
+            String hrName = entity.getHrName() != null ? entity.getHrName() : "";
             try {
                 if (blackCompanies != null && blackCompanies.stream().anyMatch(companyName::contains)) filtered = true;
                 if (!filtered && blackJobs != null && blackJobs.stream().anyMatch(positionName::contains)) filtered = true;
-                if (!filtered && blackRecruiters != null && blackRecruiters.stream().anyMatch(hrPosition::contains)) filtered = true;
-            } catch (Throwable ignore) {}
-
-            // HR活跃状态过滤：开启过滤且活跃描述包含“年”，则标记为已过滤，但仍入库
-            if (!filtered && Boolean.TRUE.equals(config.getFilterDeadHR())) {
-                String hrActive = entity.getHrActiveStatus();
-                if (hrActive != null && hrActive.contains("年")) {
+                // HR 黑名单：与投递主循环口径一致 —— 姓名和职位都比（2026-12-09）
+                if (!filtered && blackRecruiters != null
+                        && ((!hrName.isEmpty() && blackRecruiters.stream().anyMatch(hrName::contains))
+                            || (!hrPosition.isEmpty() && blackRecruiters.stream().anyMatch(hrPosition::contains)))) {
                     filtered = true;
                 }
-            }
+            } catch (Throwable ignore) {}
+
+            // 2026-12-09 移除 filter_dead_hr 标记：该开关已从页面删除，字段只剩历史值，
+            // 继续按它把岗位标成"已过滤"只会让入库状态失真。活跃度统一由「本地判定」判。
 
             entity.setDeliveryStatus(filtered ? "已过滤" : "未投递");
 
@@ -1570,11 +1571,21 @@ public class Boss {
     }
 
     /** 读取统一本地判定配置；未注入时返回空对象（等价"全部不限"） */
+    /**
+     * 本轮配置快照（2026-12-09）。
+     * <p>此前每个岗位过滤都调一次 {@code localFilterService.get()}，等于逐岗位查库。
+     * 配置在一轮内不会变，缓存到实例字段即可。</p>
+     */
+    private com.offerpilot.application.entity.LocalFilterConfigEntity localFilterSnapshot;
+
     private com.offerpilot.application.entity.LocalFilterConfigEntity lf() {
         if (localFilterService == null) {
             return new com.offerpilot.application.entity.LocalFilterConfigEntity();
         }
-        return localFilterService.get();
+        if (localFilterSnapshot == null) {
+            localFilterSnapshot = localFilterService.get();
+        }
+        return localFilterSnapshot;
     }
 
     /**
