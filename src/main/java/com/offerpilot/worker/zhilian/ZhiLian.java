@@ -1056,18 +1056,13 @@ public class ZhiLian {
                         }
                     }
 
-                    // 方向闸门：智联搜索会混入大量泛匹配结果（产品经理、DBA、商务BD、平面设计、电话销售），
-                    // 只靠黑名单穷举挡不住。这里做双向判定：命中销售/外包/设计/评测等硬排除词，或标题压根
-                    // 没命中大模型/Agent/算法/后端这类方向词，都判为无关岗位。
-                    // 2026-12-09：方向闸门开关真正生效；并先判用户自定义排除词
+                    // 方向闸门（2026-12-09 语义调整）：从"排除"改为"投递方向白名单"。
+                    // 标题必须命中配置的方向词之一；不投的（外包/销售/某公司）交给黑名单。
                     String relevanceSkip = null;
                     com.offerpilot.application.entity.LocalFilterConfigEntity zlf = lf();
                     if (zlf.getRelevance() == null || zlf.getRelevance() == 1) {
-                        relevanceSkip = JobRelevance.extraExcludeReason(
-                                jobTitle, com.offerpilot.application.service.LocalFilterService.split(zlf.getRelevanceExclude()));
-                        if (relevanceSkip == null) {
-                            relevanceSkip = JobRelevance.skipReason(jobTitle, null);
-                        }
+                        relevanceSkip = JobRelevance.directionSkipReason(
+                                jobTitle, com.offerpilot.application.service.LocalFilterService.split(zlf.getRelevanceInclude()));
                     }
                     // 泛技术岗 JD 二次确认（2026-12-04）：标题看不出是不是 AI 岗时，
                     // 先不在这里判死，等详情面板加载后读 JD 正文再定。

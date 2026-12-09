@@ -1100,15 +1100,14 @@ public class Boss {
                     continue;
                 }
 
-                // 2026-12-09：方向闸门开关生效；先判自定义排除词，再走内置词库
+                // 方向闸门（2026-12-09 语义调整，与猎聘/智联一致）：
+                // 从"命中排除词就跳过"改为"必须命中投递方向才投"。排除交给黑名单。
                 String relevanceSkip = null;
                 com.offerpilot.application.entity.LocalFilterConfigEntity blf = lf();
                 if (blf.getRelevance() == null || blf.getRelevance() == 1) {
-                    relevanceSkip = JobRelevance.extraExcludeReason(
-                            jobName, com.offerpilot.application.service.LocalFilterService.split(blf.getRelevanceExclude()));
-                    if (relevanceSkip == null) {
-                        relevanceSkip = JobRelevance.skipReason(jobName, null);
-                    }
+                    relevanceSkip = JobRelevance.directionSkipReason(
+                            jobName,
+                            com.offerpilot.application.service.LocalFilterService.split(blf.getRelevanceInclude()));
                 }
                 if (relevanceSkip != null) {
                     log.info("被过滤：{} | 公司：{} | 岗位：{}", relevanceSkip, bossCompany != null ? bossCompany : "", jobName != null ? jobName : "");

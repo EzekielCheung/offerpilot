@@ -6,7 +6,6 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Textarea } from '@/components/ui/textarea'
 import PageHeader from '@/app/components/PageHeader'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
 import { API_BASE } from '@/lib/api'
@@ -89,6 +88,8 @@ interface LocalFilterConfig {
   salaryMax?: number | null
   activity?: string
   relevance?: number
+  /** 投递方向白名单（逗号分隔）：标题命中其一才投 */
+  relevanceInclude?: string
   relevanceExclude?: string
   updatedAt?: string
 }
@@ -102,11 +103,31 @@ export default function FilterPage() {
     salaryMax: null,
     activity: '',
     relevance: 1,
+    relevanceInclude: 'Agent,智能体,大模型,LLM,RAG,AI应用',
     relevanceExclude: '',
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<string>('')
+
+  /** 投递方向：输入框临时值；回车或点「确定」逐个加入，点标签上的 × 移除 */
+  const [newDirection, setNewDirection] = useState('')
+  const directions = splitValues(config.relevanceInclude)
+
+  const addDirection = () => {
+    const v = newDirection.trim()
+    if (!v) return
+    if (directions.includes(v)) {
+      setNewDirection('')
+      return
+    }
+    setConfig((c) => ({ ...c, relevanceInclude: [...directions, v].join(',') }))
+    setNewDirection('')
+  }
+
+  const removeDirection = (d: string) => {
+    setConfig((c) => ({ ...c, relevanceInclude: directions.filter((x) => x !== d).join(',') }))
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -123,6 +144,7 @@ export default function FilterPage() {
             salaryMax: data.data.salaryMax ?? null,
             activity: data.data.activity || '',
             relevance: data.data.relevance ?? 1,
+            relevanceInclude: data.data.relevanceInclude || 'Agent,智能体,大模型,LLM,RAG,AI应用',
             relevanceExclude: data.data.relevanceExclude || '',
           })
         }
@@ -275,8 +297,10 @@ export default function FilterPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle>方向闸门</CardTitle>
-            <CardDescription>过滤标题蹭了关键词、但实际不对口的岗位</CardDescription>
+            <CardTitle>投递方向</CardTitle>
+            <CardDescription>
+              只投这些方向；不投的公司/岗位交给下面的黑名单
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex items-center gap-3">
@@ -289,21 +313,61 @@ export default function FilterPage() {
                 {config.relevance === 1 ? '已开启' : '已关闭'}
               </Button>
               <span className="text-sm text-muted-foreground">
-                开启后，销售/外包/产品经理/测试/机器人/视觉等方向直接跳过
+                开启后，岗位标题不含下列任一方向词的直接跳过
               </span>
             </div>
 
-            <div className="space-y-2">
-              <Label>自定义排除词</Label>
-              <Textarea
-                placeholder="每行一个，或逗号分隔。例如：&#10;游戏&#10;医疗影像"
-                rows={4}
-                value={config.relevanceExclude ?? ''}
-                onChange={(e) => setConfig((c) => ({ ...c, relevanceExclude: e.target.value }))}
-              />
+            <div className="space-y-3">
+              <Label>当前方向（{directions.length} 个）</Label>
+              {directions.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  没有配置方向 = 不限方向，所有岗位都会通过
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {directions.map((d) => (
+                    <span
+                      key={d}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-3 py-1 text-sm text-primary"
+                    >
+                      {d}
+                      <button
+                        type="button"
+                        onClick={() => removeDirection(d)}
+                        className="text-primary/60 transition-colors hover:text-rose-500"
+                        aria-label={`移除方向 ${d}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <Input
+                  value={newDirection}
+                  onChange={(e) => setNewDirection(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addDirection()
+                    }
+                  }}
+                  placeholder="输入方向词，如：大模型 / RAG / Agent"
+                />
+                <Button
+                  type="button"
+                  onClick={addDirection}
+                  disabled={!newDirection.trim()}
+                  className="whitespace-nowrap"
+                >
+                  确定
+                </Button>
+              </div>
               <p className="text-xs text-muted-foreground">
-                岗位标题命中任一即跳过。与内置词库叠加生效，仅在方向闸门开启时起作用；
-                换行和逗号都支持。公司/岗位/招聘者黑名单在下方统一维护。
+                岗位标题包含任一方向词才投（不区分大小写）。排除不投的公司、岗位或 HR
+                在下方黑名单里维护。
               </p>
             </div>
           </CardContent>

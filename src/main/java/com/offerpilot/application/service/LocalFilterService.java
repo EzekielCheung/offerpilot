@@ -29,6 +29,13 @@ public class LocalFilterService {
     /** 单行配置固定主键 */
     public static final long SINGLETON_ID = 1L;
 
+    /**
+     * 默认投递方向（用户可在「本地判定」页编辑）。
+     * <p>语义变了：方向闸门现在是<b>白名单</b>——标题命中其中之一才投，
+     * 不再是"命中内置排除词就跳过"（排除交给黑名单）。</p>
+     */
+    public static final String DEFAULT_DIRECTIONS = "Agent,智能体,大模型,LLM,RAG,AI应用";
+
     private final LocalFilterConfigMapper mapper;
     /** 仅用于首次从猎聘配置继承时直接查库，避免与 LiepinService 循环依赖 */
     private final javax.sql.DataSource dataSource;
@@ -49,10 +56,16 @@ public class LocalFilterService {
             // 列已存在，忽略
         }
         try {
+            mapper.addRelevanceIncludeColumn();
+        } catch (Exception ignored) {
+            // 列已存在，忽略
+        }
+        try {
             if (mapper.selectById(SINGLETON_ID) == null) {
                 LocalFilterConfigEntity def = new LocalFilterConfigEntity();
                 def.setId(SINGLETON_ID);
                 def.setRelevance(1);
+                def.setRelevanceInclude(DEFAULT_DIRECTIONS);
                 def.setUpdatedAt(LocalDateTime.now());
                 mapper.insert(def);
                 log.info("[本地判定] 已写入默认配置行（全部不限，方向闸门开启）");

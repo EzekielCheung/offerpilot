@@ -1359,16 +1359,13 @@ public class Liepin {
         if (activitySkip != null) {
             return activitySkip;
         }
-        // 方向闸门：猎聘按关键词搜出来的结果里混着产品经理、销售专员、具身智能产品、医学影像算法等，
-        // 标题带"智能体/大模型"不等于岗位对口。命中硬排除词或没命中技术方向词的一律跳过。
-        // 2026-12-09：开关真正生效（关掉就不再判）；并支持用户自定义排除词，优先于内置词库。
+        // 方向闸门（2026-12-09 语义调整）：从"排除"改为"投递方向白名单"。
+        // 岗位标题必须命中配置里的方向词之一才对口；不投的（外包、销售、某公司）
+        // 交给黑名单，不再依赖内置 EXCLUDE 词表——按"像什么"猜误杀太多。
         if (lf.getRelevance() == null || lf.getRelevance() == 1) {
-            String extraSkip = JobRelevance.extraExcludeReason(
-                    e.getJobTitle(), com.offerpilot.application.service.LocalFilterService.split(lf.getRelevanceExclude()));
-            if (extraSkip != null) {
-                return extraSkip;
-            }
-            String relevanceSkip = JobRelevance.skipReason(e.getJobTitle(), null);
+            String relevanceSkip = JobRelevance.directionSkipReason(
+                    e.getJobTitle(),
+                    com.offerpilot.application.service.LocalFilterService.split(lf.getRelevanceInclude()));
             if (relevanceSkip != null) {
                 return relevanceSkip;
             }

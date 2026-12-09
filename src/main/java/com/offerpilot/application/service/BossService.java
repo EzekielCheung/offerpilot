@@ -634,7 +634,10 @@ public class BossService {
      */
     public Set<String> getBlacklistByType(String platform, String type) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        // 2026-12-09：黑名单已全局化（platform='all' 一池），这里忽略传入的 platform，
+        // 否则数据迁移后 Boss 仍按 platform='boss' 查，会一条都查不到、黑名单直接失效。
+        wrapper.eq(BlacklistEntity::getPlatform,
+                        com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
                 .eq(BlacklistEntity::getType, type);
         List<BlacklistEntity> list = blacklistMapper.selectList(wrapper);
         return list.stream()
@@ -688,7 +691,7 @@ public class BossService {
         String trimmed = value.trim();
         // 检查是否已存在（同平台 + 同类型 + 同值）
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, trimmed);
         if (blacklistMapper.selectCount(wrapper) > 0) {
@@ -735,7 +738,7 @@ public class BossService {
      */
     public boolean removeBlacklist(String platform, String type, String value) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value);
         return blacklistMapper.delete(wrapper) > 0;
@@ -760,7 +763,7 @@ public class BossService {
      */
     public List<BlacklistEntity> getAllBlacklist(String platform) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
                 .orderByAsc(BlacklistEntity::getId);
         return blacklistMapper.selectList(wrapper);
     }

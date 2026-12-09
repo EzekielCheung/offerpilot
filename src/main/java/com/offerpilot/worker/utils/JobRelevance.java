@@ -383,6 +383,36 @@ public final class JobRelevance {
      * @param extraExclude 自定义排除词（已拆分好的列表，可为 null）
      * @return null 表示通过；否则返回跳过原因
      */
+    /**
+     * 投递方向白名单判定（2026-12-09 语义调整）。
+     *
+     * <p><b>方向闸门从"排除"改成"投递方向"</b>：岗位标题必须命中配置里的方向词之一才对口。
+     * 排除类需求（不投外包、不投某公司）交给黑名单，不再依赖内置 EXCLUDE 词表——
+     * 内置词表的问题是按"像什么"猜，而真实岗位标题千变万化，误杀和漏放都难以收敛。</p>
+     *
+     * @param directions 允许的方向词（如 Agent / 大模型 / RAG）；为空表示不限方向
+     * @return 跳过原因，通过返回 null
+     */
+    public static String directionSkipReason(String jobTitle, List<String> directions) {
+        if (directions == null || directions.isEmpty()) {
+            return null;
+        }
+        if (jobTitle == null || jobTitle.isBlank()) {
+            // 标题读不到就放行：宁可交给后续环节（JD/黑名单）再判，也不在这里误杀
+            return null;
+        }
+        String t = jobTitle.toLowerCase();
+        for (String d : directions) {
+            if (d == null || d.isBlank()) {
+                continue;
+            }
+            if (t.contains(d.trim().toLowerCase())) {
+                return null;
+            }
+        }
+        return "岗位标题未命中投递方向";
+    }
+
     public static String extraExcludeReason(String jobTitle, List<String> extraExclude) {
         if (jobTitle == null || jobTitle.trim().isEmpty()
                 || extraExclude == null || extraExclude.isEmpty()) {
@@ -453,6 +483,8 @@ public final class JobRelevance {
             return false;
         }
         return "岗位标题未命中大模型/Agent 技术方向".equals(skipReason)
+                // 2026-12-09 白名单口径的新文案：标题没命中投递方向，正是要靠 JD 重新判的那类
+                || "岗位标题未命中投递方向".equals(skipReason)
                 || "岗位方向无关【专员】".equals(skipReason);
     }
 

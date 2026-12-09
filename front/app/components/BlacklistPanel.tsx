@@ -175,6 +175,11 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
     await fetchList()
   }
 
+  // 当前选中的分组与列表：一次只渲染一类，避免三组长列表把页面拉得很长
+  const activeGroup = GROUPS.find((g) => g.type === type) ?? GROUPS[0]
+  const activeList = items.filter((it) => it.type === type)
+  const ActiveIcon = activeGroup.icon
+
   return (
     <Card className="animate-in fade-in slide-in-from-bottom-7 duration-700">
       <CardHeader className="flex flex-row items-start justify-between gap-4">
@@ -204,18 +209,36 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
         </Button>
       </CardHeader>
 
-      <CardContent className="space-y-6">
-        {/* 添加：类型 + 关键词 */}
+      <CardContent className="space-y-5">
+        {/* 类型切换：点哪类就只看哪类，添加也归到当前这一类 */}
+        <div className="flex gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/[0.04]">
+          {GROUPS.map((g) => {
+            const Icon = g.icon
+            const count = items.filter((it) => it.type === g.type).length
+            const active = type === g.type
+            return (
+              <button
+                key={g.type}
+                type="button"
+                onClick={() => setType(g.type)}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-2 text-sm transition-colors ${
+                  active
+                    ? 'bg-white font-medium shadow-sm dark:bg-neutral-800'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Icon className={active ? g.textClass : ''} />
+                <span>{g.label.replace('黑名单', '')}</span>
+                <span className="rounded-full bg-slate-200 px-1.5 text-xs text-slate-600 dark:bg-neutral-700 dark:text-neutral-300">
+                  {count}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* 添加：类型跟随上面的切换，不再额外放一个下拉 */}
         <div className="flex flex-col sm:flex-row gap-2">
-          <select
-            value={type}
-            onChange={(e) => setType(e.target.value)}
-            className="h-10 rounded-md border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 text-sm sm:w-32"
-          >
-            <option value="company">公司</option>
-            <option value="job">岗位</option>
-            <option value="recruiter">HR</option>
-          </select>
           <Input
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
@@ -275,49 +298,39 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
           </div>
         )}
 
-        {/* 三个分组 */}
+        {/* 当前类型的列表：只渲染一类，切换上面那排标签即可看其他类 */}
         {(loadState === 'ready' || items.length > 0) && (
-        <div className="space-y-6">
-          {GROUPS.map((group) => {
-            const Icon = group.icon
-            const list = items.filter((it) => it.type === group.type)
-            return (
-              <div key={group.type}>
-                <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-                  <Icon className={group.textClass} />
-                  <span>
-                    {group.label} ({list.length})
-                  </span>
-                </h3>
-                <div className="space-y-2">
-                  {list.length === 0 ? (
-                    <div className="text-center py-4 text-muted-foreground bg-slate-50 dark:bg-white/[0.02] rounded-lg border border-dashed border-slate-200 dark:border-neutral-800">
-                      <p className="text-xs">{group.empty}</p>
-                    </div>
-                  ) : (
-                    list.map((item) => (
-                      <div
-                        key={item.id}
-                        className={`flex items-center justify-between p-3 rounded-lg border ${group.boxClass}`}
-                      >
-                        <span className="text-sm break-all pr-2">{item.value}</span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleDelete(item.id)}
-                          className="shrink-0 text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                          aria-label={`删除 ${item.value}`}
-                        >
-                          <BiTrash />
-                        </Button>
-                      </div>
-                    ))
-                  )}
-                </div>
+          <div className="space-y-2">
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold">
+              <ActiveIcon className={activeGroup.textClass} />
+              <span>
+                {activeGroup.label} ({activeList.length})
+              </span>
+            </h3>
+            {activeList.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 py-8 text-center text-muted-foreground dark:border-neutral-800 dark:bg-white/[0.02]">
+                <p className="text-xs">{activeGroup.empty}</p>
               </div>
-            )
-          })}
-        </div>
+            ) : (
+              activeList.map((item) => (
+                <div
+                  key={item.id}
+                  className={`flex items-center justify-between rounded-lg border p-3 ${activeGroup.boxClass}`}
+                >
+                  <span className="pr-2 text-sm break-all">{item.value}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleDelete(item.id)}
+                    className="shrink-0 text-rose-500 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/30"
+                    aria-label={`删除 ${item.value}`}
+                  >
+                    <BiTrash />
+                  </Button>
+                </div>
+              ))
+            )}
+          </div>
         )}
       </CardContent>
     </Card>

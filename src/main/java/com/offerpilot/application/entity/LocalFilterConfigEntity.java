@@ -58,6 +58,13 @@ public class LocalFilterConfigEntity {
      */
     private String relevanceExclude;
 
+    /**
+     * 投递方向白名单（逗号分隔，2026-12-09 新增）。
+     * <p>方向闸门改为"只投这些方向"：岗位标题必须命中其中之一，
+     * 否则跳过。排除类需求交给黑名单，不再用内置排除词表。</p>
+     */
+    private String relevanceInclude;
+
     /** 更新时间 */
     private LocalDateTime updatedAt;
 }
