@@ -68,13 +68,10 @@ public class BlacklistService {
      * 三个平台都能命中；历史上按平台分开存的数据也不会失效。</p>
      */
     public List<BlacklistEntity> list(String platform, String type) {
+        // 2026-12-09 彻底统一：黑名单只有一份全局数据，platform 参数仅为兼容旧调用保留，
+        // 不再参与过滤（历史分平台数据已在迁移中合并为 'all'）。
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        if (platform == null || platform.isBlank()) {
-            wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM);
-        } else {
-            wrapper.and(w -> w.eq(BlacklistEntity::getPlatform, platform)
-                    .or().eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM));
-        }
+        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM);
         if (type != null && !type.isBlank()) {
             wrapper.eq(BlacklistEntity::getType, type);
         }
@@ -93,19 +90,21 @@ public class BlacklistService {
      * @return true 表示真的插入了；已存在或值为空返回 false
      */
     public boolean add(String platform, String type, String value) {
-        if (platform == null || type == null || value == null) {
+        // 2026-12-09：黑名单只有一个全局池，无论前端从哪个平台页面提交，
+        // 一律写 platform='all'；platform 参数仅为兼容旧 API 保留。
+        if (type == null || value == null) {
             return false;
         }
         String trimmed = value.trim();
         if (trimmed.isEmpty()) {
             return false;
         }
-        if (exists(platform, type, trimmed)) {
+        if (exists(GLOBAL_PLATFORM, type, trimmed)) {
             return false;
         }
 
         BlacklistEntity entity = new BlacklistEntity();
-        entity.setPlatform(platform);
+        entity.setPlatform(GLOBAL_PLATFORM);
         entity.setType(type);
         entity.setValue(trimmed);
         entity.setCreatedAt(LocalDateTime.now());
@@ -136,24 +135,24 @@ public class BlacklistService {
         return blacklistMapper.selectCount(wrapper) > 0;
     }
 
-    /** 按 id 删除（前端单条删除走这条，跨平台也不会误删） */
+    /** 按 id 删除（黑名单已全局化，platform 不再参与条件） */
     public boolean removeById(String platform, Long id) {
         if (id == null) {
             return false;
         }
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM)
                 .eq(BlacklistEntity::getId, id);
         return blacklistMapper.delete(wrapper) > 0;
     }
 
-    /** 按值删除 */
+    /** 按值删除（同样只认全局池） */
     public boolean remove(String platform, String type, String value) {
         if (value == null) {
             return false;
         }
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM)
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value.trim());
         return blacklistMapper.delete(wrapper) > 0;

@@ -55,11 +55,6 @@ interface BossOptions {
   stage: BossOption[]
 }
 
-interface BlacklistItem {
-  id: number
-  value: string
-  type: string
-}
 
 export default function BossPage() {
   const [config, setConfig] = useState<BossConfig>({
@@ -97,9 +92,6 @@ export default function BossPage() {
     scale: [],
     stage: [],
   })
-  const [blacklist, setBlacklist] = useState<BlacklistItem[]>([])
-  const [newBlacklistKeyword, setNewBlacklistKeyword] = useState('')
-  const [blacklistType, setBlacklistType] = useState('company') // 默认为公司
   const [loading, setLoading] = useState(true)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [loginTip, setLoginTip] = useState<string | null>(null)
@@ -182,7 +174,6 @@ export default function BossPage() {
       const data = await response.json()
 
       console.log('Fetched data:', data)
-      console.log('Blacklist:', data.blacklist)
 
       if (data.config) {
         // 规范化职位类型：后端可能返回单值或括号列表，此处取第一个值用于下拉回显
@@ -334,15 +325,6 @@ export default function BossPage() {
         setSelectedStage(toCodes(data.options.stage || [], parseListString(data.config?.stage)))
         setSelectedSalary(toCodes(data.options.salary || [], parseListString(data.config?.salary)))
       }
-      if (data.blacklist) {
-        // 兼容处理：将type为'boss'的旧数据视为'company'
-        const normalizedBlacklist = data.blacklist.map((item: BlacklistItem) => ({
-          ...item,
-          type: item.type === 'boss' ? 'company' : item.type
-        }))
-        console.log('Normalized blacklist:', normalizedBlacklist)
-        setBlacklist(normalizedBlacklist)
-      }
     } catch (error) {
       console.error('Failed to fetch data:', error)
     } finally {
@@ -487,54 +469,7 @@ export default function BossPage() {
     }
   }
 
-  const handleAddBlacklist = async () => {
-    if (!newBlacklistKeyword.trim()) {
-      // 输入为空：不弹框，直接返回
-      return
-    }
 
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/config/blacklist`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          value: newBlacklistKeyword,
-          type: blacklistType, // 使用选中的类型
-        }),
-      })
-
-      if (response.ok) {
-        setNewBlacklistKeyword('')
-        fetchAllData()
-      } else {
-        // 添加失败：不弹框
-        console.warn('添加黑名单失败：后端返回非 2xx 状态')
-      }
-    } catch (error) {
-      console.error('Failed to add blacklist:', error)
-      // 添加失败：不弹框
-    }
-  }
-
-  const handleDeleteBlacklist = async (id: number) => {
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/config/blacklist/${id}`, {
-        method: 'DELETE',
-      })
-
-      if (response.ok) {
-        fetchAllData()
-      } else {
-        // 删除失败：不弹框
-        console.warn('删除黑名单失败：后端返回非 2xx 状态')
-      }
-    } catch (error) {
-      console.error('Failed to delete blacklist:', error)
-      // 删除失败：不弹框
-    }
-  }
 
   const handleStartDelivery = async () => {
     try {
@@ -793,7 +728,6 @@ export default function BossPage() {
           <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
           <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
           <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
-          <TabsTrigger value="blacklist" className="flex-1 text-xs sm:text-sm">黑名单管理</TabsTrigger>
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-4">
@@ -974,149 +908,6 @@ export default function BossPage() {
         </Card>
         </TabsContent>
 
-        <TabsContent value="blacklist" className="space-y-6 mt-4">
-        {/* 黑名单管理 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-8 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiSearch className="text-primary" />
-              黑名单管理 ({blacklist.length} 条)
-            </CardTitle>
-            <CardDescription>添加或删除不想投递的公司、职位或HR</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-6">
-              {/* 添加黑名单 */}
-              <div className="flex gap-2">
-                <Select
-                  value={blacklistType}
-                  onChange={(e) => setBlacklistType(e.target.value)}
-                  className="w-32"
-                >
-                  <option value="company">公司</option>
-                  <option value="job">岗位</option>
-                  <option value="recruiter">HR</option>
-                </Select>
-                <Input
-                  value={newBlacklistKeyword}
-                  onChange={(e) => setNewBlacklistKeyword(e.target.value)}
-                  placeholder={`输入${blacklistType === 'company' ? '公司名称' : blacklistType === 'job' ? '岗位关键词' : 'HR职位'}关键词`}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      handleAddBlacklist()
-                    }
-                  }}
-                />
-                <Button onClick={handleAddBlacklist} className="whitespace-nowrap">
-                  <BiPlus />
-                  添加
-                </Button>
-              </div>
-
-              {/* 黑名单列表 - 按类型分组显示 */}
-              <div className="space-y-6">
-                {/* 公司黑名单 */}
-                <div>
-                  <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-                    <BiBuilding className="text-orange-500" />
-                    <span>公司黑名单 ({blacklist.filter(item => item.type === 'company').length})</span>
-                  </h3>
-                  <div className="space-y-2">
-                    {blacklist.filter(item => item.type === 'company').length === 0 ? (
-                      <div className="text-center py-4 text-muted-foreground bg-muted/30 rounded-lg">
-                        <p className="text-xs">暂无公司黑名单</p>
-                      </div>
-                    ) : (
-                      blacklist.filter(item => item.type === 'company').map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between p-3 bg-orange-50 dark:bg-orange-950/20 rounded-lg border border-orange-200 dark:border-orange-800"
-                        >
-                          <span className="text-sm">{item.value}</span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleDeleteBlacklist(item.id)}
-                            className="text-red-500 hover:text-red-700 hover:bg-red-50"
-                          >
-                            <BiTrash />
-                          </Button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-
-                {/* 岗位黑名单 */}
-                <div>
-                  <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-                    <BiBriefcase className="text-teal-600 dark:text-teal-400" />
-                    <span>岗位黑名单 ({blacklist.filter(item => item.type === 'job').length})</span>
-                  </h3>
-                  <div className="space-y-2">
-                    {blacklist.filter(item => item.type === 'job').length === 0 ? (
-                      <div className="text-center py-4 text-muted-foreground bg-muted/30 rounded-lg">
-                        <p className="text-xs">暂无岗位黑名单</p>
-                      </div>
-                    ) : (
-                      blacklist.filter(item => item.type === 'job').map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between p-3 bg-teal-50 dark:bg-teal-950/20 rounded-lg border border-teal-200 dark:border-teal-800"
-                        >
-                          <span className="text-sm">{item.value}</span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleDeleteBlacklist(item.id)}
-                            className="text-red-500 hover:text-red-700 hover:bg-red-50"
-                          >
-                            <BiTrash />
-                          </Button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-
-                {/* HR黑名单 */}
-                <div>
-                  <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-                    <BiSearch className="text-green-500" />
-                    <span>HR黑名单 ({blacklist.filter(item => item.type === 'recruiter').length})</span>
-                  </h3>
-                  <div className="space-y-2">
-                    {blacklist.filter(item => item.type === 'recruiter').length === 0 ? (
-                      <div className="text-center py-4 text-muted-foreground bg-muted/30 rounded-lg">
-                        <p className="text-xs">暂无HR黑名单</p>
-                      </div>
-                    ) : (
-                      blacklist.filter(item => item.type === 'recruiter').map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between p-3 bg-green-50 dark:bg-green-950/20 rounded-lg border border-green-200 dark:border-green-800"
-                        >
-                          <span className="text-sm">{item.value}</span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleDeleteBlacklist(item.id)}
-                            className="text-red-500 hover:text-red-700 hover:bg-red-50"
-                          >
-                            <BiTrash />
-                          </Button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        
-        </TabsContent>
       </Tabs>
 
       {/* 统计卡片已移除 */}

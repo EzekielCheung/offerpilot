@@ -448,7 +448,6 @@ export default function ZhilianPage() {
           <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
           <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
           <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
-          <TabsTrigger value="blacklist" className="flex-1 text-xs sm:text-sm">黑名单管理</TabsTrigger>
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-4">
@@ -572,10 +571,6 @@ export default function ZhilianPage() {
           </Card>
         </TabsContent>
 
-          <TabsContent value="blacklist" className="space-y-6 mt-4">
-          {/* 黑名单：结构化面板，与 Boss 一致（公司/岗位/HR 分组 + 单条增删） */}
-          <BlacklistPanel platform="zhilian" title="黑名单管理" />
-          </TabsContent>
       </Tabs>
 
       {/* 退出确认弹框 */}
