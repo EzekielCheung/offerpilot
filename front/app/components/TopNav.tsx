@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { useEffect, useState } from 'react'
-import { BiBriefcase, BiSearch, BiUserCircle, BiMoon, BiSun, BiGroup } from 'react-icons/bi'
+import { BiBriefcase, BiSearch, BiUserCircle, BiMoon, BiSun, BiGroup, BiFilterAlt } from 'react-icons/bi'
 import { motion } from 'framer-motion'
 import { useTheme } from 'next-themes'
 import { API_BASE } from '@/lib/api'
@@ -18,6 +18,7 @@ const NAV_ITEMS = [
   { href: '/boss', icon: BiBriefcase, label: 'Boss直聘' },
   { href: '/liepin', icon: BiSearch, label: '猎聘' },
   { href: '/zhilian', icon: BiUserCircle, label: '智联招聘' },
+  { href: '/filter', icon: BiFilterAlt, label: '本地判定' },
   { href: '/accounts', icon: BiGroup, label: '账号管理' },
 ]
 

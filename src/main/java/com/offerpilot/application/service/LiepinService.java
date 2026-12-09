@@ -58,6 +58,7 @@ public class LiepinService {
                 " hr_name           VARCHAR(50)," +
                 " hr_title          VARCHAR(100)," +
                 " hr_im_id          VARCHAR(64)," +
+                " hr_active         VARCHAR(50)," +
                 " delivered         INTEGER DEFAULT 0," +
                 " create_time       DATETIME," +
                 " update_time       DATETIME" +
@@ -91,6 +92,9 @@ public class LiepinService {
             SqliteSchemaSupport.ensureColumns(conn, "liepin_config",
                     SqliteSchemaSupport.columnsOf("TEXT",
                             "experience", "degree", "company_size", "activity", "blacklist"));
+            // 兼容旧库：2026-12-09 起 hr_active 参与本地活跃度判定，老库需要补列。
+            SqliteSchemaSupport.ensureColumns(conn, "liepin_data",
+                    SqliteSchemaSupport.columnsOf("TEXT", "hr_active"));
             // 兼容旧库：尝试移除无数据列（SQLite 3.35+ 支持；不支持则忽略错误）
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_function"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}

@@ -373,6 +373,35 @@ public final class JobRelevance {
     }
 
     /**
+     * 只判"自定义方向排除词"（2026-12-09 新增）。
+     *
+     * <p>内置词库已经覆盖了销售/外包/产品经理/测试/机器人等大类，但用户可能还有
+     * 自己特别不想投的方向（如某个细分行业词）。这些词放在本地判定配置里，
+     * 命中即跳过，与内置规则的判定顺序无关——先过自定义，再过内置。</p>
+     *
+     * @param jobTitle     岗位标题
+     * @param extraExclude 自定义排除词（已拆分好的列表，可为 null）
+     * @return null 表示通过；否则返回跳过原因
+     */
+    public static String extraExcludeReason(String jobTitle, List<String> extraExclude) {
+        if (jobTitle == null || jobTitle.trim().isEmpty()
+                || extraExclude == null || extraExclude.isEmpty()) {
+            return null;
+        }
+        String t = normalize(jobTitle);
+        for (String kw : extraExclude) {
+            if (kw == null || kw.trim().isEmpty()) {
+                continue;
+            }
+            String k = normalize(kw);
+            if (!k.isEmpty() && t.contains(k)) {
+                return "方向排除词命中【" + kw.trim() + "】";
+            }
+        }
+        return null;
+    }
+
+    /**
      * 标题是否需要读 JD 正文二次确认（2026-12-04）。
      *
      * @return true 表示标题命中泛岗位词（python/开发工程师/智能化工程师/算法工程师/技术专员）

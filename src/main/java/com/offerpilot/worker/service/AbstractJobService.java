@@ -131,6 +131,19 @@ public abstract class AbstractJobService<C> implements JobPlatformService {
         return false;
     }
 
+    /**
+     * 连续多少轮 0 产出后判定"候选池已投空"并收尾。
+     *
+     * <p>默认 {@link #MAX_IDLE_ROUNDS}（3 轮）。但"轮"的含金量各平台不同：
+     * 智联/Boss 一轮会跑完全部关键词，3 轮 = 完整扫了 3 遍；
+     * 猎聘把「关键词 × 城市」拆成 60 个组合、每轮只跑 10 个，
+     * 3 轮才 30 个组合就被判投空，剩下一半组合永远跑不到 ——
+     * 表现就是"投着投着不动了"。猎聘覆盖本方法，改成跑完一整圈才开始计数。</p>
+     */
+    protected int maxIdleRounds() {
+        return MAX_IDLE_ROUNDS;
+    }
+
     /** status 附加字段（封禁信息、第三态等） */
     protected void addStatusExtras(Map<String, Object> status) {
     }
@@ -308,10 +321,12 @@ public abstract class AbstractJobService<C> implements JobPlatformService {
 
                 idleRounds = outcome.delivered <= 0 ? idleRounds + 1 : 0;
                 boolean underRoundCap = autoContinueRound + 1 < AUTO_CONTINUE_MAX_ROUNDS;
-                if (!autoContinue || !underRoundCap || idleRounds >= MAX_IDLE_ROUNDS) {
+                // 只取一次：子类实现可能会读配置库，不要在条件与分支里各调一遍
+                int maxIdle = maxIdleRounds();
+                if (!autoContinue || !underRoundCap || idleRounds >= maxIdle) {
                     if (!autoContinue) {
                         progress.accept(JobProgressMessage.info(getPlatformName(), "已关闭自动续跑，本次任务收尾"));
-                    } else if (idleRounds >= MAX_IDLE_ROUNDS) {
+                    } else if (idleRounds >= maxIdle) {
                         log.info("[{}] 连续 {} 轮 0 投递，判定候选池已投空，主动收尾",
                                 getPlatformName(), idleRounds);
                         progress.accept(JobProgressMessage.info(getPlatformName(),
@@ -328,7 +343,7 @@ public abstract class AbstractJobService<C> implements JobPlatformService {
                 autoContinueRound++;
                 progress.accept(JobProgressMessage.info(getPlatformName(),
                         String.format("第 %d 轮已跑完，%d 分钟后自动开始第 %d 轮（点「停止投递」可随时取消）",
-                                roundsDone, AUTO_CONTINUE_REST_MS / 60000, roundsDone + 1)));
+                                roundsDone, Math.max(1, autoContinueRestMs() / 60000), roundsDone + 1)));
                 if (!sleepForAutoContinue()) {
                     stopRequested = true;
                     break;
@@ -456,9 +471,18 @@ public abstract class AbstractJobService<C> implements JobPlatformService {
 
     // ===================== 公共方法 =====================
 
+    /**
+     * 轮间休整时长。默认 {@link #AUTO_CONTINUE_REST_MS}（3 分钟）。
+     * <p>子类可覆盖：猎聘连续轮转时验证页出现得更频繁，休整拉长到 5-9 分钟随机，
+     * 避免"每 3 分钟准点重新开搜"这种过于规律的节奏。</p>
+     */
+    protected long autoContinueRestMs() {
+        return AUTO_CONTINUE_REST_MS;
+    }
+
     /** 轮间休整：暂停时倒计时冻结，恢复后不补等；停止可随时打断 */
     protected final boolean sleepForAutoContinue() {
-        long deadline = System.currentTimeMillis() + AUTO_CONTINUE_REST_MS;
+        long deadline = System.currentTimeMillis() + autoContinueRestMs();
         while (System.currentTimeMillis() < deadline) {
             pauseGate.awaitIfPaused(getPlatformName(), this::shouldStop,
                     () -> playwrightManager.heartbeat(getPlatformName()));

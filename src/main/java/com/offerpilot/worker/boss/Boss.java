@@ -77,6 +77,18 @@ public class Boss {
     /** 风控参数配置：每轮 prepare 时按最新 config 表重建 riskGuard，实现热更新 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.offerpilot.worker.utils.RiskConfig riskConfig;
+    /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.offerpilot.application.service.LocalFilterService localFilterService;
+
+    /** 单轮最多跑多少个搜索组合（2026-12-09，与猎聘/智联口径一致） */
+    public static final int MAX_COMBOS_PER_ROUND = 8;
+
+    /**
+     * 组合轮转游标（static：Boss 由 JobService 每轮新建实例，实例字段会被重置成 0）。
+     * <p>没有它时，组合展开后一轮上千个，每轮都从第一个开始、后面的永远跑不到。</p>
+     */
+    private static volatile int comboRotation = 0;
     /**
      * 安全验证没通过（超时/无人处理）时置位，让整轮任务停下来。
      * <p>以前是"跳过当前关键词继续下一个"，结果一路换关键词反复撞验证页，
@@ -467,6 +479,37 @@ public class Boss {
         dailyLimitReached = false;
         localQuotaReached = false;
         navigationCount = 0;
+        // 2026-12-09：搜索维度 = 关键词 × 城市 × 工作年限 × 学历。
+        //
+        // 职责拆分（用户定稿）：
+        //   * 平台配置（boss_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
+        //   * 本地判定配置（local_filter_config）→ 只管【投不投】，在 localFilterSkipReason 里判。
+        // 所以维度取自 config.getExperience()/getDegree()（本身就是 List<String>）。
+        //
+        // 活跃度不参与展开：Boss 搜索 URL 没有活跃度参数，展开只会重复请求同一批结果。
+        java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> allCombos =
+                com.offerpilot.worker.utils.SearchCombos.expand(
+                        config.getKeywords(), config.getCityCode(),
+                        config.getExperience(),
+                        config.getDegree(),
+                        java.util.List.of());
+        int totalCombos = allCombos.size();
+        if (totalCombos == 0) {
+            progressCallback.accept("未配置关键词，执行结束", 0, 0);
+            return resultList.size();
+        }
+        log.info("[Boss] 搜索组合展开：{} 个组合", totalCombos);
+        // 分批轮转：一轮只跑 MAX_COMBOS_PER_ROUND 个组合，游标在每处理完一个后推进
+        int startIdx = comboRotation % totalCombos;
+        int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
+        if (runCount < totalCombos) {
+            log.info("[Boss] 本轮按轮转取 {} 个组合（全量 {} 个，从第 {} 个开始），剩余下一轮继续",
+                    runCount, totalCombos, startIdx + 1);
+        }
+        java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> roundCombos = new java.util.ArrayList<>();
+        for (int i = 0; i < runCount; i++) {
+            roundCombos.add(allCombos.get((startIdx + i) % totalCombos));
+        }
         for (String cityCode : config.getCityCode()) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 progressCallback.accept("用户取消投递", 0, 0);
@@ -484,7 +527,17 @@ public class Boss {
             }
             // 投满一批不再结束任务：canDeliver 内部会休整后继续（恒返回 true）
             riskGuard.canDeliver();
-            postJobByCity(cityCode);
+            // 取本轮切片里属于本城市的组合（保持 expand 的顺序）
+            java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> cityCombos = new java.util.ArrayList<>();
+            for (com.offerpilot.worker.utils.SearchCombos.Combo c : roundCombos) {
+                if (java.util.Objects.equals(c.city, cityCode)) {
+                    cityCombos.add(c);
+                }
+            }
+            if (cityCombos.isEmpty()) {
+                continue;
+            }
+            postJobByCity(cityCode, cityCombos, totalCombos);
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 progressCallback.accept("用户取消投递", 0, 0);
                 break;
@@ -609,9 +662,15 @@ public class Boss {
         return result;
     }
 
-    private void postJobByCity(String cityCode) {
-        String searchUrl = getSearchUrl(cityCode);
-        for (String keyword : config.getKeywords()) {
+    private void postJobByCity(String cityCode,
+                               java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> combos,
+                               int totalCombos) {
+        for (com.offerpilot.worker.utils.SearchCombos.Combo combo : combos) {
+            String keyword = combo.keyword;
+            // 2026-12-09：每个组合的年限/学历单独下发，URL 必须在循环内按 combo 重算
+            String searchUrl = buildSearchUrl(config, cityCode, combo.experience, combo.degree, null);
+            // 开始处理前推进游标：中途因配额/封禁/停止 return 时，这个组合不会被重复或永久跳过
+            comboRotation = (combo.index + 1) % totalCombos;
             // 检查是否需要停止
             if (shouldStopCallback.get()) {
                 progressCallback.accept("用户取消投递", 0, 0);
@@ -879,6 +938,10 @@ public class Boss {
                 // （"保定雄县白洋淀温泉城" / "保定安新县中国大唐集团雄安总部"），
                 // 所以两个字段必须一起看，少一个就会漏判。
                 String jobAreaRaw = null;
+                // 本地判定用字段（2026-12-09）：站点层已不下发筛选，三项都由本地判
+                String jobExp = null;
+                String jobDeg = null;
+                String jobScale = null;
 
                 if (detailResp != null) {
                     try {
@@ -904,6 +967,9 @@ public class Boss {
                             if (!city.isEmpty()) tags.add(city);
                             if (!exp.isEmpty()) tags.add(exp);
                             if (!deg.isEmpty()) tags.add(deg);
+                            // 本地判定用：经验/学历原文
+                            jobExp = exp;
+                            jobDeg = deg;
                             jobDesc = jobInfo.optString("postDescription", "");
                             // 地域过滤用：locationName(地级市) + address(含区县) 一起拼
                             jobAreaRaw = city + " " + jobInfo.optString("address", "");
@@ -919,6 +985,8 @@ public class Boss {
 
                         if (brand != null) {
                             bossCompany = brand.optString("brandName", "");
+                            // 企业规模：brandComInfo.scaleName（如 "1000-9999人"），本地规模判定用
+                            jobScale = brand.optString("scaleName", "");
                         }
                     } catch (Throwable e) {
                         log.debug("点击卡片后解析岗位详情用于过滤失败：{}", e.getMessage());
@@ -983,12 +1051,18 @@ public class Boss {
                 // 「今日 / 一日内 / 三日内」三档才放行，其余（本周、本月、2周内、半年前、一年内……）
                 // 一律跳过。2026-12-04 从枚举白名单改为解析新鲜度等级，站点换文案不再漏判。
                 // 活跃描述为空或认不出时不当作不活跃，避免把解析失败的岗位全部误杀。
-                if (Boolean.TRUE.equals(config.getFilterDeadHR()) && bossActive != null
-                        && !bossActive.isEmpty()
+                // 活跃度：2026-12-09 起以统一「本地判定」配置为准（activity），
+                // 未配置时退回旧的 filter_dead_hr 开关 + 三日内阈值，保证老配置行为不变。
+                int activeMaxLevel = activeFreshMaxLevel();
+                if (activeMaxLevel < 0 && Boolean.TRUE.equals(config.getFilterDeadHR())) {
+                    activeMaxLevel = ACTIVE_FRESH_MAX_LEVEL;
+                }
+                if (activeMaxLevel >= 0 && bossActive != null && !bossActive.isEmpty()
                         && !com.offerpilot.worker.utils.ActivityFreshness.within(
-                                bossActive, ACTIVE_FRESH_MAX_LEVEL)) {
-                    log.info("被过滤：HR活跃状态不在【今日/一日内/三日内】 | 公司：{} | 岗位：{} | 活跃：{}",
-                            bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossActive);
+                                bossActive, activeMaxLevel)) {
+                    log.info("被过滤：HR活跃状态不满足本地判定 | 公司：{} | 岗位：{} | 活跃：{} | 要求：{}",
+                            bossCompany != null ? bossCompany : "", jobName != null ? jobName : "",
+                            bossActive, lf().getActivity());
                     continue;
                 }
                 if (bossCompany != null && blackCompanies != null && blackCompanies.stream().anyMatch(bossCompany::contains)) {
@@ -1020,7 +1094,24 @@ public class Boss {
 
                 // 方向闸门：Boss 里"大模型评测/AI数据标注/大模型技术支持/AIGC内容创作"这类岗位标题都带关键词，
                 // 光靠数据库黑名单挡不干净。命中销售/外包/设计/评测/标注等硬排除词，或标题没命中技术方向词，一律跳过。
-                String relevanceSkip = JobRelevance.skipReason(jobName, null);
+                // 本地判定（2026-12-09）：学历 / 经验 / 企业规模 / 薪资。
+                // 站点层已不再下发这些筛选参数，全部改由统一的「本地判定」配置决定。
+                String localSkip = localFilterSkipReason(jobSalary, jobDeg, jobExp, jobScale);
+                if (localSkip != null) {
+                    log.info("被过滤：{} | 公司：{} | 岗位：{}", localSkip, bossCompany != null ? bossCompany : "", jobName != null ? jobName : "");
+                    continue;
+                }
+
+                // 2026-12-09：方向闸门开关生效；先判自定义排除词，再走内置词库
+                String relevanceSkip = null;
+                com.offerpilot.application.entity.LocalFilterConfigEntity blf = lf();
+                if (blf.getRelevance() == null || blf.getRelevance() == 1) {
+                    relevanceSkip = JobRelevance.extraExcludeReason(
+                            jobName, com.offerpilot.application.service.LocalFilterService.split(blf.getRelevanceExclude()));
+                    if (relevanceSkip == null) {
+                        relevanceSkip = JobRelevance.skipReason(jobName, null);
+                    }
+                }
                 if (relevanceSkip != null) {
                     log.info("被过滤：{} | 公司：{} | 岗位：{}", relevanceSkip, bossCompany != null ? bossCompany : "", jobName != null ? jobName : "");
                     continue;
@@ -1387,24 +1478,48 @@ public class Boss {
         return null;
     }
 
+    /**
+     * 构造岗位列表 URL：<b>只带城市，不带任何筛选参数</b>（2026-12-09 起）。
+     *
+     * <p>站点筛选是单档精确匹配，会把相邻档位（「经验不限」「其他规模」等）提前排除，
+     * 实测表现为"配了筛选反而投不出去"。现在站点只负责按关键词 + 城市搜到岗位，
+     * 学历/经验/规模/薪资全部由 {@link #localFilterSkipReason} 读取统一配置在本地判定。</p>
+     */
     public static String buildSearchUrl(BossConfig config, String cityCode) {
+        return buildSearchUrl(config, cityCode, null, null, null);
+    }
+
+    /**
+     * 带单值筛选的搜索 URL（2026-12-09）。
+     * <p>组合展开后每个维度只有一个值，这里把它带给站点，让站点侧也按这一档检索。
+     * 值为 null / 空 / 「不限」时不带该参数（"不限"是配置里的一个取值，
+     * 站点没有对应档位，交给本地判定）。</p>
+     */
+    public static String buildSearchUrl(BossConfig config, String cityCode,
+                                        String experience, String degree, String scale) {
         String baseUrl = "https://www.zhipin.com/web/geek/jobs";
         if (config == null) {
             return baseUrl;
         }
         List<String> params = new ArrayList<>();
         addParam(params, JobUtils.appendParam("city", cityCode));
-        addParam(params, JobUtils.appendParam("jobType", config.getJobType()));
-        addParam(params, JobUtils.appendListParam("salary", config.getSalary()));
-        addParam(params, JobUtils.appendListParam("experience", config.getExperience()));
-        addParam(params, JobUtils.appendListParam("degree", config.getDegree()));
-        addParam(params, JobUtils.appendListParam("scale", config.getScale()));
-        addParam(params, JobUtils.appendListParam("industry", config.getIndustry()));
-        addParam(params, JobUtils.appendListParam("stage", config.getStage()));
+        if (hasValue(experience)) {
+            addParam(params, JobUtils.appendListParam("experience", List.of(experience)));
+        }
+        if (hasValue(degree)) {
+            addParam(params, JobUtils.appendListParam("degree", List.of(degree)));
+        }
+        if (hasValue(scale)) {
+            addParam(params, JobUtils.appendListParam("scale", List.of(scale)));
+        }
         if (params.isEmpty()) {
             return baseUrl;
         }
         return baseUrl + "?" + String.join("&", params);
+    }
+
+    private static boolean hasValue(String v) {
+        return v != null && !v.trim().isEmpty() && !"不限".equals(v.trim());
     }
 
     private static void addParam(List<String> params, String param) {
@@ -1414,9 +1529,75 @@ public class Boss {
         params.add(param.startsWith("&") ? param.substring(1) : param);
     }
 
-    private String getSearchUrl(String cityCode) {
-        return buildSearchUrl(config, cityCode);
+    /**
+     * 统一活跃度配置 → 新鲜度等级上限。
+     * <p>"一天以内"=今日及更近，"三天以内"=三日内，"一周以内"=本周内；
+     * 返回 -1 表示不限（不筛）。</p>
+     */
+    private int activeFreshMaxLevel() {
+        java.util.List<String> sel = com.offerpilot.application.service.LocalFilterService.split(lf().getActivity());
+        if (sel.isEmpty()) {
+            return -1;
+        }
+        // 活跃度没有"岗位标注不限"这种文案，勾「不限」等价于不限制（与经验/学历语义不同）
+        if (sel.contains("不限")) {
+            return -1;
+        }
+        int max = -1;
+        for (String s : sel) {
+            if (s.contains("一天") || s.contains("今日") || s.contains("一天以内")) {
+                max = Math.max(max, com.offerpilot.worker.utils.ActivityFreshness.TODAY);
+            } else if (s.contains("三天") || s.contains("3日")) {
+                max = Math.max(max, com.offerpilot.worker.utils.ActivityFreshness.THREE_DAYS);
+            } else if (s.contains("一周") || s.contains("7日") || s.contains("本周")) {
+                max = Math.max(max, com.offerpilot.worker.utils.ActivityFreshness.WEEK);
+            } else if (s.contains("一个月") || s.contains("30日")) {
+                max = Math.max(max, com.offerpilot.worker.utils.ActivityFreshness.STALE);
+            }
+        }
+        return max;
     }
+
+    /** 读取统一本地判定配置；未注入时返回空对象（等价"全部不限"） */
+    private com.offerpilot.application.entity.LocalFilterConfigEntity lf() {
+        if (localFilterService == null) {
+            return new com.offerpilot.application.entity.LocalFilterConfigEntity();
+        }
+        return localFilterService.get();
+    }
+
+    /**
+     * 学历 / 经验 / 企业规模 / 薪资 的本地判定（2026-12-09 新增）。
+     *
+     * <p>背景：站点层已不再下发任何筛选参数。Boss 的档位枚举与统一配置不同名
+     * （站点写 "0-20人"、"1000-9999人"，配置写 "1-49人"、"1000-2000人"），
+     * 所以规模不能做字符串精确匹配，必须解析成人数区间后按交集判定，否则全部误杀。</p>
+     *
+     * @return null 表示通过；否则返回跳过原因
+     */
+    private String localFilterSkipReason(String salaryText, String degree, String exp, String scale) {
+        // 2026-12-09：统一走 LocalFilterMatcher —— 学历按等级、年限/规模/薪资按区间交集，
+        // 不再用字符串 contains / equals 比对（Boss 的 "0-20人" 与配置 "1-49人" 现在按区间求交）。
+        com.offerpilot.application.entity.LocalFilterConfigEntity f = lf();
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchDegree(
+                com.offerpilot.application.service.LocalFilterService.split(f.getDegree()), degree)) {
+            return "学历要求【" + degree + "】不在所选范围";
+        }
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchExperience(
+                com.offerpilot.application.service.LocalFilterService.split(f.getExperience()), exp)) {
+            return "工作年限【" + exp + "】不在所选范围";
+        }
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchCompanySize(
+                com.offerpilot.application.service.LocalFilterService.split(f.getCompanySize()), scale)) {
+            return "公司人数【" + scale + "】不在所选范围";
+        }
+        return com.offerpilot.worker.utils.LocalFilterMatcher.salarySkipReason(
+                f.getSalaryMin(), f.getSalaryMax(), salaryText);
+    }
+
+
+
+
 
     /**
      * 进入岗位列表页。

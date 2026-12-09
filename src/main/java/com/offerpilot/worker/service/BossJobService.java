@@ -32,15 +32,41 @@ public class BossJobService extends AbstractJobService<BossConfig> {
     private final ConfigService configService;
     private final ObjectProvider<Boss> bossProvider;
     private final BossService bossService;
+    private final com.offerpilot.application.service.LocalFilterService localFilterService;
 
     public BossJobService(PlaywrightManager playwrightManager, StartCooldown startCooldown,
                           TaskStateStore taskStateStore, DeliveryPauseGate pauseGate,
                           ConfigService configService, ObjectProvider<Boss> bossProvider,
-                          BossService bossService) {
+                          BossService bossService,
+                          com.offerpilot.application.service.LocalFilterService localFilterService) {
         super(playwrightManager, startCooldown, taskStateStore, pauseGate);
         this.configService = configService;
         this.bossProvider = bossProvider;
         this.bossService = bossService;
+        this.localFilterService = localFilterService;
+    }
+
+    /**
+     * 空转阈值按"跑完整圈"折算（2026-12-09）。语义同智联：组合总量上千、
+     * 一轮只跑 {@link Boss#MAX_COMBOS_PER_ROUND} 个，默认 3 轮空转会把任务提前收掉。
+     */
+    @Override
+    protected int maxIdleRounds() {
+        try {
+            BossConfig cfg = configService.getBossConfig();
+            int kw = cfg.getKeywords() == null ? 0 : cfg.getKeywords().size();
+            int city = (cfg.getCityCode() == null || cfg.getCityCode().isEmpty()) ? 1 : cfg.getCityCode().size();
+            // 维度取自【平台筛选配置】而不是本地判定配置 —— 搜索归平台配置管。
+            // Boss 的 experience/degree 本身就是 List<String>，直接用 size。
+            int exp = (cfg.getExperience() == null || cfg.getExperience().isEmpty()) ? 1 : cfg.getExperience().size();
+            int deg = (cfg.getDegree() == null || cfg.getDegree().isEmpty()) ? 1 : cfg.getDegree().size();
+            // 活跃度不参与组合展开（Boss 搜索 URL 没有活跃度参数），这里也不计入
+            int total = Math.max(1, kw * city * exp * deg);
+            int rounds = (int) Math.ceil(total / (double) Boss.MAX_COMBOS_PER_ROUND);
+            return Math.max(MAX_IDLE_ROUNDS, rounds + 2);
+        } catch (Exception e) {
+            return MAX_IDLE_ROUNDS;
+        }
     }
 
     /** 本次任务的「已沟通」集合，跨轮共享（Boss 是 prototype） */

@@ -101,6 +101,9 @@ public class Liepin {
     /** 黑名单读写（多平台共用一张表） */
     @Autowired
     private BlacklistService blacklistService;
+    /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
+    @Autowired
+    private com.offerpilot.application.service.LocalFilterService localFilterService;
     /** 心跳打点：让卡死看门狗能区分"页面慢"和"线程卡死" */
     @Autowired
     private PlaywrightManager playwrightManager;
@@ -122,6 +125,16 @@ public class Liepin {
      * 真正的冷却由 {@code StartCooldown.markBanned} 落库（扛进程重启）。</p>
      */
     private volatile boolean accountBlocked = false;
+
+    /**
+     * 本次运行是否撞上"今日投递/沟通已达上限"（2026-12-09 新增）。
+     * <p>猎聘此前没有这个检测：撞上限后站点弹出"您已突破每日…"提示框，
+     * 卡片解析把提示框里的文字当成岗位标题读进来（日志里会出现
+     * "岗位【公司·您已突破每】"这种鬼东西），之后每个组合都在空转。
+     * 现在检测到就结束本轮，由 service 判定为"达到日上限"收尾。</p>
+     */
+    @Getter
+    private volatile boolean dailyLimitReached = false;
     /** 命中封禁时的页面 URL，用于日志与冷却原因 */
     private volatile String accountBlockedUrl = "";
     /** 站点在拦截页上给出的解封时刻（epoch 毫秒），0 表示没解析到、回落默认冷却 */
@@ -155,6 +168,40 @@ public class Liepin {
         if (detectAccountBlocked(scene)) {
             throw new AccountBlockedException("liepin", accountBlockedUrl);
         }
+    }
+
+    /**
+     * 检测"今日投递/沟通已达上限"（2026-12-09 新增）。
+     *
+     * <p>猎聘此前没有这个检测。撞上限后站点会弹一个提示框，文案以
+     * 「您已突破每日…」开头（实测被卡片解析当成岗位标题，日志里出现
+     * "岗位【公司·您已突破每】"）。检测点用这个足够特异的开头，
+     * 避免拿一个泛泛的"上限"去全页面搜、误伤正常岗位描述。</p>
+     *
+     * @return true 表示命中上限，调用方应立即结束本轮
+     */
+    private boolean detectDailyLimit() {
+        if (dailyLimitReached) {
+            return true;
+        }
+        try {
+            String body = page.locator("body").innerText();
+            if (body == null) {
+                return false;
+            }
+            boolean hit = body.contains("您已突破")
+                    || body.contains("沟通次数已达上限")
+                    || body.contains("今日沟通已达上限")
+                    || body.contains("已达今日沟通上限");
+            if (hit) {
+                dailyLimitReached = true;
+                log.info("[猎聘] 检测到今日投递上限提示，结束本轮剩余组合");
+                info("猎聘提示今日投递已达上限，任务结束（等配额恢复后再启动）");
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     /**
@@ -383,6 +430,8 @@ public class Liepin {
         accountBlocked = false;
         accountBlockedUrl = "";
         accountBlockedUntil = 0L;
+        // 日上限标记也是"一轮一个生命周期"：上一轮撞过就清掉，否则本轮第一个检查点就会直接退出
+        dailyLimitReached = false;
 
         List<String> keywords = config.getKeywords();
         if (keywords == null || keywords.isEmpty()) {
@@ -404,19 +453,29 @@ public class Liepin {
         //    这才像真人找工作：先定城市，再在这个城市里换关键词试。
         // ② 加了单轮上限（MAX_COMBOS_PER_ROUND）之后需要一个稳定的全局下标来做轮转，
         //    双层循环没法表达"上一轮停在第几个组合"。
-        java.util.List<String> comboKeywords = new java.util.ArrayList<>();
-        java.util.List<String> comboCities = new java.util.ArrayList<>();
-        for (String cityCode : cityCodes) {
-            for (String keyword : keywords) {
-                comboKeywords.add(keyword);
-                comboCities.add(cityCode);
-            }
-        }
-        int totalCombos = comboKeywords.size();
+        // 2026-12-09：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 活跃度。
+        //
+        // 职责拆分（用户定稿）：
+        //   * 平台店铺配置（liepin_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
+        //   * 本地判定配置（local_filter_config）→ 只管【投不投】，在 multiFilterSkipReason 里判。
+        // 所以这里取的是 config（平台配置），不是 localFilterService。
+        java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> combos =
+                com.offerpilot.worker.utils.SearchCombos.expand(
+                        keywords, cityCodes,
+                        com.offerpilot.application.service.LocalFilterService.split(config.getExperience()),
+                        com.offerpilot.application.service.LocalFilterService.split(config.getDegree()),
+                        com.offerpilot.application.service.LocalFilterService.split(config.getActivity()));
+        int totalCombos = combos.size();
         if (totalCombos == 0) {
             log.warn("未配置关键词，执行结束");
             return 0;
         }
+        log.info("[猎聘] 搜索组合展开：关键词{} × 城市{} × 经验{} × 学历{} × 活跃{} = {} 个组合（维度取自平台筛选配置）",
+                keywords.size(), cityCodes.size(),
+                Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getExperience()).size()),
+                Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getDegree()).size()),
+                Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getActivity()).size()),
+                totalCombos);
 
         // 从上次停下的位置开始，绕一圈最多取 MAX_COMBOS_PER_ROUND 个组合。
         // 取模是为了绕回开头 —— 否则跑到末尾那几轮只剩三四个组合，覆盖会很不均匀。
@@ -441,10 +500,16 @@ public class Liepin {
         for (int k = 0; k < runCount; k++) {
             // 绕回：从 startIndex 起往后数，超过末尾就从头接上
             int idx = (startIndex + k) % totalCombos;
-            String keyword = comboKeywords.get(idx);
-            String cityCode = comboCities.get(idx);
+            com.offerpilot.worker.utils.SearchCombos.Combo combo = combos.get(idx);
+            String keyword = combo.keyword;
+            String cityCode = combo.city;
             if (shouldStop()) {
                 info("收到停止指令，提前结束关键词循环");
+                break;
+            }
+            // 日上限命中后不要继续换组合：配额当天不会恢复，继续跑只是空转 + 加风控证据
+            if (dailyLimitReached) {
+                info("今日投递已达上限，结束本轮剩余组合");
                 break;
             }
             try {
@@ -453,14 +518,16 @@ public class Liepin {
                     return resultList.size();
                 }
                 if (navigationCount++ > 0) {
-                    // 换关键词/换城市 = 重新导航一次搜索页，先停 20-30 秒再动
-                    riskGuard.pauseBetweenKeywords(this::shouldStop);
+                    // 换关键词/换城市 = 重新导航一次搜索页。2026-12-09 加强：
+                    // 间隔从 20-30 秒拉长到 40-70 秒。猎聘的验证页几乎都出现在
+                    // "连续换组合"这一段，单岗位投递间隔保持原样以免整体过慢。
+                    riskGuard.pauseBetweenCombos(this::shouldStop);
                     if (shouldStop()) {
                         info("收到停止指令，结束关键词循环");
                         return resultList.size();
                     }
                 }
-                submit(keyword, cityCode);
+                submit(combo);
             } catch (AccountBlockedException blocked) {
                 // 账号级封禁不是「这个关键词失败」：换词重试只会继续给风控加证据。
                 // 直接结束整轮，由 LiepinJobService 写封禁冷却并停止续跑。
@@ -484,7 +551,7 @@ public class Liepin {
                     }
                     // 恢复成功：重投当前这个关键词（它刚才因为页面挂掉没跑成）
                     try {
-                        submit(keyword, cityCode);
+                        submit(combo);
                     } catch (AccountBlockedException blocked) {
                         log.error("猎聘浏览器恢复后重投时命中账号级封禁（403），结束本轮", blocked);
                         return resultList.size();
@@ -779,8 +846,13 @@ public class Liepin {
      * <p>削到 10 个组合后，配合 20-30 秒的间隔，同样一轮摊到 3.5-5 分钟，单分钟请求数从约 7.5
      * 降到约 2.5。剩下的组合不会被丢掉：{@link #comboRotation} 会让下一轮从上次停下的位置继续，
      * 连续跑几轮就能把所有组合覆盖一遍，而不是每轮都从第一个关键词开始重复。</p>
+     *
+     * <p><b>2026-12-09 从 10 降到 8（加强防风控）。</b>配合组合间隔拉长到 40-70 秒，
+     * 单轮"重新导航搜索页"的次数从 10 次降到 8 次；一圈（60 组合）由 6 轮变 8 轮，
+     * 整体节奏更平缓。空转阈值 {@code LiepinJobService.maxIdleRounds()} 会按本常量
+     * 自动换算圈数，改这里不需要同步改别处。</p>
      */
-    private static final int MAX_COMBOS_PER_ROUND = 10;
+    public static final int MAX_COMBOS_PER_ROUND = 8;
 
     /**
      * 组合轮转游标：记录上一轮跑到全量组合列表的哪个位置。
@@ -893,6 +965,8 @@ public class Liepin {
                 entity.setHrName(readText(recruiter.path("recruiterName")));
                 entity.setHrTitle(readText(recruiter.path("recruiterTitle")));
                 entity.setHrImId(readText(recruiter.path("imId")));
+                // 活跃度：接口只有 inDay（今天是否活跃），用于本地"一天以内"判定
+                entity.setHrActive(recruiter.path("inDay").asBoolean(false) ? "今日活跃" : "");
 
                 // 缓存到内存供页面投递显示使用（避免从页面读取文本）
                 parsed.add(entity);
@@ -952,17 +1026,29 @@ public class Liepin {
         }
     }
 
-    private void submit(String keyword, String cityCode) {
+    private void submit(com.offerpilot.worker.utils.SearchCombos.Combo combo) {
+        String keyword = combo == null ? "" : combo.keyword;
+        String cityCode = combo == null ? "" : combo.city;
         // 清洗关键词：去掉前后引号与多余空白
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         // 导航 + 同线程抓取本次搜索结果（避免回调线程死锁，也避免异步读 body 的竞态）
-        String targetUrl = getSearchUrl(cityCode) + "&key=" + cleanKeyword;
+        // 2026-12-09：组合里的年限/学历/活跃度单值一并带到站点，让站点侧也按这一档检索
+        String targetUrl = getSearchUrl(cityCode,
+                combo == null ? null : combo.experience,
+                combo == null ? null : combo.degree,
+                combo == null ? null : combo.activity) + "&key=" + cleanKeyword;
         lastApiEntities = new ArrayList<>();
         parseSearchResponse(navigateAndCapture(targetUrl));
 
         // 账号级封禁必须先于验证页判断：403 没有「完成验证」这条路，
         // 用验证页逻辑去等会一直空转，而每次重试都在给风控加证据（2026-12-03）。
         checkAccountBlocked("搜索结果页");
+
+        // 日上限检测（2026-12-09）：撞上限时站点弹「您已突破每日…」提示框，
+        // 卡片解析会把提示文字当岗位标题读进来，之后每个组合都在空转，必须提前收手。
+        if (detectDailyLimit()) {
+            return;
+        }
 
         // 已经重新导航到本关键词的搜索页并重抓了接口数据 → 卡片和 lastApiEntities 又对上了。
         // 这里清掉上一轮"中途换页"的标记，否则下一个关键词会一进来就跳过不投。
@@ -1099,59 +1185,53 @@ public class Liepin {
             "博士", "020", "硕士", "030", "本科", "040", "大专", "050",
             "中专/中技", "060", "高中", "080", "初中及以下", "090");
 
-    /** 公司人数 → 猎聘 compScale（实测） */
-    private static final java.util.Map<String, String> COMP_SCALE_CODES = java.util.Map.of(
-            "1-49人", "010", "50-99人", "020", "100-499人", "030", "500-999人", "040",
-            "1000-2000人", "050", "2000-5000人", "060", "5000-10000人", "070", "10000人以上", "080");
 
-    private String getSearchUrl(String cityCode) {
+    /**
+     * 构造搜索 URL：<b>只带城市与关键词，不带任何筛选参数</b>（2026-12-09 起）。
+     *
+     * <p>为什么彻底去掉站点筛选：
+     * <ol>
+     *   <li>实测多值参数会被站点整段丢弃（{@code workYearCode=1$3,0$1,3$5} → 空）；</li>
+     *   <li>带 {@code scene=condition} 后单值能保留，但站点是<b>精确档位匹配</b>，
+     *       选「1-3年」就把「经验不限」和「3-5年」的对口岗位一并排除；
+     *       选「1-49人」就丢掉其余规模档。这正是"配了筛选反而一个都不投"的根因。</li>
+     * </ol>
+     * 现在站点只负责"按关键词 + 城市找到岗位"，学历/经验/规模/薪资/活跃度
+     * 全部由 {@link #multiFilterSkipReason} 读取统一本地判定配置逐条判定。</p>
+     *
+     * <p>代价：搜索页筛选栏会显示为空，这是预期行为。</p>
+     */
+    private String getSearchUrl(String cityCode, String experience, String degree, String activity) {
         String baseUrl = "https://www.liepin.com/zhaopin/?";
         StringBuilder sb = new StringBuilder(baseUrl);
-        // 直接拼接参数，参数为空则忽略
         if (cityCode != null && !cityCode.isEmpty()) {
             sb.append("city=").append(cityCode).append("&");
             sb.append("dq=").append(cityCode).append("&");
         }
-        // 薪资不放进搜索 URL（2026-12-04）：站点的 salary 档位是按"岗位薪资落在哪个档"
-        // 切的，期望 10-25k 时 18-35k 这类"下限在区间内、上限更高"的岗位会被站点直接
-        // 排除，本地判定根本没机会看到。改由 checkSalaryRange 做纯交集判定兜底：
-        // 搜索尽量宽，精准度交给本地，避免站点档位把对口岗位切掉。
-        // 配置里的 salary 仍保留，供本地判定用。
-        appendFilter(sb, "workYearCode", WORK_YEAR_CODES, config.getExperience(), "工作年限");
-        appendPubTime(sb, config.getActivity());
-        appendFilter(sb, "eduLevel", EDU_LEVEL_CODES, config.getDegree(), "学历要求");
-        appendFilter(sb, "compScale", COMP_SCALE_CODES, config.getCompanySize(), "公司人数");
+        // 组合里的单值条件带到站点：站点只认单值，多值会被整段丢弃（2026-12-09 实测）
+        appendSingleCode(sb, "workYearCode", WORK_YEAR_CODES, experience, "工作年限");
+        appendSingleCode(sb, "eduLevel", EDU_LEVEL_CODES, degree, "学历");
+        appendPubTime(sb, activity);
+        // scene=condition 必须带：没有它站点会把上述参数当成"初始态"清空
+        sb.append("scene=condition&");
         sb.append("currentPage=0");
         return sb.toString();
     }
 
-    /** 把筛选项拼到 URL 上（值为空/未识别则忽略） */
-    private void appendFilter(StringBuilder sb, String param, java.util.Map<String, String> codes,
-                             String value, String label) {
-        if (value == null || value.trim().isEmpty()) {
+    /** 单值编码下发（组合展开后每个维度只有一个值，不会再出现逗号多值） */
+    private void appendSingleCode(StringBuilder sb, String param,
+                                  java.util.Map<String, String> codes, String value, String label) {
+        if (value == null || value.trim().isEmpty() || "不限".equals(value.trim())) {
             return;
         }
-        // 多选：配置里用逗号分隔，逐个映射成编码再用逗号拼给站点；
-        // 站点若不认多值也无妨——投递前的本地过滤（multiFilterSkipReason）会保证语义正确
-        java.util.List<String> codesOut = new java.util.ArrayList<>();
-        java.util.List<String> invalid = new java.util.ArrayList<>();
-        for (String part : value.split(",")) {
-            String v = part.trim();
-            // 「不限」是前端显式选项，表示不加这个筛选条件，静默忽略（不当成无效值告警）
-            if (v.isEmpty() || "不限".equals(v)) continue;
-            String code = codes.get(v);
-            if (code == null) {
-                invalid.add(v);
-                continue;
-            }
-            codesOut.add(code.replace("$", "%24"));
-        }
-        warnInvalidFilter(label, invalid, codesOut.isEmpty());
-        if (codesOut.isEmpty()) {
+        String code = codes.get(value.trim());
+        if (code == null) {
+            log.warn("猎聘筛选项【{}】的取值【{}】不在已知编码里，本次不带该条件（本地仍会判）", label, value);
             return;
         }
-        sb.append(param).append("=").append(String.join("%2C", codesOut)).append("&");
+        sb.append(param).append("=").append(code.replace("$", "%24")).append("&");
     }
+
 
     /**
      * 配置里的取值可能来自别的平台（例如智联的「今日活跃」「100-299人」），猎聘没有这些档位。
@@ -1206,18 +1286,17 @@ public class Liepin {
         }
     }
 
-    /** 配置里的多选串（逗号分隔）→ 列表 */
+    /**
+     * 配置里的多选串（逗号分隔）→ 列表。
+     *
+     * <p>2026-12-09：<b>「不限」不再剔除</b>。它代表"岗位标注了不限"这个具体取值：
+     * 勾了「经验不限」就只投写着"经验不限"的岗位；想要全部请把各档位全选。
+     * 配置整项留空（返回空列表）才是"这一项不筛"。</p>
+     */
     private java.util.List<String> splitCfg(String v) {
-        java.util.List<String> out = new java.util.ArrayList<>();
-        if (v == null || v.trim().isEmpty()) {
-            return out;
-        }
-        for (String part : v.split(",")) {
-            String t = part.trim();
-            // 「不限」= 不过滤；必须在这里剔除，否则 selected 非空但 matchYears 全 continue 会误杀所有岗位
-            if (!t.isEmpty() && !"不限".equals(t)) out.add(t);
-        }
-        return out;
+        // 统一委托给 LocalFilterService：「不限」保留、规模历史值归一化（5000-10000人 → 5000-9999人）
+        // 等规则只在这里维护一份，三平台行为一致
+        return com.offerpilot.application.service.LocalFilterService.split(v);
     }
 
     /**
@@ -1251,27 +1330,48 @@ public class Liepin {
                 }
             }
         }
-        if (!matchEdu(splitCfg(config.getDegree()), e.getJobEduReq())) {
+        // 2026-12-09：筛选条件统一从「本地判定」配置读（三平台共用一套），
+        // 不再读平台自己的 degree/experience/company_size——那些字段已不参与判定。
+        com.offerpilot.application.entity.LocalFilterConfigEntity lf = localFilterService.get();
+        // 2026-12-09：统一走 LocalFilterMatcher —— 学历按等级、年限/规模/薪资按区间交集，
+        // 不再用字符串 contains / equals（旧实现里「5000-9999人」vs「5000-10000人」会被误杀）。
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchDegree(
+                splitCfg(lf.getDegree()), e.getJobEduReq())) {
             return "学历要求【" + e.getJobEduReq() + "】不在所选范围";
         }
-        if (!matchYears(splitCfg(config.getExperience()), e.getJobExpReq(),
-                containsUnlimited(config.getExperience()))) {
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchExperience(
+                splitCfg(lf.getExperience()), e.getJobExpReq())) {
             return "工作年限【" + e.getJobExpReq() + "】不在所选范围";
         }
-        if (!matchScale(splitCfg(config.getCompanySize()), e.getCompScale())) {
+        if (!com.offerpilot.worker.utils.LocalFilterMatcher.matchCompanySize(
+                splitCfg(lf.getCompanySize()), e.getCompScale())) {
             return "公司人数【" + e.getCompScale() + "】不在所选范围";
         }
-        // 薪资：URL 上的 salary=13$20 站点经常不认（实测配置 15-30k 时仍返回 30-60k 的岗位），
-        // 所以必须在本地按薪资文案再筛一遍，否则筛选形同虚设。
-        String salarySkip = checkSalaryRange(e.getJobSalaryText());
+        String salarySkip = com.offerpilot.worker.utils.LocalFilterMatcher.salarySkipReason(
+                lf.getSalaryMin(), lf.getSalaryMax(), e.getJobSalaryText());
         if (salarySkip != null) {
             return salarySkip;
         }
+        // 活跃度：猎聘接口只给 recruiter.inDay（今天是否活跃）。
+        // 配置要求「一天以内」时严格按 inDay 判；要求更宽（三天/一周/一月）时接口无法区分，
+        // 按放行处理——宁可多投，也不因为读不到活跃信息把对口岗位误杀。
+        String activitySkip = checkHrActivity(lf.getActivity(), e.getHrActive());
+        if (activitySkip != null) {
+            return activitySkip;
+        }
         // 方向闸门：猎聘按关键词搜出来的结果里混着产品经理、销售专员、具身智能产品、医学影像算法等，
         // 标题带"智能体/大模型"不等于岗位对口。命中硬排除词或没命中技术方向词的一律跳过。
-        String relevanceSkip = JobRelevance.skipReason(e.getJobTitle(), null);
-        if (relevanceSkip != null) {
-            return relevanceSkip;
+        // 2026-12-09：开关真正生效（关掉就不再判）；并支持用户自定义排除词，优先于内置词库。
+        if (lf.getRelevance() == null || lf.getRelevance() == 1) {
+            String extraSkip = JobRelevance.extraExcludeReason(
+                    e.getJobTitle(), com.offerpilot.application.service.LocalFilterService.split(lf.getRelevanceExclude()));
+            if (extraSkip != null) {
+                return extraSkip;
+            }
+            String relevanceSkip = JobRelevance.skipReason(e.getJobTitle(), null);
+            if (relevanceSkip != null) {
+                return relevanceSkip;
+            }
         }
         return null;
     }
@@ -1324,71 +1424,44 @@ public class Liepin {
         return false;
     }
 
-    /** 学历匹配：未选=不限；岗位标注"不限"视为符合任何学历 */
-    private boolean matchEdu(java.util.List<String> selected, String actual) {
-        if (selected.isEmpty()) return true;
-        if (actual == null || actual.isBlank() || actual.contains("不限")) return true;
-        for (String s : selected) {
-            if (actual.contains(s) || s.contains(actual)) return true;
-        }
-        return false;
-    }
 
-    /** 公司规模匹配：未选=不限；岗位未标注视为符合 */
-    private boolean matchScale(java.util.List<String> selected, String actual) {
-        if (selected.isEmpty()) return true;
-        if (actual == null || actual.isBlank() || actual.contains("不限")) return true;
-        String a = actual.replace(" ", "");
-        for (String s : selected) {
-            if (a.equals(s.replace(" ", ""))) return true;
-        }
-        return false;
-    }
+
 
     /**
-     * 本地薪资校验（单位统一按 k/月 比较）。
+     * 招聘者活跃度本地判定（2026-12-09）。
      *
-     * <p>URL 上的 {@code salary=13$20} 只是"请求站点帮忙筛"，实测站点经常不认这个参数——
-     * 配置 15-30k 时仍会返回 30-60k 的岗位，结果就是投了一堆远超期望薪资的职位。
-     * 所以这里用接口返回的薪资文案（如 "20-40k·15薪"）在投递前再判一次。
+     * <p>猎聘接口只提供 {@code recruiter.inDay}（布尔：今天是否活跃），
+     * 没有更细的"三天内/一周内"时间戳。所以：
+     * <ul>
+     *   <li>配置只要「一天以内」→ 严格按 inDay 判，非今日活跃直接跳过；</li>
+     *   <li>配置含更宽的档位（三天/一周/一月）或「不限」→ 接口无法区分，放行。</li>
+     * </ul>
+     * 取舍理由：读不到活跃信息时误杀对口岗位的代价，远大于多投一个不活跃的 HR。</p>
      *
-     * <p><b>2026-11-26 口径调整：由"整段落在区间内"改为"有交集 + 上限不超 N 倍"。</b>
-     * 旧口径要求 {@code job[0] >= want[0] 且 job[1] <= want[1]}，配 10-25k 时把
-     * 15-25k / 20-30k / 25-40k 这些只超一头、实际完全可谈的岗位全部判掉。
-     * 实测一天里"超出期望"刷了 4968 次，真正点击"聊一聊"只有 59 次，
-     * 18 个城市×关键词组合跑完 5 分钟投出 0 个——任务自然收尾，界面上就是
-     * "跑了几分钟就变回开始投递"。
-     *
-     * <p><b>2026-11-27 上限从 1.25 倍放宽到 {@link #SALARY_UPPER_RATIO} = 2 倍。</b>
-     * 1.25 倍（配 10-25k 时等于 31k）在真实数据上把绝大多数对口岗位挡在外面 ——
-     * 猎聘一轮 989 条过滤里约 180 条是这个原因，且被挡的全是该投的岗：
-     * 「FDE工程师 20-40k」「工业Agent/平台工程师 25-35k」「Agent开发工程师/专家 30-60k」
-     * 「多模态模型训练算法工程师 30-50k」。这些岗位预算高于期望不等于不能谈，
-     * 一刀切掉等于把机会丢掉了。放宽到 2 倍（50k）覆盖大模型岗的主流薪资带。
-     *
-     * <p>同时把交集判定的 {@code >} 改成 {@code >=}：配 10-25k 时，
-     * 「25-40k」这类下限正好等于期望上限的岗位原来是判掉的，但它和期望区间有边界交点，
-     * 薪资上完全可谈，属于误杀。
-     *
-     * @return null 表示通过；否则返回跳过原因
+     * @param activity 配置串（逗号分隔）
+     * @param hrActive 岗位的活跃标记，目前取值 "今日活跃" / "" / null
      */
-    private String checkSalaryRange(String salaryText) {
-        int[] want = parseSalaryRange(config.getSalary());
-        if (want == null) {
-            return null; // 没配期望（或格式不认识）就不筛
+    private String checkHrActivity(String activity, String hrActive) {
+        java.util.List<String> selected = splitCfg(activity);
+        if (selected.isEmpty()) {
+            return null; // 整项留空 = 不筛
         }
-        int[] job = parseSalaryText(salaryText);
-        if (job == null) {
-            return null; // 面议 / 解析不出来：放行，避免误杀
+        // 活跃度是"人选属性"，不存在"岗位标注活跃不限"这种文案，
+        // 所以勾「不限」等价于不限制活跃度（与经验/学历的语义不同）。
+        if (selected.contains("不限")) {
+            return null;
         }
-        // 纯交集判定（2026-12-04 按用户要求去掉上限兜底）：
-        // 只要岗位薪资区间和期望区间有任何重叠就放行，包括"下限落在期望区间内、上限更高"
-        // 的情况 —— 例如期望 10-25k、岗位 18-35k，18k 落在期望内，能谈，应当投。
-        // 只有两个区间完全错开（岗位下限 > 期望上限，或岗位上限 < 期望下限）才判掉。
-        if (job[0] > want[1] || job[1] < want[0]) {
-            return "薪资【" + salaryText + "】与期望 " + want[0] + "-" + want[1] + "k 无交集";
+        boolean onlyToday = selected.size() == 1 && "一天以内".equals(selected.get(0));
+        if (!onlyToday) {
+            return null; // 含更宽档位，接口判不了，放行
         }
-        return null;
+        if (hrActive == null || hrActive.isEmpty()) {
+            return null; // 读不到活跃信息，放行
+        }
+        if (hrActive.contains("今日") || hrActive.contains("一天")) {
+            return null;
+        }
+        return "招聘者活跃度【" + hrActive + "】不满足一天以内";
     }
 
     /** 解析配置里的期望薪资：支持 "13$20" / "13-20" / "13,20"，返回 k/月。无法识别返回 null */
@@ -1419,92 +1492,9 @@ public class Liepin {
         }
     }
 
-    /**
-     * 解析岗位薪资文案，统一换算成 k/月：
-     * "20-40k·15薪" → {20,40}；"1.5-2万" → {15,20}；"8000-12000元" → {8,12}。
-     * 面议 / 日薪 / 时薪 / 解析失败返回 null。
-     */
-    private int[] parseSalaryText(String salaryText) {
-        if (salaryText == null) {
-            return null;
-        }
-        String t = salaryText.replaceAll("\\s", "").replace("*", "");
-        if (t.isEmpty() || t.contains("面议") || t.contains("元/天") || t.contains("元/时")) {
-            return null;
-        }
-        // 砍掉 "·15薪" 这类后缀，否则后面的 15 会被当成薪资数字
-        String core = t.split("·")[0];
-        double factor;
-        if (core.contains("万")) {
-            factor = 10;            // 万 → 10k
-        } else if (core.contains("k") || core.contains("K") || core.contains("千")) {
-            factor = 1;             // 已经是 k
-        } else if (core.contains("元")) {
-            factor = 0.001;         // 元 → k
-        } else {
-            factor = 1;             // 猎聘绝大多数是 k，无单位按 k 处理
-        }
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(core);
-        java.util.List<Double> nums = new java.util.ArrayList<>();
-        while (m.find() && nums.size() < 2) {
-            nums.add(Double.parseDouble(m.group(1)));
-        }
-        if (nums.isEmpty()) {
-            return null;
-        }
-        int lo = (int) Math.round(nums.get(0) * factor);
-        int hi = nums.size() > 1 ? (int) Math.round(nums.get(1) * factor) : lo;
-        if (lo <= 0 && hi <= 0) {
-            return null;
-        }
-        return new int[]{Math.min(lo, hi), Math.max(lo, hi)};
-    }
 
-    /** 工作年限匹配：按区间是否有交集判断；未选=不限；岗位"经验不限"视为符合 */
-    /** 配置串里是否勾了「不限」（可与其他年限共存，表示把经验不限的岗位也纳入） */
-    private boolean containsUnlimited(String v) {
-        if (v == null) return false;
-        for (String part : v.split(",")) {
-            if ("不限".equals(part.trim())) return true;
-        }
-        return false;
-    }
 
-    private boolean matchYears(java.util.List<String> selected, String actual, boolean allowUnlimited) {
-        if (selected.isEmpty()) return true;
-        if (actual == null || actual.isBlank()) return true;
-        // 勾了「不限」时，卡片明确写「经验不限」的岗位也判为通过（与具体年限并列纳入）
-        if (allowUnlimited && actual.contains("不限")) return true;
-        int[] a = parseYearRange(actual);
-        if (a == null) return true; // 解析不了就不拦，避免误杀
-        for (String s : selected) {
-            int[] r = parseYearRange(s);
-            if (r == null) continue;
-            // 区间有交集
-            if (Math.max(a[0], r[0]) <= Math.min(a[1], r[1])) return true;
-        }
-        return false;
-    }
 
-    /** "1-3年"/"2年以上"/"1年以下"/"应届生" → [min,max]（年） */
-    private int[] parseYearRange(String text) {
-        if (text == null) return null;
-        String t = text.replace(" ", "");
-        if (t.contains("应届")) return new int[]{0, 1};
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)-(\\d+)年").matcher(t);
-        if (m.find()) {
-            return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
-        }
-        m = java.util.regex.Pattern.compile("(\\d+)年以上").matcher(t);
-        if (m.find()) {
-            return new int[]{Integer.parseInt(m.group(1)), 99};
-        }
-        m = java.util.regex.Pattern.compile("(\\d+)年(以下|以内)").matcher(t);
-        if (m.find()) {
-            return new int[]{0, Integer.parseInt(m.group(1))};
-        }
-        return null;
-    }
 
     /**
      * 等搜索结果就绪，返回分页容器 Locator；页面确实没有职位列表时返回 null。

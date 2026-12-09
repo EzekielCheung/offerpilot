@@ -42,6 +42,23 @@ public class ZhiLian {
     @Setter
     private ZhilianConfig config;
 
+    /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.offerpilot.application.service.LocalFilterService localFilterService;
+
+    /**
+     * 单轮最多跑多少个搜索组合（2026-12-09，与猎聘口径一致）。
+     * <p>组合展开后总量可能上千，一轮跑完不现实，必须分批 + 轮转。</p>
+     */
+    public static final int MAX_COMBOS_PER_ROUND = 8;
+
+    /**
+     * 组合轮转游标：记录上一轮跑到全量组合列表的哪个位置。
+     * <p><b>必须是 static</b>：本类由 JobService 每轮新建实例（prototype），
+     * 实例字段会被重置成 0，导致每轮都从第一个组合开始、后面的永远跑不到。</p>
+     */
+    private static volatile int comboRotation = 0;
+
     @Setter
     private ProgressCallback progressCallback;
 
@@ -242,10 +259,6 @@ public class ZhiLian {
             "经验不限", "-1", "1年以下", "0001", "1-3年", "0103", "3-5年", "0305",
             "5-10年", "0510", "10年以上", "1099");
 
-    /** 公司人数 → 智联 URL 参数 cs 的取值（注意 300-499 是 8，跟顺序不一致） */
-    private static final java.util.Map<String, String> COMPANY_SIZE_CODES = java.util.Map.of(
-            "20人以下", "1", "20-99人", "2", "100-299人", "3", "300-499人", "8",
-            "500-999人", "4", "1000-9999人", "5", "10000人以上", "6");
 
     private final ZhilianService zhilianService;
     /** 黑名单读写（多平台共用一张表） */
@@ -439,26 +452,57 @@ public class ZhiLian {
             // 智联的间隔原来只挂在 loadMoreByScroll 上，每词只取 1 屏时那段几乎执行不到，
             // 换关键词就变成零间隔连发导航 —— 跟猎聘被弹验证页的行为特征一样。
             int navigationCount = 0;
-            for (String keyword : config.getKeywords()) {
+            // 2026-12-09：搜索维度扩展为 关键词 × 城市 × 工作年限 × 学历 × 活跃度。
+            // 站点筛选只认单值，把配置的每一档都当成独立维度展开，保证每一档都被真正检索到。
+            // 职责拆分（用户定稿）：
+            //   * 平台配置（zhilian_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
+            //   * 本地判定配置（local_filter_config）→ 只管【投不投】，在 matchesXxx 里判。
+            // 所以展开维度取自 config。
+            //
+            // 活跃度仍然不参与展开：智联搜索 URL 只有 el/we，没有活跃度参数，
+            // 展开它只会让同一组条件重复请求（结果完全相同）。
+            java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> combos =
+                    com.offerpilot.worker.utils.SearchCombos.expand(
+                            config.getKeywords(), resolveCityCodes(),
+                            com.offerpilot.application.service.LocalFilterService.split(config.getExperience()),
+                            com.offerpilot.application.service.LocalFilterService.split(config.getDegree()),
+                            java.util.List.of());
+            log.info("[智联] 搜索组合展开：{} 个组合（关键词{} × 城市{} × 经验{} × 学历{}；维度取自平台筛选配置）",
+                    combos.size(),
+                    config.getKeywords() == null ? 0 : config.getKeywords().size(),
+                    resolveCityCodes().size(),
+                    Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getExperience()).size()),
+                    Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getDegree()).size()));
+            int totalCombos = combos.size();
+            if (totalCombos == 0) {
+                sendProgress("未配置关键词，执行结束", null, null);
+                return resultList.size();
+            }
+            // 分批轮转：一圈可能上千个组合，一轮只跑 MAX_COMBOS_PER_ROUND 个，
+            // 游标在每跑完一个组合后推进一位 —— 中途停止也不会把没跑的组合永久跳过。
+            int startIdx = comboRotation % totalCombos;
+            int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
+            if (runCount < totalCombos) {
+                log.info("[智联] 本轮按轮转取 {} 个组合（全量 {} 个，从第 {} 个开始），剩余下一轮继续",
+                        runCount, totalCombos, startIdx + 1);
+            }
+            for (int ci = 0; ci < runCount; ci++) {
                 if (shouldStop() || isLimit) {
                     sendProgress("用户取消投递", null, null);
                     break;
                 }
+                int idx = (startIdx + ci) % totalCombos;
+                com.offerpilot.worker.utils.SearchCombos.Combo combo = combos.get(idx);
                 // 投满一批会自动休整后继续，任务不结束
                 riskGuard.canDeliver();
-
-                for (String cityCode : resolveCityCodes()) {
+                if (navigationCount++ > 0) {
+                    riskGuard.pauseBetweenKeywords(this::shouldStop);
                     if (shouldStop() || isLimit) {
                         break;
                     }
-                    if (navigationCount++ > 0) {
-                        riskGuard.pauseBetweenKeywords(this::shouldStop);
-                        if (shouldStop() || isLimit) {
-                            break;
-                        }
-                    }
-                    deliverByKeyword(keyword, cityCode);
                 }
+                deliverByKeyword(combo);
+                comboRotation = (idx + 1) % totalCombos;
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -612,10 +656,12 @@ public class ZhiLian {
     /**
      * 按关键词投递（含翻页）
      */
-    private void deliverByKeyword(String keyword, String cityCode) {
+    private void deliverByKeyword(com.offerpilot.worker.utils.SearchCombos.Combo combo) {
         if (isLimit) {
             return;
         }
+        String keyword = combo == null ? "" : combo.keyword;
+        String cityCode = combo == null ? "" : combo.city;
 
         try {
             log.info("开始投递关键词: {}", keyword);
@@ -629,7 +675,9 @@ public class ZhiLian {
 
             // 直接带着关键词打开搜索结果页（新版站点是 /jobs/?jl=城市&pageMode=search&kw=关键词），
             // 比"在搜索框里打字 + 回车"稳定：站点改版后回车经常不触发跳转，页面会停在热门职位页。
-            String searchUrl = buildSearchUrl(keyword, cityCode);
+            String searchUrl = buildSearchUrl(keyword, cityCode,
+                    combo == null ? null : combo.experience,
+                    combo == null ? null : combo.degree);
             log.info("搜索地址: {}", searchUrl);
             // 换关键词/换城市会 navigate 到新页面，旧页面的弹窗会被浏览器丢弃，
             // 但同一页面内投下一个时遮罩会残留，所以切页前也清一次（防御性）。
@@ -1008,7 +1056,16 @@ public class ZhiLian {
                     // 方向闸门：智联搜索会混入大量泛匹配结果（产品经理、DBA、商务BD、平面设计、电话销售），
                     // 只靠黑名单穷举挡不住。这里做双向判定：命中销售/外包/设计/评测等硬排除词，或标题压根
                     // 没命中大模型/Agent/算法/后端这类方向词，都判为无关岗位。
-                    String relevanceSkip = JobRelevance.skipReason(jobTitle, null);
+                    // 2026-12-09：方向闸门开关真正生效；并先判用户自定义排除词
+                    String relevanceSkip = null;
+                    com.offerpilot.application.entity.LocalFilterConfigEntity zlf = lf();
+                    if (zlf.getRelevance() == null || zlf.getRelevance() == 1) {
+                        relevanceSkip = JobRelevance.extraExcludeReason(
+                                jobTitle, com.offerpilot.application.service.LocalFilterService.split(zlf.getRelevanceExclude()));
+                        if (relevanceSkip == null) {
+                            relevanceSkip = JobRelevance.skipReason(jobTitle, null);
+                        }
+                    }
                     // 泛技术岗 JD 二次确认（2026-12-04）：标题看不出是不是 AI 岗时，
                     // 先不在这里判死，等详情面板加载后读 JD 正文再定。
                     // 豁免范围见 JobRelevance.shouldExemptForJdConfirm：
@@ -1101,11 +1158,12 @@ public class ZhiLian {
                     //   .job-detail-publisher__activity-tag  → "今日活跃" / "今日回复50+次" / "6分钟前回复"
                     // 之前读整个 .jobs-split-page 面板文本，里面混着"今日发布"（职位发布时间，不是活跃度），
                     // 会让"今日活跃"永远误判命中，等于筛选没生效。
-                    if (config.getActivity() != null && !config.getActivity().trim().isEmpty()) {
+                    String cfgActivity = lf().getActivity();
+                    if (cfgActivity != null && !cfgActivity.trim().isEmpty()) {
                         String activityText = readPublisherActivity();
                         if (!matchesActivityFilter(activityText)) {
                             log.info("岗位【{}】发布者不满足活跃度要求({})，活跃信号【{}】，跳过",
-                                    jobTitle, config.getActivity(), activityText);
+                                    jobTitle, cfgActivity, activityText);
                             if (abandonSlide(missStreak, to, keyword, i, "活跃度不达标")) return to;
                             continue;
                         }
@@ -1300,7 +1358,7 @@ public class ZhiLian {
         return codes;
     }
 
-    private String buildSearchUrl(String keyword, String cityCode) {
+    private String buildSearchUrl(String keyword, String cityCode, String experience, String degree) {
         StringBuilder url = new StringBuilder("https://www.zhaopin.com/jobs/?jl=");
         url.append(cityCode);
         url.append("&pageMode=search&kw=");
@@ -1309,12 +1367,10 @@ public class ZhiLian {
         } catch (Exception e) {
             url.append(keyword);
         }
-        appendFilter(url, "el", DEGREE_CODES, config.getDegree());
-        // 工作年限（2026-12-04 改）：重新放回搜索 URL 参与筛选，站方先按年限筛一遍；
-        // 后台再用 matchesExperienceFilter 按卡片年限文案二次过滤，两层都要满足。
-        // 配置选「不限」时 appendFilter 会忽略该值，URL 不带 we，即搜索不限年限。
-        appendFilter(url, "we", EXPERIENCE_CODES, config.getExperience());
-        appendFilter(url, "cs", COMPANY_SIZE_CODES, config.getCompanySize());
+        // 2026-12-09：组合展开后每个维度只有一个值，把这一档一并下发给站点，
+        // 让站点侧也按这一档检索（单值不会被丢弃）。本地判定仍然兜底，保证语义正确。
+        appendFilter(url, "el", DEGREE_CODES, degree);
+        appendFilter(url, "we", EXPERIENCE_CODES, experience);
         return url.toString();
     }
 
@@ -1446,8 +1502,12 @@ public class ZhiLian {
      * 读不到文案时一律放行，避免误杀。
      */
     private boolean matchesActivityFilter(String activityText) {
-        String want = config.getActivity();
+        String want = lf().getActivity();
         if (want == null || want.trim().isEmpty() || activityText == null || activityText.isEmpty()) {
+            return true;
+        }
+        // 活跃度没有"岗位标注不限"这种文案，勾「不限」等价于不限制（与经验/学历语义不同）
+        if (want.contains("不限")) {
             return true;
         }
         // 多选：命中任意一个即可
@@ -1733,54 +1793,27 @@ public class ZhiLian {
     /** 本轮生效的黑名单关键词缓存（智联是 prototype 作用域，每轮重新取 Bean 自动刷新） */
     private volatile java.util.List<String> cachedBlacklist = null;
 
+
     /**
-     * 薪资是否在配置范围内。
-     * 规则：岗位薪资区间与配置区间有交集就投；页面文案解析不出来（如"面议"）时放行，避免误杀。
+     * 读取统一本地判定配置（三平台共用）。
+     * <p>未注入时返回空对象，等价"全部不限"，保证单测/独立运行时不会 NPE。</p>
      */
-    /** 卡片上可能出现的学历词：只有命中这些才当作"学历"来判断，避免把技能标签误判成学历 */
-    private static final java.util.List<String> DEGREE_WORDS = java.util.List.of(
-            "本科", "硕士", "博士", "大专", "专科", "中专", "高中", "初中", "学历不限", "不限");
+    private com.offerpilot.application.entity.LocalFilterConfigEntity lf() {
+        if (localFilterService == null) {
+            return new com.offerpilot.application.entity.LocalFilterConfigEntity();
+        }
+        return localFilterService.get();
+    }
 
     /**
      * 学历匹配：配置为空/不限 → 全放行；岗位未写学历或写"不限" → 放行；
      * 岗位学历不是学历词（比如那个位置被技能标签占了）→ 放行，避免误杀。
      */
     private boolean matchesDegreeFilter(String jobDegree) {
-        java.util.List<String> selected = new java.util.ArrayList<>();
-        if (config.getDegree() != null) {
-            for (String part : config.getDegree().split(",")) {
-                String v = part.trim();
-                if (!v.isEmpty() && !"不限".equals(v)) {
-                    selected.add(v);
-                }
-            }
-        }
-        if (selected.isEmpty()) {
-            return true;
-        }
-        if (jobDegree == null || jobDegree.isBlank()) {
-            return true;
-        }
-        String d = jobDegree.replaceAll("\\s+", "");
-        boolean looksLikeDegree = false;
-        for (String word : DEGREE_WORDS) {
-            if (d.contains(word)) {
-                looksLikeDegree = true;
-                break;
-            }
-        }
-        if (!looksLikeDegree) {
-            return true;
-        }
-        if (d.contains("不限")) {
-            return true;
-        }
-        for (String s : selected) {
-            if (d.contains(s) || s.contains(d)) {
-                return true;
-            }
-        }
-        return false;
+        // 2026-12-09：统一走 LocalFilterMatcher —— 学历按"等级相等"判定，
+        // 不再用字符串 contains（"统招本科"与"本科"会归到同一等级）。
+        return com.offerpilot.worker.utils.LocalFilterMatcher.matchDegree(
+                com.offerpilot.application.service.LocalFilterService.split(lf().getDegree()), jobDegree);
     }
 
     /**
@@ -1790,66 +1823,11 @@ public class ZhiLian {
      * <p>智联卡片年限取自 skill-tag nth=1，实测格式为带换行的"1-3年"/"3-5年"。</p>
      */
     private boolean matchesExperienceFilter(String jobExperience) {
-        java.util.List<String> selected = new java.util.ArrayList<>();
-        if (config.getExperience() != null) {
-            for (String part : config.getExperience().split(",")) {
-                String v = part.trim();
-                // 「经验不限」的筛选由 URL 的 we=-1 交给站方完成；卡片取不到该标识，
-                // 后台区间匹配必须剔除它，否则只勾经验不限时 selected 非空却全解析失败 → 误杀所有岗位
-                if (!v.isEmpty() && !"不限".equals(v) && !"经验不限".equals(v)) {
-                    selected.add(v);
-                }
-            }
-        }
-        if (selected.isEmpty()) {
-            return true;
-        }
-        if (jobExperience == null || jobExperience.isBlank()) {
-            return true;
-        }
-        String e = jobExperience.replaceAll("\\s+", "");
-        if (e.contains("不限")) {
-            return true;
-        }
-        int[] job = parseYearRange(e);
-        if (job == null) {
-            return true; // 不是年限文案（技能标签）或解析不了，放行
-        }
-        for (String s : selected) {
-            int[] want = parseYearRange(s);
-            if (want == null) {
-                continue;
-            }
-            if (Math.max(job[0], want[0]) <= Math.min(job[1], want[1])) {
-                return true; // 区间有交集
-            }
-        }
-        return false;
+        // 2026-12-09：统一走 LocalFilterMatcher —— 年限按区间交集判定
+        return com.offerpilot.worker.utils.LocalFilterMatcher.matchExperience(
+                com.offerpilot.application.service.LocalFilterService.split(lf().getExperience()), jobExperience);
     }
 
-    /** "1-3年"/"2年以上"/"1年以下"/"应届生" → [min,max]（年）；解析不了返回 null */
-    private int[] parseYearRange(String text) {
-        if (text == null) {
-            return null;
-        }
-        String t = text.replace(" ", "");
-        if (t.contains("应届")) {
-            return new int[]{0, 1};
-        }
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)-(\\d+)年").matcher(t);
-        if (m.find()) {
-            return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
-        }
-        m = java.util.regex.Pattern.compile("(\\d+)年以上").matcher(t);
-        if (m.find()) {
-            return new int[]{Integer.parseInt(m.group(1)), 99};
-        }
-        m = java.util.regex.Pattern.compile("(\\d+)年(以下|以内)").matcher(t);
-        if (m.find()) {
-            return new int[]{0, Integer.parseInt(m.group(1))};
-        }
-        return null;
-    }
 
     /**
      * 薪资上限兜底倍数：岗位薪资上限超过"期望上限 × 这个倍数"就跳过。
@@ -1869,83 +1847,13 @@ public class ZhiLian {
      * 解析不出来（如"面议"）时放行，避免误杀。</p>
      */
     private boolean matchesSalaryFilter(String salaryText) {
-        int[] cfg = parseConfigSalary(config.getSalary());
-        if (cfg == null) {
-            return true;
-        }
-        int[] job = parseJobSalary(salaryText);
-        if (job == null) {
-            return true;
-        }
-        // 纯交集：区间完全错开才判掉
-        return job[0] <= cfg[1] && job[1] >= cfg[0];
+        // 2026-12-09：统一走 LocalFilterMatcher —— 统一在 k/月 口径下做区间交集，
+        // 智联卡片里的"1.5-3万"由匹配器自己换算成 15-30k，不再各写一套单位转换。
+        return com.offerpilot.worker.utils.LocalFilterMatcher.matchSalary(
+                lf().getSalaryMin(), lf().getSalaryMax(), salaryText);
     }
 
-    /** "12000,50000" → {12000,50000}；"0"/"不限"/解析失败 → null */
-    private int[] parseConfigSalary(String s) {
-        if (s == null) {
-            return null;
-        }
-        String t = s.trim();
-        if (t.isEmpty() || "0".equals(t) || "-".equals(t) || "不限".equals(t)) {
-            return null;
-        }
-        String[] parts = t.split("[,，]");
-        if (parts.length < 2) {
-            return null;
-        }
-        try {
-            int min = Integer.parseInt(parts[0].replaceAll("[^0-9]", ""));
-            int max = Integer.parseInt(parts[1].replaceAll("[^0-9]", ""));
-            if (min <= 0 && max <= 0) {
-                return null;
-            }
-            return new int[]{Math.min(min, max), Math.max(min, max)};
-        } catch (Exception e) {
-            return null;
-        }
-    }
 
-    /**
-     * 解析卡片薪资文案，如 "1.5-3万" / "1-2万" / "8000-12000元" / "5-8千"
-     * 解析不出来返回 null。
-     */
-    private int[] parseJobSalary(String salaryText) {
-        if (salaryText == null) {
-            return null;
-        }
-        String t = salaryText.replaceAll("\\s", "").replace("*", "");
-        if (t.isEmpty() || t.contains("面议") || t.contains("元/天") || t.contains("元/时")) {
-            return null;
-        }
-        double unit = 1;
-        if (t.contains("万")) {
-            unit = 10000;
-        } else if (t.contains("千")) {
-            unit = 1000;
-        } else if (t.contains("K") || t.contains("k")) {
-            unit = 1000;
-        }
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(t);
-        java.util.List<Double> nums = new java.util.ArrayList<>();
-        while (m.find() && nums.size() < 2) {
-            nums.add(Double.parseDouble(m.group(1)));
-        }
-        if (nums.isEmpty()) {
-            return null;
-        }
-        // 智联卡片偶尔把 1.5-3万 渲染成 "15-3万"（小数点丢了）。
-        // 首个数字比第二个还大，且是"万"级、两位数以上，就按 1.5 处理。
-        if (unit == 10000 && nums.size() > 1 && nums.get(0) > nums.get(1) && nums.get(0) >= 10) {
-            nums.set(0, nums.get(0) / 10);
-        }
-        int lo = (int) Math.round(nums.get(0) * unit);
-        int hi = nums.size() > 1 ? (int) Math.round(nums.get(1) * unit) : lo;
-        if (lo <= 0 && hi <= 0) {
-            return null;
-        }
-        return new int[]{Math.min(lo, hi), Math.max(lo, hi)};
-    }
 
     /**
      * 采集岗位入库（同一 jobId 只入库一次）

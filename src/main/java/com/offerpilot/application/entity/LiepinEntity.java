@@ -36,6 +36,13 @@ public class LiepinEntity {
     private String hrTitle;       // recruiter.recruiterTitle
     private String hrImId;        // recruiter.imId
 
+    /**
+     * 招聘者活跃标记（2026-12-09 新增，用于本地活跃度判定）。
+     * <p>猎聘接口只给 {@code recruiter.inDay} 这个布尔量，所以这里存
+     * "今日活跃" / ""（非今日或未知）。更细的活跃度站点未提供。</p>
+     */
+    private String hrActive;
+
     // ========== 投递状态 ==========
     // 是否已投递：0 未投递（默认），1 已投递
     private Integer delivered;

@@ -26,13 +26,42 @@ public class ZhilianJobService extends AbstractJobService<ZhilianConfig> {
 
     private final ObjectProvider<ZhiLian> zhilianProvider;
     private final ConfigService configService;
+    private final com.offerpilot.application.service.LocalFilterService localFilterService;
 
     public ZhilianJobService(PlaywrightManager playwrightManager, StartCooldown startCooldown,
                              TaskStateStore taskStateStore, DeliveryPauseGate pauseGate,
-                             ObjectProvider<ZhiLian> zhilianProvider, ConfigService configService) {
+                             ObjectProvider<ZhiLian> zhilianProvider, ConfigService configService,
+                             com.offerpilot.application.service.LocalFilterService localFilterService) {
         super(playwrightManager, startCooldown, taskStateStore, pauseGate);
         this.zhilianProvider = zhilianProvider;
         this.configService = configService;
+        this.localFilterService = localFilterService;
+    }
+
+    /**
+     * 空转阈值按"跑完整圈"折算（2026-12-09）。
+     * <p>搜索维度扩成 关键词×城市×经验×学历×活跃 后，总量可能上千，
+     * 一轮只跑 {@link ZhiLian#MAX_COMBOS_PER_ROUND} 个；沿用默认的 3 轮空转就收尾，
+     * 等于几千个组合里只扫了几十个就被判"投空"。</p>
+     */
+    @Override
+    protected int maxIdleRounds() {
+        try {
+            ZhilianConfig cfg = configService.getZhilianConfig();
+            int kw = cfg.getKeywords() == null ? 0 : cfg.getKeywords().size();
+            // 智联的城市配置是一个逗号分隔的字符串
+            String cities = cfg.getCityCode();
+            int city = (cities == null || cities.trim().isEmpty()) ? 1 : cities.split("[,，]").length;
+            // 维度取自【平台筛选配置】而不是本地判定配置 —— 搜索归平台配置管
+            int exp = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getExperience()).size());
+            int deg = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getDegree()).size());
+            // 活跃度不参与组合展开（智联搜索 URL 没有活跃度参数），这里也不计入
+            int total = Math.max(1, kw * city * exp * deg);
+            int rounds = (int) Math.ceil(total / (double) ZhiLian.MAX_COMBOS_PER_ROUND);
+            return Math.max(MAX_IDLE_ROUNDS, rounds + 2);
+        } catch (Exception e) {
+            return MAX_IDLE_ROUNDS;
+        }
     }
 
     @Override

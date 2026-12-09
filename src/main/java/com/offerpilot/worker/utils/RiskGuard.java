@@ -201,10 +201,11 @@ public class RiskGuard {
         this.failBackoffThreshold = RiskConfig.intFrom(cfg, RiskConfig.KEY_FAIL_THRESHOLD, FAIL_BACKOFF_THRESHOLD);
         this.failBackoffMs = RiskConfig.longFrom(cfg, RiskConfig.KEY_FAIL_BACKOFF_MS, FAIL_BACKOFF_MS);
 
-        // Boss 是三个平台里唯一反复被封的：账号风险分一旦累积，
-        // 稍微快一点就越线，所以单独降速降量。
-        // 20-40 秒/岗位 = 一小时最多 180 个，实际远低于此；
-        // 批大小 8 = 连投 8 个就长休一次，避免"连续点击不喘气"这个风控特征。
+        // 只有 Boss 走保守档（strict）：它是唯一反复被 403 账号级拦截的平台，
+        // 20-40 秒/岗位 + 批大小 8 + 扫描节流是拿真实封禁换来的参数。
+        // 猎聘不走 strict —— 它是「验证页」型风控（人过一下就能继续），
+        // 若同样把岗位间隔拉到 20-40 秒，一轮 8 个组合要跑几小时，得不偿失。
+        // 猎聘的加强放在它自己的 worker 里做（组合间隔、轮间休整、验证页处置）。
         boolean strict = "boss".equals(platform);
         this.jobWaitMinMs = strict
                 ? RiskConfig.longFrom(cfg, RiskConfig.KEY_STRICT_JOB_MIN, STRICT_JOB_WAIT_MIN_MS)
@@ -354,6 +355,18 @@ public class RiskGuard {
      */
     public void pauseBetweenKeywords(BooleanSupplier shouldStop) {
         sleepInterruptible(randomBetween(keywordWaitMin, keywordWaitMax), shouldStop);
+    }
+
+    /**
+     * 猎聘专用：搜索「组合」（城市 × 关键词）之间的长停顿，40-70 秒（2026-12-09 加强）。
+     *
+     * <p>为什么比 {@link #pauseBetweenKeywords}（20-30 秒）更长：猎聘的风控是「验证页」型，
+     * 触发点集中在<b>连续重新导航搜索页</b>这个动作上 —— 一轮 8 个组合就是 8 次
+     * "换城市/换关键词"，间隔太密会被判定为脚本。单岗位投递间隔不加密（那会让
+     * 一轮跑几小时），只把组合切换这一层拉开，属于"花最少的时间换最大的安全边际"。</p>
+     */
+    public void pauseBetweenCombos(BooleanSupplier shouldStop) {
+        sleepInterruptible(randomBetween(40_000L, 70_000L), shouldStop);
     }
 
     private static long randomBetween(long minMs, long maxMs) {
