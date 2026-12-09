@@ -634,10 +634,10 @@ public class BossService {
      */
     public Set<String> getBlacklistByType(String platform, String type) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        // 2026-12-09：黑名单已全局化（platform='all' 一池），这里忽略传入的 platform，
-        // 否则数据迁移后 Boss 仍按 platform='boss' 查，会一条都查不到、黑名单直接失效。
-        wrapper.eq(BlacklistEntity::getPlatform,
-                        com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
+        // 2026-12-09：范围是「全局池 + 本平台」。只查 'all' 会把 12-09 之前
+        // 按平台存量的数据全部漏掉（库里 all 一行都没有），黑名单等于失效。
+        wrapper.in(BlacklistEntity::getPlatform,
+                        com.offerpilot.application.service.BlacklistService.scopeOf(platform))
                 .eq(BlacklistEntity::getType, type);
         List<BlacklistEntity> list = blacklistMapper.selectList(wrapper);
         return list.stream()
@@ -689,9 +689,10 @@ public class BossService {
             return false;
         }
         String trimmed = value.trim();
-        // 检查是否已存在（同平台 + 同类型 + 同值）
+        // 检查是否已存在（全局池 + 本平台，同类型同值）
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
+        wrapper.in(BlacklistEntity::getPlatform,
+                        com.offerpilot.application.service.BlacklistService.scopeOf(platform))
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, trimmed);
         if (blacklistMapper.selectCount(wrapper) > 0) {
@@ -741,7 +742,8 @@ public class BossService {
      */
     public boolean removeBlacklist(String platform, String type, String value) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
+        wrapper.in(BlacklistEntity::getPlatform,
+                        com.offerpilot.application.service.BlacklistService.scopeOf(platform))
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value);
         return blacklistMapper.delete(wrapper) > 0;
@@ -766,7 +768,8 @@ public class BossService {
      */
     public List<BlacklistEntity> getAllBlacklist(String platform) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM)
+        wrapper.in(BlacklistEntity::getPlatform,
+                        com.offerpilot.application.service.BlacklistService.scopeOf(platform))
                 .orderByAsc(BlacklistEntity::getId);
         return blacklistMapper.selectList(wrapper);
     }

@@ -53,7 +53,7 @@ public class BlacklistService {
     }
 
     /**
-     * 全局黑名单标记（2026-12-09 新增）。
+     * 全局黑名单标记。
      *
      * <p>黑名单统一到「本地判定」维护，一条记录对三个平台同时生效。
      * 存储上用 {@code platform='all'} 表示全局；旧的 platform=liepin/zhilian/boss
@@ -62,16 +62,40 @@ public class BlacklistService {
     public static final String GLOBAL_PLATFORM = "all";
 
     /**
+     * 查询范围：全局池 + 本平台。
+     *
+     * <p>2026-12-09 修正：此前的实现是「只查 platform='all'」，但库里 12-09 之前的数据
+     * 全部是按平台分开存的（boss/liepin/zhilian 各一份），{@code all} 一行都没有，
+     * 也没有任何迁移代码。结果是一换新版本，三个平台的黑名单同时变成空——
+     * 已拉黑的公司会被重新投递，这是最直接的封号与投诉来源。
+     *
+     * <p>改成「all + 本平台」之后：
+     * <ul>
+     *   <li>存量 141 行按各自平台继续生效，无需数据迁移，也不用担心迁移出错；</li>
+     *   <li>新增（{@link #add}）统一写 {@code all}，三平台共享同一份；</li>
+     *   <li>某个平台独有的词不会串到其它平台 —— 例如智联岗位黑名单里的
+     *       {@code java / 全栈 / 小程序}，若并进全局池会把 Boss 与猎聘的
+     *       同名技术岗整片拦掉，这里天然隔离。</li>
+     * </ul>
+     *
+     * @param platform 平台标识；为空或已等于 {@link #GLOBAL_PLATFORM} 时只查全局池
+     * @return 去重后的平台范围，全局池恒在首位
+     */
+    public static List<String> scopeOf(String platform) {
+        if (platform == null || platform.isBlank() || GLOBAL_PLATFORM.equals(platform)) {
+            return List.of(GLOBAL_PLATFORM);
+        }
+        return List.of(GLOBAL_PLATFORM, platform);
+    }
+
+    /**
      * 按平台 + 类型取出实体列表（前端展示需要 id 才能单条删除）。
      *
-     * <p>2026-12-09：查询范围改为「本平台 + 全局」。这样统一黑名单只需维护一份，
-     * 三个平台都能命中；历史上按平台分开存的数据也不会失效。</p>
+     * <p>查询范围是「全局池 + 本平台」，见 {@link #scopeOf(String)}。</p>
      */
     public List<BlacklistEntity> list(String platform, String type) {
-        // 2026-12-09 彻底统一：黑名单只有一份全局数据，platform 参数仅为兼容旧调用保留，
-        // 不再参与过滤（历史分平台数据已在迁移中合并为 'all'）。
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM);
+        wrapper.in(BlacklistEntity::getPlatform, scopeOf(platform));
         if (type != null && !type.isBlank()) {
             wrapper.eq(BlacklistEntity::getType, type);
         }
@@ -90,8 +114,8 @@ public class BlacklistService {
      * @return true 表示真的插入了；已存在或值为空返回 false
      */
     public boolean add(String platform, String type, String value) {
-        // 2026-12-09：黑名单只有一个全局池，无论前端从哪个平台页面提交，
-        // 一律写 platform='all'；platform 参数仅为兼容旧 API 保留。
+        // 2026-12-09：无论前端从哪个平台页面提交，一律写 platform='all'（三平台共享一份）；
+        // platform 参数仍用于查重——同平台存量的旧记录也算"已存在"，避免新旧两条并存。
         if (type == null || value == null) {
             return false;
         }
@@ -99,7 +123,7 @@ public class BlacklistService {
         if (trimmed.isEmpty()) {
             return false;
         }
-        if (exists(GLOBAL_PLATFORM, type, trimmed)) {
+        if (exists(platform, type, trimmed)) {
             return false;
         }
 
@@ -123,36 +147,36 @@ public class BlacklistService {
         }
     }
 
-    /** 是否已存在（同平台 + 同类型 + 同值） */
+    /** 是否已存在（全局池 + 本平台，同类型同值） */
     public boolean exists(String platform, String type, String value) {
         if (value == null) {
             return false;
         }
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform)
+        wrapper.in(BlacklistEntity::getPlatform, scopeOf(platform))
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value.trim());
         return blacklistMapper.selectCount(wrapper) > 0;
     }
 
-    /** 按 id 删除（黑名单已全局化，platform 不再参与条件） */
+    /** 按 id 删除（全局池与本平台的记录都允许删，但不会碰到别的平台） */
     public boolean removeById(String platform, Long id) {
         if (id == null) {
             return false;
         }
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM)
+        wrapper.in(BlacklistEntity::getPlatform, scopeOf(platform))
                 .eq(BlacklistEntity::getId, id);
         return blacklistMapper.delete(wrapper) > 0;
     }
 
-    /** 按值删除（同样只认全局池） */
+    /** 按值删除（同上：可删全局池与本平台的记录） */
     public boolean remove(String platform, String type, String value) {
         if (value == null) {
             return false;
         }
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM)
+        wrapper.in(BlacklistEntity::getPlatform, scopeOf(platform))
                 .eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value.trim());
         return blacklistMapper.delete(wrapper) > 0;
