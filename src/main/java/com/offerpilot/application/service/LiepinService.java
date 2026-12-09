@@ -100,9 +100,42 @@ public class LiepinService {
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception ignored) {}
+            // 数据一致性迁移（2026-12-09）：旧数据里 create_time/update_time 有一批被
+            // SQLite JDBC 的 setTimestamp 存成了毫秒数字（如 1796807179322），与 MyBatis
+            // 写的 ISO 字符串混用。这里统一转成 ISO 字符串（本地时间），只处理数值型，幂等——
+            // 迁移过的记录 typeof 变成 'text'，不会再命中。
+            migrateNumericTimestamps(stmt);
             log.info("确保 liepin_data / liepin_config 表已存在");
         } catch (Exception e) {
             log.warn("创建 liepin_data 表失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 把 liepin_data 里被存成毫秒数字的 create_time / update_time 转成 ISO 字符串。
+     *
+     * <p>历史原因：批量插入走 JDBC 的 {@code setTimestamp}，SQLite JDBC 会把它写成毫秒整数
+     * （如 1796807179322）；而 MyBatis 单条插入写的是 {@code LocalDateTime.toString()} 文本。
+     * 同一列两种格式混用，按日期做 SQL 过滤（{@code substr(create_time,1,10)=?}）时会漏掉数字格式的行。</p>
+     *
+     * <p>幂等：只处理 typeof 为 integer/real 的行，转完变成 text，下次不会再命中。</p>
+     */
+    private void migrateNumericTimestamps(java.sql.Statement stmt) {
+        for (String col : new String[]{"create_time", "update_time"}) {
+            try {
+                int n = stmt.executeUpdate(
+                        "UPDATE liepin_data SET " + col + " = strftime('%Y-%m-%dT%H:%M:%f', "
+                                // 必须除 1000.0（浮点）：整数除法会把毫秒截成 .000，
+                                // 与 MyBatis 写入的 LocalDateTime.toString()（带毫秒）对不上。
+                                + col + " / 1000.0, 'unixepoch', 'localtime')"
+                                + " WHERE " + col + " IS NOT NULL"
+                                + " AND typeof(" + col + ") IN ('integer','real')");
+                if (n > 0) {
+                    log.info("[猎聘] {} 时间格式迁移完成：{} 条毫秒数字转为 ISO 字符串", col, n);
+                }
+            } catch (Exception e) {
+                log.warn("[猎聘] {} 时间格式迁移失败（已跳过）：{}", col, e.getMessage());
+            }
         }
     }
 
@@ -295,9 +328,12 @@ public class LiepinService {
                 // 17 delivered
                 if (e.getDelivered() == null) ps.setNull(17, Types.INTEGER); else ps.setInt(17, e.getDelivered());
                 // 18 create_time
-                if (e.getCreateTime() == null) ps.setNull(18, Types.TIMESTAMP); else ps.setTimestamp(18, Timestamp.valueOf(e.getCreateTime()));
+                // 统一写 ISO 字符串（LocalDateTime.toString()），与单条插入路径（MyBatis）保持一致的存储格式。
+                // 原来这里是 setTimestamp，SQLite JDBC 会存成毫秒数字（1796807179322），
+                // 导致同一列里数字和字符串两种格式混用，按日期做 SQL 过滤/统计时会漏掉数字格式的记录。
+                if (e.getCreateTime() == null) ps.setNull(18, Types.VARCHAR); else ps.setString(18, e.getCreateTime().toString());
                 // 19 update_time
-                if (e.getUpdateTime() == null) ps.setNull(19, Types.TIMESTAMP); else ps.setTimestamp(19, Timestamp.valueOf(e.getUpdateTime()));
+                if (e.getUpdateTime() == null) ps.setNull(19, Types.VARCHAR); else ps.setString(19, e.getUpdateTime().toString());
 
                 ps.addBatch();
             }
