@@ -1051,12 +1051,10 @@ public class Boss {
                 // 「今日 / 一日内 / 三日内」三档才放行，其余（本周、本月、2周内、半年前、一年内……）
                 // 一律跳过。2026-12-04 从枚举白名单改为解析新鲜度等级，站点换文案不再漏判。
                 // 活跃描述为空或认不出时不当作不活跃，避免把解析失败的岗位全部误杀。
-                // 活跃度：2026-12-09 起以统一「本地判定」配置为准（activity），
-                // 未配置时退回旧的 filter_dead_hr 开关 + 三日内阈值，保证老配置行为不变。
+                // 活跃度：只认统一「本地判定」配置（activity）。
+                // 2026-12-09 移除 filter_dead_hr 兜底：Boss 站点的活跃度开关已从页面删除，
+                // 该字段不再参与任何判定，避免"页面上看不到却仍在生效"的幽灵行为。
                 int activeMaxLevel = activeFreshMaxLevel();
-                if (activeMaxLevel < 0 && Boolean.TRUE.equals(config.getFilterDeadHR())) {
-                    activeMaxLevel = ACTIVE_FRESH_MAX_LEVEL;
-                }
                 if (activeMaxLevel >= 0 && bossActive != null && !bossActive.isEmpty()
                         && !com.offerpilot.worker.utils.ActivityFreshness.within(
                                 bossActive, activeMaxLevel)) {

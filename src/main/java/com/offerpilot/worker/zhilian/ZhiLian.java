@@ -59,6 +59,7 @@ public class ZhiLian {
      */
     private static volatile int comboRotation = 0;
 
+
     @Setter
     private ProgressCallback progressCallback;
 
@@ -436,6 +437,8 @@ public class ZhiLian {
         long startTime = System.currentTimeMillis();
         // 复位风控计数（单次上限 / 连续失败）
         riskGuard.reset();
+        // 每轮重新加载黑名单缓存（统一黑名单在「本地判定」维护，含平台历史数据）
+        cachedBlacklist = null;
         // 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         riskGuard.setHeartbeat(() -> {
             if (playwrightManager != null) {

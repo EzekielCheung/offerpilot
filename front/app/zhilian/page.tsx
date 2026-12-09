@@ -543,7 +543,7 @@ export default function ZhilianPage() {
                 <BiBuilding className="text-primary" />
                 公司要求
               </CardTitle>
-              <CardDescription>设置目标公司的学历要求、规模与活跃度</CardDescription>
+              <CardDescription>设置目标公司的学历要求与规模</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -565,15 +565,8 @@ export default function ZhilianPage() {
                     hint="不选 = 不限"
                   />
                 </div>
-                <div className="md:col-span-2 space-y-2">
-                  <ChipGroup
-                    label="岗位活跃度（发布者最近活跃，可多选）"
-                    options={['在线', '今日活跃', '3日内活跃', '本周内活跃', '2周内活跃']}
-                    value={config.activity}
-                    onChange={(v) => setConfig((c) => ({ ...c, activity: v }))}
-                    hint="不选 = 不限。选得越严，可投岗位越少（每个岗位要多开一次详情面板判断，会慢一些）"
-                  />
-                </div>
+                {/* 2026-12-09 移除：智联站点没有活跃度筛选参数，配置了也不进搜索 URL。
+                    活跃度统一在「本地判定」页面配置，由前端在投递前逐条判定。 */}
               </div>
             </CardContent>
           </Card>

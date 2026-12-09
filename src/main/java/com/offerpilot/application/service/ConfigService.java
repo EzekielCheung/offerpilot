@@ -31,6 +31,8 @@ public class ConfigService {
     private final LiepinService liepinService;
     private final BossService bossService;
     private final ZhilianService zhilianService;
+    /** 统一黑名单（platform='all' 三平台通用 + 本平台历史数据） */
+    private final BlacklistService blacklistService;
 
     /**
      * 获取所有配置（以Map形式返回）
@@ -300,19 +302,24 @@ public class ConfigService {
         config.setCompanySize(blankToNull(entity == null ? null : entity.getCompanySize()));
         config.setActivity(blankToNull(entity == null ? null : entity.getActivity()));
 
-        // 黑名单：换行 / 中英文逗号都当分隔符，拆成关键词列表
-        java.util.List<String> blacklist = new java.util.ArrayList<>();
+        // 黑名单（2026-12-09 统一）：数据源改为 blacklist 表，查询范围「本平台 + 全局」，
+        // 在「本地判定」里维护一条即可对三个平台同时生效。
+        // 旧的 config.blacklist 字段仍合并进来（只读），保证历史配置不丢。
+        java.util.LinkedHashSet<String> blacklist = new java.util.LinkedHashSet<>(
+                blacklistService.getValues("liepin", null));
         if (entity != null && entity.getBlacklist() != null) {
             String raw = entity.getBlacklist().trim();
             if (!raw.isEmpty()) {
                 raw = raw.replace('，', ',').replace('\r', '\n');
                 for (String line : raw.split("[\\n,]")) {
                     String t = line.trim();
-                    if (!t.isEmpty()) blacklist.add(t);
+                    if (!t.isEmpty()) {
+                        blacklist.add(t);
+                    }
                 }
             }
         }
-        config.setBlacklist(blacklist);
+        config.setBlacklist(new java.util.ArrayList<>(blacklist));
 
         // 打招呼后是否自动发在线简历
         config.setSendResume(entity != null && Integer.valueOf(1).equals(entity.getSendResume()));

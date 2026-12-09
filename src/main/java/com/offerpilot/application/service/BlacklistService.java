@@ -52,10 +52,29 @@ public class BlacklistService {
         return getValues(platform, TYPE_COMPANY);
     }
 
-    /** 按平台 + 类型取出实体列表（前端展示需要 id 才能单条删除） */
+    /**
+     * 全局黑名单标记（2026-12-09 新增）。
+     *
+     * <p>黑名单统一到「本地判定」维护，一条记录对三个平台同时生效。
+     * 存储上用 {@code platform='all'} 表示全局；旧的 platform=liepin/zhilian/boss
+     * 数据仍然保留并继续生效（查询时一并带出），不需要迁移。</p>
+     */
+    public static final String GLOBAL_PLATFORM = "all";
+
+    /**
+     * 按平台 + 类型取出实体列表（前端展示需要 id 才能单条删除）。
+     *
+     * <p>2026-12-09：查询范围改为「本平台 + 全局」。这样统一黑名单只需维护一份，
+     * 三个平台都能命中；历史上按平台分开存的数据也不会失效。</p>
+     */
     public List<BlacklistEntity> list(String platform, String type) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getPlatform, platform);
+        if (platform == null || platform.isBlank()) {
+            wrapper.eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM);
+        } else {
+            wrapper.and(w -> w.eq(BlacklistEntity::getPlatform, platform)
+                    .or().eq(BlacklistEntity::getPlatform, GLOBAL_PLATFORM));
+        }
         if (type != null && !type.isBlank()) {
             wrapper.eq(BlacklistEntity::getType, type);
         }

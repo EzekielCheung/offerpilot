@@ -885,19 +885,8 @@ export default function BossPage() {
                   <p className="text-xs text-muted-foreground">可多选</p>
                 </div>
               
-              {/* HR活跃过滤开关 */}
-              <div className="space-y-2">
-                <Label htmlFor="filterDeadHr">HR活跃过滤</Label>
-                <Select
-                  id="filterDeadHr"
-                  value={String(config.filterDeadHr ?? 0)}
-                  onChange={(e) => setConfig({ ...config, filterDeadHr: Number(e.target.value) })}
-                >
-                  <option value="0">关闭</option>
-                  <option value="1">开启</option>
-                </Select>
-                <p className="text-xs text-muted-foreground">开启后只保留活跃状态为「今日 / 一日内 / 三日内」的HR，其余一律过滤，但仍保存数据。</p>
-              </div>
+              {/* 2026-12-09 移除：Boss 站点没有活跃度筛选参数，该开关不进搜索 URL。
+                  活跃度统一在「本地判定」页面配置，由投递前逐条判定。 */}
               </div>
             </CardContent>
         </Card>

@@ -26,8 +26,12 @@ export type BlacklistItem = {
 }
 
 type Props = {
-  /** 平台标识，与后端 BlacklistService 的常量一致 */
-  platform: 'liepin' | 'zhilian'
+  /**
+   * 平台标识，与后端 BlacklistService 的常量一致。
+   * <p>{@code 'all'} 表示全局黑名单：一条记录对三个平台同时生效，
+   * 在「本地判定」页面维护。</p>
+   */
+  platform: 'liepin' | 'zhilian' | 'boss' | 'all'
   /** 卡片标题 */
   title?: string
 }

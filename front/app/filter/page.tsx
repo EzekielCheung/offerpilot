@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import PageHeader from '@/app/components/PageHeader'
+import BlacklistPanel from '@/app/components/BlacklistPanel'
 import { API_BASE } from '@/lib/api'
 
 /**
@@ -302,24 +303,16 @@ export default function FilterPage() {
               />
               <p className="text-xs text-muted-foreground">
                 岗位标题命中任一即跳过。与内置词库叠加生效，仅在方向闸门开启时起作用；
-                换行和逗号都支持。公司与招聘者黑名单仍在各平台页面单独配置。
+                换行和逗号都支持。公司/岗位/招聘者黑名单在下方统一维护。
               </p>
             </div>
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>黑名单</CardTitle>
-            <CardDescription>仍在各平台页面单独配置</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <p className="text-sm text-muted-foreground">
-              公司/招聘者黑名单按平台分开维护（三个平台的公司池不同），
-              请在 Boss / 猎聘 / 智联 各页面的「黑名单」面板里配置。
-            </p>
-          </CardContent>
-        </Card>
+        {/* 黑名单统一在这里维护：platform="all" 表示全局，三个平台同时生效。
+            各平台页面的黑名单面板仍然保留（用于只针对单个平台的排除），
+            查询时后端会把「全局 + 本平台」一起带出。 */}
+        <BlacklistPanel platform="all" title="黑名单（三平台通用）" />
       </div>
     </div>
   )
