@@ -654,10 +654,10 @@ export default function LiepinPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <ChipGroup
                 label="学历要求"
-                options={['博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下']}
+                options={['不限', '博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下']}
                 value={config.degree}
                 onChange={(v) => setConfig({ ...config, degree: v })}
-                hint="可多选；全不选表示不限"
+                hint="与猎聘站点的学历下拉一致；「不限」= 搜索时不限制学历（不带 eduLevel 参数）"
               />
 
               <ChipGroup

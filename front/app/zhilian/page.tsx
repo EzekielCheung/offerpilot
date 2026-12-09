@@ -550,10 +550,10 @@ export default function ZhilianPage() {
                 <div className="md:col-span-2 space-y-2">
                   <ChipGroup
                     label="学历要求（可多选）"
-                    options={['大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
+                    options={['不限', '大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
                     value={config.degree}
                     onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
-                    hint="不选 = 不限；选本科+硕士会同时返回两个学历的岗位"
+                    hint="与智联站点的学历筛选一致；「不限」= 搜索时不限制学历（不带 el 参数）"
                   />
                 </div>
                 <div className="md:col-span-2 space-y-2">
