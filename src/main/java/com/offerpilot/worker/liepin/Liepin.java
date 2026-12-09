@@ -710,6 +710,36 @@ public class Liepin {
         return localFilterSnapshot;
     }
 
+    /**
+     * 站点提示/广告位文本的特征词（2026-12-09）。
+     * <p>猎聘把"今日投递已达上限""请稍后重试"这类提示也塞进了岗位列表接口，
+     * 标题被截断后就成了 {@code 您已突破每} 这种假岗位。</p>
+     */
+    private static final java.util.List<String> DIRTY_TITLE_HINTS = java.util.List.of(
+            "您已突破", "已突破每日", "每日投递已达上限", "请稍后重试",
+            "请完成验证", "访问过于频繁", "安全验证");
+
+    /**
+     * 是否是站点提示类脏数据（不是真实岗位）。
+     * <p>判据：标题为空/单字，或命中站点提示文案。真实岗位标题极少只有 1 个字，
+     * 而站点提示语一定有明显特征词，所以阈值放到 2 个字（保留"会计"这类短岗名）。</p>
+     */
+    private static boolean isDirtyTitle(String title) {
+        if (title == null) {
+            return true;
+        }
+        String t = title.trim();
+        if (t.length() < 2) {
+            return true;
+        }
+        for (String kw : DIRTY_TITLE_HINTS) {
+            if (t.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private java.util.List<String> blackByType(String type) {
         return blackCache.computeIfAbsent(type, t -> {
             java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
@@ -977,6 +1007,14 @@ public class Liepin {
                 entity.setHrImId(readText(recruiter.path("imId")));
                 // 活跃度：接口只有 inDay（今天是否活跃），用于本地"一天以内"判定
                 entity.setHrActive(recruiter.path("inDay").asBoolean(false) ? "今日活跃" : "");
+
+                // 站点提示文案会被接口当成岗位返回（实测 job_title='您已突破每'，
+                // 是"您已突破每日投递上限"被截断）。这类记录没有真实岗位，
+                // 入库只会污染数据表、并在投递流程里白占一次判定和一条日志。
+                if (isDirtyTitle(entity.getJobTitle())) {
+                    log.debug("跳过站点提示类脏数据：jobId={} title={}", jobId, entity.getJobTitle());
+                    continue;
+                }
 
                 // 缓存到内存供页面投递显示使用（避免从页面读取文本）
                 parsed.add(entity);
