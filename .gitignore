@@ -82,3 +82,7 @@ tmp_analyze.py
 
 # 本地工作目录（会话记忆、临时分析产物，仅本机有效）
 .workbuddy/
+
+# 投递异常监控产物
+投递异常记录.md
+.monitor_state.json

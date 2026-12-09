@@ -1068,10 +1068,24 @@ public class Boss {
                     log.info("被过滤：公司黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany, jobName != null ? jobName : "", term != null ? term : "");
                     continue;
                 }
-                if (bossJobTitle != null && blackRecruiters != null && blackRecruiters.stream().anyMatch(bossJobTitle::contains)) {
-                    String term = findMatchedTerm(blackRecruiters, bossJobTitle);
-                    log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
-                    continue;
+                // HR 黑名单（2026-12-09 修）：同时比 HR 姓名和 HR 职位。
+                // 之前只比职位，用户在黑名单里填 HR 姓名（如"张三"）永远命中不了。
+                if (blackRecruiters != null && !blackRecruiters.isEmpty()) {
+                    boolean hrHit = (bossName != null && !bossName.isEmpty()
+                                && blackRecruiters.stream().anyMatch(bossName::contains))
+                            || (bossJobTitle != null && !bossJobTitle.isEmpty()
+                                && blackRecruiters.stream().anyMatch(bossJobTitle::contains));
+                    if (hrHit) {
+                        String term = findMatchedTerm(blackRecruiters, bossName != null ? bossName : "");
+                        if (term == null) {
+                            term = findMatchedTerm(blackRecruiters, bossJobTitle != null ? bossJobTitle : "");
+                        }
+                        log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{}/{} | 关键词：{}",
+                                bossCompany != null ? bossCompany : "", jobName != null ? jobName : "",
+                                bossName != null ? bossName : "", bossJobTitle != null ? bossJobTitle : "",
+                                term != null ? term : "");
+                        continue;
+                    }
                 }
 
                 // 地域过滤（可选）：Boss 的城市筛选只到地级市，选了"保定"会连带

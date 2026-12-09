@@ -699,7 +699,10 @@ public class BossService {
         }
 
         BlacklistEntity entity = new BlacklistEntity();
-        entity.setPlatform(platform);
+        // 2026-12-09 修：必须写全局池。此处若写传入平台（'boss'），
+        // 而上面查重和读取都走 'all'，结果是"写进去查不到、下次再写一遍"——
+        // Boss 的自动拉黑（runChat/getBlackCompanies 收尾时）会彻底失效并让表数据膨胀。
+        entity.setPlatform(com.offerpilot.application.service.BlacklistService.GLOBAL_PLATFORM);
         entity.setType(type);
         entity.setValue(trimmed);
         entity.setCreatedAt(LocalDateTime.now());

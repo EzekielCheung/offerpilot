@@ -439,6 +439,7 @@ public class ZhiLian {
         riskGuard.reset();
         // 每轮重新加载黑名单缓存（统一黑名单在「本地判定」维护，含平台历史数据）
         cachedBlacklist = null;
+        blackTypeCache.clear();
         // 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         riskGuard.setHeartbeat(() -> {
             if (playwrightManager != null) {
@@ -1725,22 +1726,44 @@ public class ZhiLian {
      * 黑名单命中判断：岗位名或公司名包含任一关键词即命中（忽略大小写）
      */
     private boolean hitBlacklist(String jobTitle, String companyName) {
-        java.util.List<String> black = effectiveBlacklist();
-        if (black.isEmpty()) {
-            return false;
-        }
+        // 2026-12-09 修：按类型分开匹配 —— 公司类只比公司名，岗位类只比岗位名。
+        // 之前合并成一个列表同时比两边，岗位泛词（产品/运营/专员…）会把「AI产品经理」这类也拦掉。
         String t = jobTitle == null ? "" : jobTitle.toLowerCase();
         String c = companyName == null ? "" : companyName.toLowerCase();
-        for (String kw : black) {
-            if (kw == null || kw.trim().isEmpty()) {
-                continue;
+        for (String kw : blackByType(BlacklistService.TYPE_COMPANY)) {
+            if (!kw.isEmpty() && !c.isEmpty() && c.contains(kw.toLowerCase())) {
+                return true;
             }
-            String k = kw.trim().toLowerCase();
-            if (t.contains(k) || c.contains(k)) {
+        }
+        for (String kw : blackByType(BlacklistService.TYPE_JOB)) {
+            if (!kw.isEmpty() && !t.isEmpty() && t.contains(kw.toLowerCase())) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 按类型取黑名单（带缓存，每轮 execute 开头清空） */
+    private java.util.List<String> blackByType(String type) {
+        return blackTypeCache.computeIfAbsent(type, k -> {
+            java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+            try {
+                if (blacklistService != null) {
+                    merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_ZHILIAN, k));
+                }
+            } catch (Exception e) {
+                log.warn("[智联] 读取黑名单({})失败：{}", k, e.getMessage());
+            }
+            // 旧 config.blacklist 当公司类处理
+            if (BlacklistService.TYPE_COMPANY.equals(k) && config != null && config.getBlacklist() != null) {
+                for (String kw : config.getBlacklist()) {
+                    if (kw != null && !kw.trim().isEmpty()) {
+                        merged.add(kw.trim());
+                    }
+                }
+            }
+            return new java.util.ArrayList<>(merged);
+        });
     }
 
     /**
@@ -1790,6 +1813,9 @@ public class ZhiLian {
 
     /** 本轮生效的黑名单关键词缓存（智联是 prototype 作用域，每轮重新取 Bean 自动刷新） */
     private volatile java.util.List<String> cachedBlacklist = null;
+    /** 按类型缓存的黑名单（company / job），每轮 execute 开头清空 */
+    private final java.util.Map<String, java.util.List<String>> blackTypeCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
 
     /**

@@ -688,6 +688,33 @@ public class Liepin {
      * <p>结果缓存在本轮任务内：一个任务要判定成百上千个岗位，
      * 每次都去查一次数据库既慢又没必要——任务运行期间黑名单不会变（拉黑发生在收尾之后）。
      */
+    /**
+     * 按类型取黑名单（2026-12-09 新增，带缓存）。
+     * <p>公司类只用于匹配公司名，岗位类只用于匹配岗位名——混用会误杀，
+     * 例如岗位黑名单里的「产品」会拦掉「AI产品经理」。</p>
+     */
+    private java.util.List<String> blackByType(String type) {
+        return blackCache.computeIfAbsent(type, t -> {
+            java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>();
+            try {
+                if (blacklistService != null) {
+                    merged.addAll(blacklistService.getValues(BlacklistService.PLATFORM_LIEPIN, t));
+                }
+            } catch (Exception e) {
+                log.warn("[猎聘] 读取黑名单({})失败：{}", t, e.getMessage());
+            }
+            // 旧 config.blacklist 字段里的都是公司/泛词，归到公司类
+            if (BlacklistService.TYPE_COMPANY.equals(t) && config != null && config.getBlacklist() != null) {
+                for (String kw : config.getBlacklist()) {
+                    if (kw != null && !kw.trim().isEmpty()) {
+                        merged.add(kw.trim());
+                    }
+                }
+            }
+            return new java.util.ArrayList<>(merged);
+        });
+    }
+
     private java.util.List<String> effectiveBlacklist() {
         if (cachedBlacklist != null) {
             return cachedBlacklist;
@@ -730,6 +757,9 @@ public class Liepin {
      * 缓存失效只在任务实例重建时发生（Liepin 是 prototype 作用域，每轮重新取 Bean）。
      */
     private volatile java.util.List<String> cachedBlacklist = null;
+    /** 按类型缓存的黑名单（company / job / recruiter），每轮开头清空 */
+    private final java.util.Map<String, java.util.List<String>> blackCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * 这个岗位是否已经判定过（投过 / 判过不合适 / 命中过黑名单）。
@@ -1319,15 +1349,28 @@ public class Liepin {
             return "地域【" + (e.getJobArea() == null ? "" : e.getJobArea())
                     + "】不在指定范围" + config.getAreaFilter();
         }
-        // 黑名单：岗位名或公司名命中任一关键词即跳过
-        java.util.List<String> blackKeywords = effectiveBlacklist();
-        if (!blackKeywords.isEmpty()) {
-            String title = e.getJobTitle() == null ? "" : e.getJobTitle();
-            String comp = e.getCompName() == null ? "" : e.getCompName();
-            for (String kw : blackKeywords) {
-                if ((!title.isEmpty() && title.contains(kw)) || (!comp.isEmpty() && comp.contains(kw))) {
-                    return "黑名单命中【" + kw + "】";
-                }
+        // 黑名单（2026-12-09 修）：按类型分开匹配 —— 公司类只比公司名，岗位类只比岗位名。
+        // 之前把三类合并成一个列表同时比标题和公司名，导致岗位泛词（产品/运营/专员/助理…）
+        // 把所有带这些字的技术岗全拦了（实测"产品"一项命中 139 次，包括「AI产品经理」）。
+        String jobTitleForBlack = e.getJobTitle() == null ? "" : e.getJobTitle();
+        String compForBlack = e.getCompName() == null ? "" : e.getCompName();
+        for (String kw : blackByType(BlacklistService.TYPE_COMPANY)) {
+            if (!compForBlack.isEmpty() && compForBlack.contains(kw)) {
+                return "公司黑名单命中【" + kw + "】";
+            }
+        }
+        for (String kw : blackByType(BlacklistService.TYPE_JOB)) {
+            if (!jobTitleForBlack.isEmpty() && jobTitleForBlack.contains(kw)) {
+                return "岗位黑名单命中【" + kw + "】";
+            }
+        }
+        // HR 黑名单：猎聘接口有 recruiterName / recruiterTitle，两个都比
+        for (String kw : blackByType(BlacklistService.TYPE_RECRUITER)) {
+            String hrName = e.getHrName() == null ? "" : e.getHrName();
+            String hrTitle = e.getHrTitle() == null ? "" : e.getHrTitle();
+            if ((!hrName.isEmpty() && hrName.contains(kw))
+                    || (!hrTitle.isEmpty() && hrTitle.contains(kw))) {
+                return "HR黑名单命中【" + kw + "】";
             }
         }
         // 2026-12-09：筛选条件统一从「本地判定」配置读（三平台共用一套），
