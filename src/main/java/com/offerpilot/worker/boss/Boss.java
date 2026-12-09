@@ -70,6 +70,9 @@ public class Boss {
     @Setter
     private BossConfig config;
     private final BossService bossService;
+
+    /** 组合轮转游标（落盘，重启不丢进度） */
+    private final com.offerpilot.application.service.TaskCursorService cursorService;
     /** 心跳打点：让卡死看门狗能区分"页面慢"和"线程卡死" */
     private final PlaywrightManager playwrightManager;
     /** 统一风控：单次上限、失败退避（岗位间隔沿用下面的 wait_time 随机停顿） */
@@ -85,10 +88,11 @@ public class Boss {
     public static final int MAX_COMBOS_PER_ROUND = 8;
 
     /**
-     * 组合轮转游标（static：Boss 由 JobService 每轮新建实例，实例字段会被重置成 0）。
-     * <p>没有它时，组合展开后一轮上千个，每轮都从第一个开始、后面的永远跑不到。</p>
+     * 组合轮转游标 key（2026-12-09 落盘）。
+     * <p>原来用 static 字段：能跨轮次/跨实例，但<b>进程重启会归零</b>，
+     * 导致每轮都从第 1 个组合开始、后面的永远跑不到。现在存 SQLite 的 task_cursor。</p>
      */
-    private static volatile int comboRotation = 0;
+    private static final String COMBO_CURSOR_KEY = "boss.combo";
     /**
      * 安全验证没通过（超时/无人处理）时置位，让整轮任务停下来。
      * <p>以前是"跳过当前关键词继续下一个"，结果一路换关键词反复撞验证页，
@@ -500,7 +504,7 @@ public class Boss {
         }
         log.info("[Boss] 搜索组合展开：{} 个组合", totalCombos);
         // 分批轮转：一轮只跑 MAX_COMBOS_PER_ROUND 个组合，游标在每处理完一个后推进
-        int startIdx = comboRotation % totalCombos;
+        int startIdx = cursorService.get(COMBO_CURSOR_KEY, 0) % totalCombos;
         int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
         if (runCount < totalCombos) {
             log.info("[Boss] 本轮按轮转取 {} 个组合（全量 {} 个，从第 {} 个开始），剩余下一轮继续",
@@ -670,7 +674,7 @@ public class Boss {
             // 2026-12-09：每个组合的年限/学历单独下发，URL 必须在循环内按 combo 重算
             String searchUrl = buildSearchUrl(config, cityCode, combo.experience, combo.degree, null);
             // 开始处理前推进游标：中途因配额/封禁/停止 return 时，这个组合不会被重复或永久跳过
-            comboRotation = (combo.index + 1) % totalCombos;
+            cursorService.set(COMBO_CURSOR_KEY, (combo.index + 1) % totalCombos);
             // 检查是否需要停止
             if (shouldStopCallback.get()) {
                 progressCallback.accept("用户取消投递", 0, 0);

@@ -85,7 +85,7 @@ public class LiepinService {
             // 兼容旧库：尝试添加 delivered 列（如已存在则忽略错误）
             try {
                 stmt.execute("ALTER TABLE liepin_data ADD COLUMN delivered INTEGER DEFAULT 0");
-            } catch (Exception ignored) {}
+            } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
             // 兼容旧库：配置表按需补列（新增筛选项 + 黑名单）。
             // 原来这里只补了 blacklist 一列，experience/degree/companySize/activity
             // 在老库里根本不存在 —— 升级后一打开猎聘配置页就是 500。
@@ -96,10 +96,10 @@ public class LiepinService {
             SqliteSchemaSupport.ensureColumns(conn, "liepin_data",
                     SqliteSchemaSupport.columnsOf("TEXT", "hr_active"));
             // 兼容旧库：尝试移除无数据列（SQLite 3.35+ 支持；不支持则忽略错误）
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_function"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_function"); } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
+            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
             // 数据一致性迁移（2026-12-09）：旧数据里 create_time/update_time 有一批被
             // SQLite JDBC 的 setTimestamp 存成了毫秒数字（如 1796807179322），与 MyBatis
             // 写的 ISO 字符串混用。这里统一转成 ISO 字符串（本地时间），只处理数值型，幂等——

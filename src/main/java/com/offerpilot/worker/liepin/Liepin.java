@@ -101,6 +101,10 @@ public class Liepin {
     /** 黑名单读写（多平台共用一张表） */
     @Autowired
     private BlacklistService blacklistService;
+
+    /** 组合轮转游标（落盘，重启不丢进度） */
+    @Autowired
+    private com.offerpilot.application.service.TaskCursorService cursorService;
     /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
     @Autowired
     private com.offerpilot.application.service.LocalFilterService localFilterService;
@@ -199,7 +203,10 @@ public class Liepin {
                 info("猎聘提示今日投递已达上限，任务结束（等配额恢复后再启动）");
                 return true;
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            // 读不到正文时按「没到上限」继续投：会撞上限，但比误判成上限提前收工安全。
+            // 留 debug 是因为真被限流时这条能对上「为什么没提前停下」。
+            log.debug("[猎聘] 检测今日投递上限时读取页面失败（按未命中处理）: {}", e.getMessage());
         }
         return false;
     }
@@ -479,7 +486,7 @@ public class Liepin {
 
         // 从上次停下的位置开始，绕一圈最多取 MAX_COMBOS_PER_ROUND 个组合。
         // 取模是为了绕回开头 —— 否则跑到末尾那几轮只剩三四个组合，覆盖会很不均匀。
-        int startIndex = comboRotation % totalCombos;
+        int startIndex = cursorService.get(COMBO_CURSOR_KEY, 0) % totalCombos;
         int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
         if (runCount < totalCombos) {
             log.info("本轮按轮转取 {} 个组合（全量 {} 个，从第 {} 个开始），剩余组合下一轮继续",
@@ -563,7 +570,7 @@ public class Liepin {
             }
             // 这个组合已经处理过（成功或已尽力重试），游标推进到下一位，
             // 保证下一轮从"真的还没跑过的"那个组合开始
-            comboRotation = (idx + 1) % totalCombos;
+            cursorService.set(COMBO_CURSOR_KEY, (idx + 1) % totalCombos);
         }
         return resultList.size();
     }
@@ -884,7 +891,7 @@ public class Liepin {
      * 仅 2 分钟就撞上风控验证。</p>
      *
      * <p>削到 10 个组合后，配合 20-30 秒的间隔，同样一轮摊到 3.5-5 分钟，单分钟请求数从约 7.5
-     * 降到约 2.5。剩下的组合不会被丢掉：{@link #comboRotation} 会让下一轮从上次停下的位置继续，
+     * 降到约 2.5。剩下的组合不会被丢掉：{@link #COMBO_CURSOR_KEY} 会让下一轮从上次停下的位置继续，
      * 连续跑几轮就能把所有组合覆盖一遍，而不是每轮都从第一个关键词开始重复。</p>
      *
      * <p><b>2026-12-09 从 10 降到 8（加强防风控）。</b>配合组合间隔拉长到 40-70 秒，
@@ -899,13 +906,12 @@ public class Liepin {
      * <p>为什么需要它：加了单轮上限之后，如果每轮都从头开始，10 个组合永远是同一批
      * （前 2.5 个关键词），后面 2.5 个关键词和所有城市的岗位<b>永远投不到</b>。</p>
      *
-     * <p><b>必须是 static（2026-11-28 修正）：</b>本类标了 {@code @Scope("prototype")}，
-     * {@code LiepinJobService} 每轮都通过 {@code ObjectProvider.getObject()} 拿一个<b>新实例</b>。
-     * 游标如果是实例字段，每轮都会被重新初始化成 0 —— 实测日志里连续两轮都打
-     * 「从第 1 个开始」，成都和杭州这两个城市的组合<b>一次都没被跑到</b>。
-     * 改成 static 后游标跟着类走，跨轮次、跨实例都能接着上次的位置继续。</p>
+     * <p><b>2026-12-09 改为落盘持久化：</b>static 只解决了"跨轮次、跨实例"，但<b>跨进程重启依然归零</b>。
+     * 实测一天启动 17 次，每次日志都是「从第 1 个开始」——144 个组合里只跑过前 8 个，
+     * 后面城市的组合从来没被搜到，配置改得再宽也作用不到它们。
+     * 现在游标存进 SQLite 的 {@code task_cursor} 表，重启后从上次停下的位置继续。</p>
      */
-    private static volatile int comboRotation = 0;
+    private static final String COMBO_CURSOR_KEY = "liepin.combo";
 
     /** 本轮开始/每个关键词前确认页面还活着；死了就重建。
      *  @return true 表示页面可用（原本就好，或重建成功） */
@@ -1053,7 +1059,7 @@ public class Liepin {
                 long v = Long.parseLong(t.trim());
                 return v == 0 ? null : v;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
         return null;
     }
 
@@ -1646,7 +1652,9 @@ public class Liepin {
                     maxPage = Math.min(page, MAX_PAGES_PER_KEYWORD);
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            // 页数解析失败沿用默认值（1 页）：日志要能对上「为什么只翻了首页」。
+            log.debug("[猎聘] 解析翻页页数失败，沿用默认值: {}", e.getMessage());
         }
     }
 

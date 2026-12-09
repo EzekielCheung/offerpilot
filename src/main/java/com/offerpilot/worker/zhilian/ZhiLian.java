@@ -42,6 +42,9 @@ public class ZhiLian {
     @Setter
     private ZhilianConfig config;
 
+    /** 组合轮转游标（落盘，重启不丢进度） */
+    private final com.offerpilot.application.service.TaskCursorService cursorService;
+
     /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.offerpilot.application.service.LocalFilterService localFilterService;
@@ -57,7 +60,8 @@ public class ZhiLian {
      * <p><b>必须是 static</b>：本类由 JobService 每轮新建实例（prototype），
      * 实例字段会被重置成 0，导致每轮都从第一个组合开始、后面的永远跑不到。</p>
      */
-    private static volatile int comboRotation = 0;
+    /** 组合轮转游标 key（2026-12-09 落盘，重启不丢进度） */
+    private static final String COMBO_CURSOR_KEY = "zhilian.combo";
 
 
     @Setter
@@ -485,7 +489,7 @@ public class ZhiLian {
             }
             // 分批轮转：一圈可能上千个组合，一轮只跑 MAX_COMBOS_PER_ROUND 个，
             // 游标在每跑完一个组合后推进一位 —— 中途停止也不会把没跑的组合永久跳过。
-            int startIdx = comboRotation % totalCombos;
+            int startIdx = cursorService.get(COMBO_CURSOR_KEY, 0) % totalCombos;
             int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
             if (runCount < totalCombos) {
                 log.info("[智联] 本轮按轮转取 {} 个组合（全量 {} 个，从第 {} 个开始），剩余下一轮继续",
@@ -507,7 +511,7 @@ public class ZhiLian {
                     }
                 }
                 deliverByKeyword(combo);
-                comboRotation = (idx + 1) % totalCombos;
+                cursorService.set(COMBO_CURSOR_KEY, (idx + 1) % totalCombos);
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -638,7 +642,9 @@ public class ZhiLian {
                         try {
                             Locator jobEl = item.locator(".im-session-item__job");
                             job = jobEl.count() > 0 ? jobEl.first().textContent() : "";
-                        } catch (Exception ignored) {
+                        } catch (Exception e) {
+                            // 岗位名只用于日志展示，读不到不影响拉黑本身，但留条 debug 便于对账
+                            log.debug("[智联] 读取黑名单会话岗位名失败（不影响拉黑）: {}", e.getMessage());
                         }
                         log.info("[智联] 自动加入黑名单：{}（岗位：{}）", finalCompany, job);
                     }
@@ -1980,7 +1986,7 @@ public class ZhiLian {
             if (i >= 0 && j > i) {
                 return link.substring(i + "jobdetail/".length(), j);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) { log.debug("忽略异常（已降级）: {}", e.getMessage()); }
         return null;
     }
 
