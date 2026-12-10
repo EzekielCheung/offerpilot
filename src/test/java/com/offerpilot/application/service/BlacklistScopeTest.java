@@ -67,12 +67,13 @@ class BlacklistScopeTest {
     }
 
     @Test
-    @DisplayName("scopeOf：空值或 all 只查全局池，不重复带出")
-    void scopeOfFallsBackToGlobalOnly() {
-        assertEquals(List.of("all"), BlacklistService.scopeOf(null));
-        assertEquals(List.of("all"), BlacklistService.scopeOf(""));
-        assertEquals(List.of("all"), BlacklistService.scopeOf("  "));
-        assertEquals(List.of("all"), BlacklistService.scopeOf("all"));
+    @DisplayName("scopeOf：统一视图（空值 / all）覆盖全部平台，不能只查全局池")
+    void scopeOfUnifiedCoversAllPlatforms() {
+        List<String> expected = List.of("all", "boss", "liepin", "zhilian");
+        assertEquals(expected, BlacklistService.scopeOf(null));
+        assertEquals(expected, BlacklistService.scopeOf(""));
+        assertEquals(expected, BlacklistService.scopeOf("  "));
+        assertEquals(expected, BlacklistService.scopeOf("all"));
     }
 
     @Test
@@ -132,5 +133,53 @@ class BlacklistScopeTest {
 
         assertFalse(service.add("zhilian", BlacklistService.TYPE_JOB, "全栈"));
         verify(mapper, never()).insert(any(BlacklistEntity.class));
+    }
+
+    @Test
+    @DisplayName("统一视图：同一个词在三个平台各存一份时只展示一条，否则面板上会重复三遍")
+    void unifiedViewDedupesSameValueAcrossPlatforms() {
+        BlacklistMapper mapper = mock(BlacklistMapper.class);
+        when(mapper.selectList(any())).thenReturn(List.of(
+                row(1L, "boss", "company", "外包"),
+                row(2L, "liepin", "company", "外包"),
+                row(3L, "zhilian", "company", " 外包 "),
+                row(4L, "zhilian", "job", "JAVA"),
+                row(5L, "zhilian", "job", "java")));
+        BlacklistService service = new BlacklistService(mapper);
+
+        List<BlacklistEntity> list = service.list("all", null);
+
+        assertEquals(2, list.size(), "外包 三条合一条、JAVA/java 合一条");
+        assertEquals(1L, list.get(0).getId(), "保留 id 最小的那条，删除才有据可依");
+        assertEquals(4L, list.get(1).getId());
+    }
+
+    @Test
+    @DisplayName("统一视图删除：按值把各平台的同一条一起删，否则删完刷新又冒出来")
+    void unifiedViewDeleteRemovesAllPlatformCopies() {
+        BlacklistMapper mapper = mock(BlacklistMapper.class);
+        when(mapper.selectList(any())).thenReturn(List.of(row(1L, "boss", "company", "外包")));
+        when(mapper.delete(any())).thenReturn(3);
+        BlacklistService service = new BlacklistService(mapper);
+
+        assertTrue(service.removeById("all", 1L));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Wrapper<BlacklistEntity>> captor = ArgumentCaptor.forClass(Wrapper.class);
+        verify(mapper).delete(captor.capture());
+        String sql = captor.getValue().getTargetSql();
+        // 不能只删 id：那样只删掉一条，另外两个平台的那份还在
+        assertTrue(sql.toLowerCase().contains("lower(trim(value))"),
+                "删除条件必须是「类型 + 值」而不是 id，实际：" + sql);
+        assertFalse(sql.contains("id ="), "统一视图不该按 id 精确删，实际：" + sql);
+    }
+
+    private static BlacklistEntity row(Long id, String platform, String type, String value) {
+        BlacklistEntity e = new BlacklistEntity();
+        e.setId(id);
+        e.setPlatform(platform);
+        e.setType(type);
+        e.setValue(value);
+        return e;
     }
 }

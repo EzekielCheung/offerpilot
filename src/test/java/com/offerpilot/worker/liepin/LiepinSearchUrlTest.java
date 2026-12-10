@@ -12,60 +12,60 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 猎聘搜索 URL 的筛选项拼接。
  *
- * <p>线上配置里混进了别的平台的取值（智联的「今日活跃」「100-299人」），
- * 原来的实现只打一条 info 就静默跳过，用户以为筛了其实没筛。这些用例盯住两件事：
- * 无效值不能把 URL 拼坏，也不能让整项条件无声失效。
+ * <p>2026-12-09 起猎聘改成「五维组合」：组合展开后每个维度只剩单值，
+ * {@code getSearchUrl} 的签名也随之变成四个入参（cityCode / experience / degree / activity）。
+ * 站点只认单值，多值会被整段丢弃，所以这里盯三件事：
+ * <ul>
+ *   <li>单值要映射成正确的编码；</li>
+ *   <li>取值不在编码表里（例如别的平台的「100-299人」）时不能把 URL 拼坏，也不能让整项条件无声失效；</li>
+ *   <li>{@code scene=condition} 必须带——缺了站点会把前面的筛选参数当成初始态清空。</li>
+ * </ul>
+ *
+ * <p>公司规模已改为本地判定（不再进 URL），所以不再断言 {@code compScale}。</p>
  */
 class LiepinSearchUrlTest {
 
-    private static String buildUrl(LiepinConfig config) throws Exception {
+    private static String buildUrl(String cityCode, String experience, String degree, String activity)
+            throws Exception {
         Liepin liepin = new Liepin();
-        liepin.setConfig(config);
-        Method m = Liepin.class.getDeclaredMethod("getSearchUrl");
+        Method m = Liepin.class.getDeclaredMethod("getSearchUrl",
+                String.class, String.class, String.class, String.class);
         m.setAccessible(true);
-        return (String) m.invoke(liepin);
+        return (String) m.invoke(liepin, cityCode, experience, degree, activity);
     }
 
     @Test
-    @DisplayName("今日活跃按「一天以内」下发，未知档位被跳过、不污染其它条件")
-    void todayActiveMapsToOneDay() throws Exception {
-        LiepinConfig c = new LiepinConfig();
-        c.setCityCode(java.util.List.of("410"));
-        c.setSalary("10$20");
-        c.setExperience("1-3年");
-        c.setDegree("本科,大专");
-        c.setCompanySize("100-299人,1-49人,100-499人");
-        c.setActivity("今日活跃,一天以内");
+    @DisplayName("三个维度都按编码表下发单值，并带上 scene=condition")
+    void singleValueCodesAreEmitted() throws Exception {
+        String url = buildUrl("410", "1-3年", "本科", "今日活跃");
 
-        String url = buildUrl(c);
-
-        assertTrue(url.contains("pubTime=1"), "今日活跃应映射成 pubTime=1: " + url);
+        assertTrue(url.contains("city=410&dq=410"), url);
+        // '$' 会被转义成 %24，站点按 workYearCode=1$3 识别
         assertTrue(url.contains("workYearCode=1%243"), url);
-        assertTrue(url.contains("eduLevel=040%2C050"), url);
-        // 100-299人 猎聘没有这个档位，被跳过；剩下两项照常下发
-        assertTrue(url.contains("compScale=010%2C030"), url);
+        assertTrue(url.contains("eduLevel=040"), url);
+        // 「今日活跃」是智联的说法，猎聘等同一天以内
+        assertTrue(url.contains("pubTime=1"), url);
+        assertTrue(url.contains("scene=condition"), "缺 scene 站点会清空筛选参数：" + url);
         assertTrue(url.endsWith("currentPage=0"), url);
     }
 
     @Test
-    @DisplayName("某一项全部取值无效时不下发该参数，其它条件不受影响")
-    void allInvalidValuesDropTheParam() throws Exception {
-        LiepinConfig c = new LiepinConfig();
-        c.setCityCode(java.util.List.of("410"));
-        c.setCompanySize("100-299人,300-499人");
-        c.setActivity("今天聊过");
+    @DisplayName("取值不在编码表时跳过该项，不能拼坏 URL，也不能连累其它条件")
+    void unknownValueIsSkippedWithoutBreakingOthers() throws Exception {
+        // 「明天」不是猎聘的活跃档位，应与「今日活跃」区分开
+        String url = buildUrl("410", "1-3年", "本科", "明天");
 
-        String url = buildUrl(c);
-
-        assertFalse(url.contains("compScale="), "全部无效时不应下发 compScale: " + url);
-        assertFalse(url.contains("pubTime="), url);
-        assertTrue(url.contains("city=410&dq=410"), url);
+        assertFalse(url.contains("pubTime="), "未知活跃档位不应下发 pubTime: " + url);
+        assertTrue(url.contains("workYearCode=1%243"), "其它维度不该被连累: " + url);
+        assertTrue(url.contains("eduLevel=040"), url);
+        assertTrue(url.contains("scene=condition"), url);
+        assertFalse(url.contains("null"), "未识别值不能拼进 URL: " + url);
     }
 
     @Test
-    @DisplayName("空配置也能拼出合法 URL")
+    @DisplayName("全部为空也要拼出合法 URL（只剩 scene 与页码）")
     void emptyConfigStillValid() throws Exception {
-        String url = buildUrl(new LiepinConfig());
-        assertEquals("https://www.liepin.com/zhaopin/?currentPage=0", url);
+        String url = buildUrl(null, null, null, null);
+        assertEquals("https://www.liepin.com/zhaopin/?scene=condition&currentPage=0", url);
     }
 }

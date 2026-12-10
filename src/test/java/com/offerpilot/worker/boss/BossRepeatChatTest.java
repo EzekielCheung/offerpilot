@@ -13,11 +13,23 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class BossRepeatChatTest {
+    /**
+     * @param expected 本次是否算"成功建立沟通"（返回值）
+     * @param sendsMessage 是否真的填入并发送文案
+     *
+     * <p>最后一行是 2026-12-06 的新策略：允许重复沟通但没配跟进文案时，
+     * 仍然建立沟通、只是不发消息，不再像以前那样把岗位整条跳过。</p>
+     */
     @ParameterizedTest
-    @CsvSource({"立即沟通,false,true,false", "立即沟通,true,true,false", "继续沟通,false,false,false", "继续沟通,true,true,false", "立即沟通,,true,false", "继续沟通,,false,false", "已关闭,true,false,false", "继续沟通,true,false,true"})
-    void sendsOnlyWhenButtonAndSwitchAllow(String text, Boolean enabled, boolean expected, boolean emptyMessages) throws Exception {
+    @CsvSource({"立即沟通,false,true,false,true", "立即沟通,true,true,false,true", "继续沟通,false,false,false,false",
+            "继续沟通,true,true,false,true", "立即沟通,,true,false,true", "继续沟通,,false,false,false",
+            "已关闭,true,false,false,false", "继续沟通,true,true,true,false"})
+    void sendsOnlyWhenButtonAndSwitchAllow(String text, Boolean enabled, boolean expected,
+                                           boolean emptyMessages, boolean sendsMessage) throws Exception {
         BossService service = mock(BossService.class);
-        Boss boss = new Boss(service, null);
+        // Boss 现在有三个构造参数：bossService / cursorService / playwrightManager，
+        // 本用例只走沟通分支，后两个用不到。
+        Boss boss = new Boss(service, null, null);
         BossConfig config = new BossConfig();
         config.setAllowRepeatChat(enabled);
         config.setSayHi("您好，希望进一步沟通。");
@@ -57,14 +69,21 @@ class BossRepeatChatTest {
              var navigators = mockConstruction(BossChatNavigator.class, (navigator, construction) -> {
                  when(navigator.open(any(), anyBoolean(), anyBoolean(), any(), anyLong())).thenAnswer(invocation -> {
                      button.click();
-                     return new BossChatNavigator.Chat(detail, input, "继续沟通".equals(text));
+                     // 2026-12-06 起 open() 返回 OpenResult（聊天页 + 结果语义 + 证据），
+                     // 不再是裸的 Chat。这里模拟"点击成功且进入聊天页"。
+                     return new BossChatNavigator.OpenResult(
+                             new BossChatNavigator.Chat(detail, input, "继续沟通".equals(text)),
+                             BossChatNavigator.Outcome.SENT,
+                             "测试桩：已进入聊天页");
                  });
              })) {
             assertEquals(expected, submission.invoke(boss, "Java", job));
         }
+        // 沟通入口只要真正点了就算建立沟通（即使不发文案，见最后一行用例）
         verify(button, times(expected ? 1 : 0)).click();
-        verify(input, times(expected ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
-        verify(send, times(expected ? 1 : 0)).click();
+        verify(input, times(sendsMessage ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
+        // 发送按钮现在显式带超时（ClickOptions），防止默认 30 秒空等
+        verify(send, times(sendsMessage ? 1 : 0)).click(any(Locator.ClickOptions.class));
         verify(detail).close();
     }
 
