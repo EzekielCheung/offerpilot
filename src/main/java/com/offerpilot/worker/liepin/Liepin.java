@@ -1080,6 +1080,63 @@ public class Liepin {
         }
     }
 
+    /** 猎聘改版后的右侧详情面板（卡片本身不再包含操作按钮） */
+    private static final String DETAIL_CARD = ".search-job-detail-card";
+
+    /**
+     * 详情面板里的「聊一聊」按钮。
+     * <p>优先用埋点 id（最稳定），再退化到文本匹配，避免整类 class 名带随机串时失效。</p>
+     */
+    private static final String CHAT_BTN_IN_DETAIL =
+            "[data-tlg-elem-id='c_pc_search_job_detail_card_chat_btn'], button:has-text('聊一聊')";
+
+    /**
+     * 点开卡片，在右侧详情面板里找「聊一聊」按钮。
+     *
+     * <p><b>2026-12-10 实测根因：</b>猎聘把搜索结果改成「左侧卡片列表 + 右侧详情面板」。
+     * 运行时 DOM 日志显示卡片 {@code job-card-pc-container search-job-card} 内部
+     * <b>只有</b>标题/薪资/标签/公司名，8 个按钮选择器全部命中 0 个（连裸 {@code button} 都是 0）；
+     * 「聊一聊」按钮实际渲染在 {@code .search-job-detail-card} 详情面板中，
+     * 必须先点开卡片才会出现。旧实现只在卡片内部找按钮，所以整轮扫描几百个岗位、
+     * 发起 0 个聊天。</p>
+     *
+     * <p>这里用 {@code waitFor} 等按钮可见（Playwright 自身的事件驱动等待），
+     * 不靠固定 sleep——详情面板是异步渲染的，固定等待既慢又不稳。</p>
+     *
+     * @param card    岗位卡片
+     * @param jobName 岗位标题，用于确认详情面板已切到这张卡片
+     * @return 详情面板里的「聊一聊」按钮；找不到返回 null
+     */
+    private Locator openDetailAndFindChatButton(Locator card, String jobName) {
+        try {
+            Locator nameEl = card.locator(".search-job-card-name-text");
+            Locator clickTarget = nameEl.count() > 0 ? nameEl.first() : card;
+            clickTarget.click(new Locator.ClickOptions().setTimeout(8000));
+
+            Locator panel = page.locator(DETAIL_CARD).first();
+            panel.waitFor(new Locator.WaitForOptions()
+                    .setState(WaitForSelectorState.VISIBLE).setTimeout(8000));
+
+            // 详情面板是复用的：确认它已经切到当前这张卡片，避免点到上一个岗位的按钮
+            if (jobName != null && !jobName.isBlank()) {
+                String panelText = String.valueOf(panel.innerText());
+                String probe = jobName.length() > 12 ? jobName.substring(0, 12) : jobName;
+                if (!panelText.contains(probe)) {
+                    log.debug("[猎聘] 详情面板尚未切到当前岗位（面板文本不含【{}】），跳过本卡片", probe);
+                    return null;
+                }
+            }
+
+            Locator btn = panel.locator(CHAT_BTN_IN_DETAIL);
+            btn.first().waitFor(new Locator.WaitForOptions()
+                    .setState(WaitForSelectorState.VISIBLE).setTimeout(8000));
+            return btn.first();
+        } catch (Exception e) {
+            log.debug("[猎聘] 点开卡片后详情面板里未找到「聊一聊」按钮：{}", e.getMessage());
+            return null;
+        }
+    }
+
     private void submit(com.offerpilot.worker.utils.SearchCombos.Combo combo) {
         String keyword = combo == null ? "" : combo.keyword;
         String cityCode = combo == null ? "" : combo.city;
@@ -1826,54 +1883,67 @@ public class Liepin {
             Locator button = null;
             String buttonText = "";
             try {
-                // 在当前岗位卡片中查找按钮，尝试多种选择器
-                
-                String[] buttonSelectors = {
-                    "button.ant-btn.ant-btn-primary.ant-btn-round",
-                    "button.ant-btn.ant-btn-round.ant-btn-primary", 
-                    "button[class*='ant-btn'][class*='primary']",
-                    "button[class*='ant-btn'][class*='round']",
-                    "button[class*='chat'], button[class*='talk']",
-                    ".chat-btn, .talk-btn, .contact-btn",
-                    "button:has-text('聊一聊')",
-                    "button" // 最后尝试所有按钮
-                };
-                
-                for (String selector : buttonSelectors) {
-                    try {
-                        Locator tempButtons = currentJobCard.locator(selector);
-                        int buttonCount = tempButtons.count();
-                        log.debug("选择器 '{}' 找到 {} 个按钮", selector, buttonCount);
-                        
-                        for (int j = 0; j < buttonCount; j++) {
-                            Locator tempButton = tempButtons.nth(j);
-                            try {
-                                if (tempButton.isVisible()) {
-                                    String text = tempButton.textContent();
-                                    log.debug("按钮文本: '{}'", text);
-                                    if (text != null && !text.trim().isEmpty()) {
-                                        button = tempButton;
-                                        buttonText = text.trim();
-                                        // 只关注"聊一聊"按钮
-                                        if (text.contains("聊一聊")) {
-                                            log.debug("找到目标按钮: '{}'", text);
-                                            break;
+                // 2026-12-10 实测：猎聘改成「左卡片 + 右详情面板」，按钮不在卡片里。
+                // 先点开卡片、到详情面板里找；找到就直接用，省掉卡片内的无效遍历。
+                Locator detailButton = openDetailAndFindChatButton(currentJobCard, jobName);
+                if (detailButton != null) {
+                    button = detailButton;
+                    buttonText = String.valueOf(detailButton.textContent()).trim();
+                }
+            } catch (Exception e) {
+                log.error("详情面板查找按钮失败: {}", e.getMessage());
+            }
+
+            // 详情面板没找到时，再退回卡片内查找（兼容页面回落到旧版布局的情况）
+            try {
+                if (button == null) {
+                    // 在当前岗位卡片中查找按钮，尝试多种选择器
+                    String[] buttonSelectors = {
+                        "button.ant-btn.ant-btn-primary.ant-btn-round",
+                        "button.ant-btn.ant-btn-round.ant-btn-primary",
+                        "button[class*='ant-btn'][class*='primary']",
+                        "button[class*='ant-btn'][class*='round']",
+                        "button[class*='chat'], button[class*='talk']",
+                        ".chat-btn, .talk-btn, .contact-btn",
+                        "button:has-text('聊一聊')",
+                        "button" // 最后尝试所有按钮
+                    };
+
+                    for (String selector : buttonSelectors) {
+                        try {
+                            Locator tempButtons = currentJobCard.locator(selector);
+                            int buttonCount = tempButtons.count();
+                            log.debug("选择器 '{}' 找到 {} 个按钮", selector, buttonCount);
+
+                            for (int j = 0; j < buttonCount; j++) {
+                                Locator tempButton = tempButtons.nth(j);
+                                try {
+                                    if (tempButton.isVisible()) {
+                                        String text = tempButton.textContent();
+                                        log.debug("按钮文本: '{}'", text);
+                                        if (text != null && !text.trim().isEmpty()) {
+                                            button = tempButton;
+                                            buttonText = text.trim();
+                                            // 只关注"聊一聊"按钮
+                                            if (text.contains("聊一聊")) {
+                                                log.debug("找到目标按钮: '{}'", text);
+                                                break;
+                                            }
                                         }
                                     }
+                                } catch (Exception ignore) {
+                                    log.debug("获取按钮文本失败: {}", ignore.getMessage());
                                 }
-                            } catch (Exception ignore) {
-                                log.debug("获取按钮文本失败: {}", ignore.getMessage());
                             }
+
+                            if (button != null && buttonText.contains("聊一聊")) {
+                                break;
+                            }
+                        } catch (Exception e) {
+                            log.debug("选择器 '{}' 查找失败: {}", selector, e.getMessage());
                         }
-                        
-                        if (button != null && buttonText.contains("聊一聊")) {
-                            break;
-                        }
-                    } catch (Exception e) {
-                        log.debug("选择器 '{}' 查找失败: {}", selector, e.getMessage());
                     }
                 }
-                
             } catch (Exception e) {
                 log.error("查找按钮失败: {}", e.getMessage());
                 // 不再保存页面源码
