@@ -62,7 +62,25 @@ public class BlacklistService {
     public static final String GLOBAL_PLATFORM = "all";
 
     /**
-     * 查询范围：全局池 + 本平台。
+     * 「本地判定」页那个统一面板用的视图标识。
+     *
+     * <p>它不是数据库里真实存在的 platform 值，而是"把三个平台看成一份"的意思。
+     * 2026-12-10 修正：此前把它当成"只查全局池"处理，而全局池里一条都没有
+     * （存量数据全按平台分开存），于是统一面板一直显示 0 条——和"黑名单丢了"没区别。</p>
+     */
+    public static final String UNIFIED_VIEW = GLOBAL_PLATFORM;
+
+    /** 统一视图的查询范围：四类平台全覆盖 */
+    private static final List<String> UNIFIED_SCOPE =
+            List.of(GLOBAL_PLATFORM, PLATFORM_BOSS, PLATFORM_LIEPIN, PLATFORM_ZHILIAN);
+
+    /** 是否是"看全部"的统一视图（空值也按统一视图处理，供前端无参调用） */
+    public static boolean isUnifiedView(String platform) {
+        return platform == null || platform.isBlank() || GLOBAL_PLATFORM.equals(platform);
+    }
+
+    /**
+     * 查询范围：全局池 + 本平台；统一视图则覆盖全部平台。
      *
      * <p>2026-12-09 修正：此前的实现是「只查 platform='all'」，但库里 12-09 之前的数据
      * 全部是按平台分开存的（boss/liepin/zhilian 各一份），{@code all} 一行都没有，
@@ -78,12 +96,12 @@ public class BlacklistService {
      *       同名技术岗整片拦掉，这里天然隔离。</li>
      * </ul>
      *
-     * @param platform 平台标识；为空或已等于 {@link #GLOBAL_PLATFORM} 时只查全局池
+     * @param platform 平台标识；统一视图（空值 / all）返回全部平台
      * @return 去重后的平台范围，全局池恒在首位
      */
     public static List<String> scopeOf(String platform) {
-        if (platform == null || platform.isBlank() || GLOBAL_PLATFORM.equals(platform)) {
-            return List.of(GLOBAL_PLATFORM);
+        if (isUnifiedView(platform)) {
+            return UNIFIED_SCOPE;
         }
         return List.of(GLOBAL_PLATFORM, platform);
     }
@@ -91,7 +109,9 @@ public class BlacklistService {
     /**
      * 按平台 + 类型取出实体列表（前端展示需要 id 才能单条删除）。
      *
-     * <p>查询范围是「全局池 + 本平台」，见 {@link #scopeOf(String)}。</p>
+     * <p>查询范围是「全局池 + 本平台」，见 {@link #scopeOf(String)}。
+     * 统一视图下同一个词在各平台各存了一份（存量数据就是这样），
+     * 这里按「类型 + 值（忽略大小写）」去重，否则面板上会出现三五条一模一样的「外包」。</p>
      */
     public List<BlacklistEntity> list(String platform, String type) {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
@@ -100,7 +120,27 @@ public class BlacklistService {
             wrapper.eq(BlacklistEntity::getType, type);
         }
         wrapper.orderByAsc(BlacklistEntity::getId);
-        return blacklistMapper.selectList(wrapper);
+        List<BlacklistEntity> rows = blacklistMapper.selectList(wrapper);
+        return isUnifiedView(platform) ? dedupe(rows) : rows;
+    }
+
+    /**
+     * 统一视图去重：同一个词在 boss/liepin/zhilian 各存一份时只留 id 最小的那条。
+     *
+     * <p>留最小 id 是为了让前端那一行仍然指向一条真实记录，删除时有据可依
+     * （{@link #removeById} 会按值把这几个平台上的同一条一起清掉）。</p>
+     */
+    private static List<BlacklistEntity> dedupe(List<BlacklistEntity> rows) {
+        java.util.Map<String, BlacklistEntity> unique = new java.util.LinkedHashMap<>();
+        for (BlacklistEntity row : rows) {
+            if (row == null) {
+                continue;
+            }
+            String key = row.getType() + "\u0000"
+                    + (row.getValue() == null ? "" : row.getValue().trim().toLowerCase(java.util.Locale.ROOT));
+            unique.putIfAbsent(key, row);
+        }
+        return new java.util.ArrayList<>(unique.values());
     }
 
     /** 按平台取出全部黑名单（不分类型） */
@@ -159,15 +199,44 @@ public class BlacklistService {
         return blacklistMapper.selectCount(wrapper) > 0;
     }
 
-    /** 按 id 删除（全局池与本平台的记录都允许删，但不会碰到别的平台） */
+    /**
+     * 按 id 删除。
+     *
+     * <p>平台页（boss/liepin/zhilian）只删 id 那一条；统一面板传入的是 {@code all}，
+     * 此时必须按「类型 + 值」把各平台上的同一条一起删掉——否则删掉 boss 那份，
+     * 猎聘/智联那份还在，刷新后同一个词又出现在列表里，看起来像删除没生效。</p>
+     */
     public boolean removeById(String platform, Long id) {
         if (id == null) {
             return false;
         }
-        LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.in(BlacklistEntity::getPlatform, scopeOf(platform))
+        List<String> scope = scopeOf(platform);
+        if (!isUnifiedView(platform)) {
+            LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
+            wrapper.in(BlacklistEntity::getPlatform, scope)
+                    .eq(BlacklistEntity::getId, id);
+            return blacklistMapper.delete(wrapper) > 0;
+        }
+
+        LambdaQueryWrapper<BlacklistEntity> find = new LambdaQueryWrapper<>();
+        find.in(BlacklistEntity::getPlatform, scope)
                 .eq(BlacklistEntity::getId, id);
-        return blacklistMapper.delete(wrapper) > 0;
+        List<BlacklistEntity> hit = blacklistMapper.selectList(find);
+        if (hit.isEmpty()) {
+            return false;
+        }
+        BlacklistEntity row = hit.get(0);
+        String type = row.getType();
+        String value = row.getValue() == null ? "" : row.getValue().trim();
+
+        LambdaQueryWrapper<BlacklistEntity> delete = new LambdaQueryWrapper<>();
+        delete.in(BlacklistEntity::getPlatform, scope);
+        if (type != null) {
+            delete.eq(BlacklistEntity::getType, type);
+        }
+        // 忽略大小写：存量里同时存在 JAVA / java 两条，按值精确删只会删掉其中一条
+        delete.apply("lower(trim(value)) = {0}", value.toLowerCase(java.util.Locale.ROOT));
+        return blacklistMapper.delete(delete) > 0;
     }
 
     /** 按值删除（同上：可删全局池与本平台的记录） */
