@@ -12,7 +12,7 @@
       "salary": "[20-50K]",
       "scale": "[20-99人,100-499人,500-999人,1000-9999人,10000人以上]",
       "stage": "[不限,不限]",
-      "say_hi": "您好,我有8年工作经验,还有AIGC大模型、Java,Python,Golang和运维的相关经验,希望应聘这个岗位,期待可以与您进一步沟通,谢谢！",
+      "say_hi": "",
       "expected_salary_min": 15,
       "expected_salary_max": 25,
       "send_img_resume": 1,
