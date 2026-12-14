@@ -255,7 +255,7 @@ export default function FilterPage() {
             />
 
             <div className="space-y-2">
-              <Label>期望薪资（k/月）</Label>
+              <Label>投递薪资（k/月）</Label>
               <div className="flex items-center gap-3">
                 <Input
                   type="number"
@@ -286,7 +286,8 @@ export default function FilterPage() {
                 />
               </div>
               <p className="text-xs text-muted-foreground">
-                按区间交集判定：岗位薪资与期望区间有重叠即放行，面议/日薪不拦
+                这是唯一的投递薪资判定；三个平台页面里的薪资只负责搜索筛选，不决定是否投递。
+                按区间交集判定：岗位薪资与期望区间有重叠即放行，面议/日薪不拦。
               </p>
             </div>
           </CardContent>

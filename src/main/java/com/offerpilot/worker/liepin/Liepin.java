@@ -460,7 +460,7 @@ public class Liepin {
         //    这才像真人找工作：先定城市，再在这个城市里换关键词试。
         // ② 加了单轮上限（MAX_COMBOS_PER_ROUND）之后需要一个稳定的全局下标来做轮转，
         //    双层循环没法表达"上一轮停在第几个组合"。
-        // 2026-12-09：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 活跃度。
+        // 2026-12-14：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 活跃度 × 薪资。
         //
         // 职责拆分（用户定稿）：
         //   * 平台店铺配置（liepin_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
@@ -471,17 +471,19 @@ public class Liepin {
                         keywords, cityCodes,
                         com.offerpilot.application.service.LocalFilterService.split(config.getExperience()),
                         com.offerpilot.application.service.LocalFilterService.split(config.getDegree()),
-                        com.offerpilot.application.service.LocalFilterService.split(config.getActivity()));
+                        com.offerpilot.application.service.LocalFilterService.split(config.getActivity()),
+                        com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(config.getSalary()));
         int totalCombos = combos.size();
         if (totalCombos == 0) {
             log.warn("未配置关键词，执行结束");
             return 0;
         }
-        log.info("[猎聘] 搜索组合展开：关键词{} × 城市{} × 经验{} × 学历{} × 活跃{} = {} 个组合（维度取自平台筛选配置）",
+        log.info("[猎聘] 搜索组合展开：关键词{} × 城市{} × 经验{} × 学历{} × 活跃{} × 薪资{} = {} 个组合（维度取自平台筛选配置）",
                 keywords.size(), cityCodes.size(),
                 Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getExperience()).size()),
                 Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getDegree()).size()),
                 Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getActivity()).size()),
+                Math.max(1, com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(config.getSalary()).size()),
                 totalCombos);
 
         // 从上次停下的位置开始，绕一圈最多取 MAX_COMBOS_PER_ROUND 个组合。
@@ -1143,11 +1145,12 @@ public class Liepin {
         // 清洗关键词：去掉前后引号与多余空白
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         // 导航 + 同线程抓取本次搜索结果（避免回调线程死锁，也避免异步读 body 的竞态）
-        // 2026-12-09：组合里的年限/学历/活跃度单值一并带到站点，让站点侧也按这一档检索
+        // 2026-12-14：组合里的年限/学历/活跃度/薪资单值一并带到站点，让站点侧也按这一档检索
         String targetUrl = getSearchUrl(cityCode,
                 combo == null ? null : combo.experience,
                 combo == null ? null : combo.degree,
-                combo == null ? null : combo.activity) + "&key=" + cleanKeyword;
+                combo == null ? null : combo.activity,
+                combo == null ? null : combo.salary) + "&key=" + cleanKeyword;
         lastApiEntities = new ArrayList<>();
         parseSearchResponse(navigateAndCapture(targetUrl));
 
@@ -1298,27 +1301,27 @@ public class Liepin {
 
 
     /**
-     * 构造搜索 URL：<b>只带城市与关键词，不带任何筛选参数</b>（2026-12-09 起）。
+     * 构造搜索 URL：城市 + 关键词 + 单值筛选条件（2026-12-14）。
      *
-     * <p>为什么彻底去掉站点筛选：
-     * <ol>
-     *   <li>实测多值参数会被站点整段丢弃（{@code workYearCode=1$3,0$1,3$5} → 空）；</li>
-     *   <li>带 {@code scene=condition} 后单值能保留，但站点是<b>精确档位匹配</b>，
-     *       选「1-3年」就把「经验不限」和「3-5年」的对口岗位一并排除；
-     *       选「1-49人」就丢掉其余规模档。这正是"配了筛选反而一个都不投"的根因。</li>
-     * </ol>
-     * 现在站点只负责"按关键词 + 城市找到岗位"，学历/经验/规模/薪资/活跃度
-     * 全部由 {@link #multiFilterSkipReason} 读取统一本地判定配置逐条判定。</p>
+     * <p>站点筛选只下发<b>单值</b>（组合展开后每个维度只有一个值），负责把结果集收窄：
+     * 薪资 {@code salaryCode}、年限 {@code workYearCode}、学历 {@code eduLevel}、
+     * 活跃度 {@code pubTime}。多值参数会被站点整段丢弃，所以不拼多值。</p>
      *
-     * <p>代价：搜索页筛选栏会显示为空，这是预期行为。</p>
+     * <p>站点筛选不保证语义精确（档位可能把「下限在区间内、上限更高」的岗位切掉），
+     * 因此是否投递仍由 {@link #multiFilterSkipReason} 读取统一本地判定配置逐条兜底：
+     * 平台页的薪资负责前置检索，本地判定的薪资负责最后是否投递。</p>
      */
-    private String getSearchUrl(String cityCode, String experience, String degree, String activity) {
+    private String getSearchUrl(String cityCode, String experience, String degree,
+                                String activity, String salary) {
         String baseUrl = "https://www.liepin.com/zhaopin/?";
         StringBuilder sb = new StringBuilder(baseUrl);
         if (cityCode != null && !cityCode.isEmpty()) {
             sb.append("city=").append(cityCode).append("&");
             sb.append("dq=").append(cityCode).append("&");
         }
+        // 薪资前置检索（2026-12-14）：当前组合的单个薪资档位，只负责收窄站点结果集，
+        // 是否投递仍由本地判定的期望薪资（k/月）做最终交集判定。
+        appendSalary(sb, salary);
         // 组合里的单值条件带到站点：站点只认单值，多值会被整段丢弃（2026-12-09 实测）
         appendSingleCode(sb, "workYearCode", WORK_YEAR_CODES, experience, "工作年限");
         appendSingleCode(sb, "eduLevel", EDU_LEVEL_CODES, degree, "学历");
@@ -1327,6 +1330,50 @@ public class Liepin {
         sb.append("scene=condition&");
         sb.append("currentPage=0");
         return sb.toString();
+    }
+
+    /**
+     * 薪资前置检索（2026-12-14）。
+     * <p>猎聘搜索页的薪资参数是 {@code salaryCode}，取值与页面下拉一致：
+     * 固定档位 {@code 1..7}（10万以下 / 10-15万 / 16-20万 / 21-30万 / 31-50万 /
+     * 51-100万 / 100万以上），自定义档位是 {@code 下限$上限}（单位万/年），如 {@code 10$25}。</p>
+     * <p>配置里允许写固定档位码、{@code 10$25} 以及 {@code 10-25} / {@code 10,25}；
+     * 空、「不限」或无法解析时不带该参数，交给本地判定。</p>
+     * <p><b>只负责搜索收窄，不决定投递</b>：站点档位可能把「下限在区间内、上限更高」
+     * 的岗位切掉，最终能不能投仍由 {@link #multiFilterSkipReason} 的薪资交集判定。</p>
+     */
+    private void appendSalary(StringBuilder sb, String raw) {
+        if (raw == null) {
+            return;
+        }
+        String v = raw.trim().replace("，", ",");
+        if (v.isEmpty() || "不限".equals(v)) {
+            return;
+        }
+        // 平台固定档位：1..7 直接作为 salaryCode
+        if (v.matches("[1-7]")) {
+            sb.append("salaryCode=").append(v).append("&");
+            return;
+        }
+        // 平台自定义档位：下限$上限（万/年）
+        if (v.contains("$")) {
+            String[] pair = v.split("\\$");
+            if (pair.length == 2
+                    && pair[0].matches("\\d+(?:\\.\\d+)?")
+                    && pair[1].matches("\\d+(?:\\.\\d+)?")) {
+                sb.append("salaryCode=").append(pair[0]).append("$").append(pair[1]).append("&");
+            }
+            return;
+        }
+        // 兼容 10-25 / 10,25 这类写法，统一成平台的自定义格式 10$25
+        String[] parts = v.split("[,~\\-]");
+        if (parts.length >= 2) {
+            String lo = parts[0].replaceAll("[^0-9.]", "");
+            String hi = parts[1].replaceAll("[^0-9.]", "");
+            if (!lo.isEmpty() && !hi.isEmpty()) {
+                sb.append("salaryCode=").append(lo).append("$").append(hi).append("&");
+            }
+        }
     }
 
     /** 单值编码下发（组合展开后每个维度只有一个值，不会再出现逗号多值） */

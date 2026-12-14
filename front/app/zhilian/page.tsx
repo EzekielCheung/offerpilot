@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { MultiSelect } from '@/components/ui/multi-select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
@@ -65,6 +66,54 @@ function ChipGroup({ label, options, value, onChange, hint }: {
       {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   )
+}
+
+/** 与智联搜索页「薪资」下拉一致的档位（sl 参数，单位元/月） */
+const ZHILIAN_SALARY_OPTIONS = [
+  { name: '4K以下', code: '0000,4000' },
+  { name: '4K-6K', code: '4001,6000' },
+  { name: '6K-8K', code: '6001,8000' },
+  { name: '8K-10K', code: '8001,10000' },
+  { name: '10K-15K', code: '10001,15000' },
+  { name: '15K-25K', code: '15001,25000' },
+  { name: '25K-35K', code: '25001,35000' },
+  { name: '35K-50K', code: '35001,50000' },
+  { name: '50K以上', code: '50001,9999999' },
+]
+
+/** 薪资多选串：用 ; 分隔，避免档位代码内部的逗号被误拆 */
+function splitSalaryValues(v?: string): string[] {
+  return (v || '').split(';').map((x) => x.trim()).filter(Boolean)
+}
+
+/**
+ * 把历史自定义值（如 10000,25000）折算成智联平台档位。
+ * 只保留平台真实存在的档位，保证页面选项与站点严格对应。
+ */
+function normalizeZhilianSalary(v?: string): string {
+  const values = splitSalaryValues(v)
+  const known = new Set(ZHILIAN_SALARY_OPTIONS.map((o) => o.code))
+  const out: string[] = []
+  for (const item of values) {
+    if (known.has(item)) {
+      out.push(item)
+      continue
+    }
+    const nums = item
+      .split(/[,~\-]/)
+      .map((x) => Number(x.replace(/[^0-9]/g, '')))
+      .filter((n) => !Number.isNaN(n))
+    if (nums.length < 2) continue
+    const lo = Math.min(nums[0], nums[1])
+    const hi = Math.max(nums[0], nums[1])
+    for (const o of ZHILIAN_SALARY_OPTIONS) {
+      const [a, b] = o.code.split(',').map(Number)
+      if (a < hi && b > lo) {
+        out.push(o.code)
+      }
+    }
+  }
+  return Array.from(new Set(out)).join(';')
 }
 
 interface Option { name: string; code: string }
@@ -203,6 +252,8 @@ export default function ZhilianPage() {
       if (data.config) {
         const normalized = { ...data.config }
         normalized.keywords = parseKeywordsFromDb(data.config.keywords)
+        // 历史自定义薪资值折算成平台档位，保证页面选项与站点严格对应
+        normalized.salary = normalizeZhilianSalary(data.config.salary)
         setConfig(normalized)
       }
       if (data.options) setOptions(data.options)
@@ -364,7 +415,11 @@ export default function ZhilianPage() {
 
   const handleSaveConfig = async () => {
     try {
-      const payload = { ...config, keywords: serializeKeywordsForDb(config.keywords) }
+      const payload = {
+        ...config,
+        salary: normalizeZhilianSalary(config.salary),
+        keywords: serializeKeywordsForDb(config.keywords),
+      }
       const response = await fetch(`${API_BASE}/api/zhilian/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -384,6 +439,9 @@ export default function ZhilianPage() {
       setShowSaveDialog(true)
     }
   }
+
+  const selectedSalaries = splitSalaryValues(normalizeZhilianSalary(config.salary))
+  const salaryOptions = ZHILIAN_SALARY_OPTIONS
 
   return (
     <div className="space-y-8">
@@ -509,17 +567,22 @@ export default function ZhilianPage() {
                 <BiMoney className="text-primary" />
                 薪资与经验
               </CardTitle>
-              <CardDescription>设置期望薪资范围与工作年限</CardDescription>
+              <CardDescription>选择平台薪资档位与工作年限</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>薪资范围（最低和最高工资，用逗号分割）</Label>
-                  <Input
-                    placeholder="如：12000, 20000 或 不限"
-                    value={config.salary || ''}
-                    onChange={(e) => setConfig((c) => ({ ...c, salary: e.target.value }))}
+                  <Label>薪资档位（可多选）</Label>
+                  <MultiSelect
+                    options={salaryOptions}
+                    selected={selectedSalaries}
+                    onChange={(v) => setConfig((c) => ({ ...c, salary: v.join(';') }))}
+                    placeholder="选择薪资档位"
                   />
+                  <p className="text-xs text-muted-foreground">
+                    与智联搜索页「薪资」档位严格对应（月薪，单位元），可多选；每个档位会单独展开搜索组合，
+                    不选 = 不按薪资筛。这里只决定搜索筛选条件，不决定是否投递；投递只看「本地判定」的期望薪资（k/月）。
+                  </p>
                 </div>
                 <div className="md:col-span-2 space-y-2">
                   <ChipGroup

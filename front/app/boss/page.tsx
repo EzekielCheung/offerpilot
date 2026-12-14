@@ -1,13 +1,13 @@
 'use client'
 
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { createPortal } from 'react-dom'
 import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiPause, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { MultiSelect } from '@/components/ui/multi-select'
 import { Select } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
@@ -834,19 +834,22 @@ export default function BossPage() {
               <BiMoney className="text-primary" />
               薪资与经验要求
             </CardTitle>
-            <CardDescription>设置薪资待遇和工作经验要求</CardDescription>
+            <CardDescription>设置平台薪资档位与工作经验筛选</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
-                <Label>薪资待遇</Label>
+                <Label>薪资档位（可多选）</Label>
                 <MultiSelect
                   options={options.salary}
                   selected={selectedSalary}
                   onChange={setSelectedSalary}
-                  placeholder="选择薪资待遇"
+                  placeholder="选择薪资档位"
                 />
-                <p className="text-xs text-muted-foreground">选项来源：字典表 type=salary（可多选）</p>
+                <p className="text-xs text-muted-foreground">
+                  严格对应 Boss 搜索页「薪资」档位，可多选；每个档位会单独展开搜索组合。
+                  这里只决定搜索筛选条件，不决定是否投递；投递只看「本地判定」的期望薪资。
+                </p>
               </div>
               <div className="space-y-2">
                 <Label>工作经验</Label>
@@ -1012,176 +1015,5 @@ export default function BossPage() {
   )
 }
 
-// 多选下拉组件（简单版），按代码选择并显示名称
-function MultiSelect({
-  options,
-  selected,
-  onChange,
-  placeholder,
-  onClose,
-}: {
-  options: BossOption[]
-  selected: string[]
-  onChange: (v: string[]) => void
-  placeholder?: string
-  onClose?: () => void
-}) {
-  const [open, setOpen] = useState(false)
-  const [mounted, setMounted] = useState(false)
-  const wrapperRef = useRef<HTMLDivElement>(null)
-  const buttonRef = useRef<HTMLButtonElement>(null)
-  const dropdownRef = useRef<HTMLDivElement>(null)
-  const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0, width: 0 })
+// 多选下拉组件已抽到 @/components/ui/multi-select，三平台共用同一套交互
 
-  // 确保组件已挂载（解决 SSR 问题）
-  useEffect(() => {
-    setMounted(true)
-  }, [])
-
-  // 计算下拉框位置
-  const updatePosition = useCallback(() => {
-    if (buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect()
-      setDropdownPosition({
-        top: rect.bottom + 8,
-        left: rect.left,
-        width: rect.width,
-      })
-    }
-  }, [])
-
-  // 打开时计算位置
-  useEffect(() => {
-    if (open) {
-      updatePosition()
-      // 监听滚动和窗口大小变化，更新位置
-      const handleUpdate = () => updatePosition()
-      window.addEventListener('scroll', handleUpdate, true)
-      window.addEventListener('resize', handleUpdate)
-      return () => {
-        window.removeEventListener('scroll', handleUpdate, true)
-        window.removeEventListener('resize', handleUpdate)
-      }
-    }
-  }, [open, updatePosition])
-
-  // 点击组件外部或焦点移出时关闭下拉
-  useEffect(() => {
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (!open) return
-      const target = e.target as Node
-      // 检查点击是否在按钮或下拉框内
-      const clickedButton = wrapperRef.current?.contains(target)
-      const clickedDropdown = dropdownRef.current?.contains(target)
-
-      console.log('[MultiSelect] 外部点击检测', {
-        clickedButton,
-        clickedDropdown,
-        targetElement: (target as HTMLElement)?.tagName,
-        targetClass: (target as HTMLElement)?.className
-      })
-
-      if (!clickedButton && !clickedDropdown) {
-        console.log('[MultiSelect] 检测到外部点击，关闭下拉框')
-        setOpen(false)
-        onClose?.()
-      } else {
-        console.log('[MultiSelect] 点击在组件内部，保持打开')
-      }
-    }
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        console.log('[MultiSelect] ESC 键关闭')
-        setOpen(false)
-        onClose?.()
-      }
-    }
-
-    if (open) {
-      console.log('[MultiSelect] 下拉框打开，注册监听器')
-      // 使用 setTimeout 确保 DOM 已更新
-      setTimeout(() => {
-        document.addEventListener('mousedown', handleOutsideClick)
-        document.addEventListener('keydown', handleEscape)
-      }, 0)
-    }
-
-    return () => {
-      if (open) {
-        console.log('[MultiSelect] 移除监听器')
-      }
-      document.removeEventListener('mousedown', handleOutsideClick)
-      document.removeEventListener('keydown', handleEscape)
-    }
-  }, [open, onClose])
-
-  const toggle = (code: string) => {
-    console.log('[MultiSelect] toggle 被调用', { code, currentSelected: selected })
-    if (selected.includes(code)) {
-      const newSelected = selected.filter((c) => c !== code)
-      console.log('[MultiSelect] 取消选择，新值:', newSelected)
-      onChange(newSelected)
-    } else {
-      const newSelected = [...selected, code]
-      console.log('[MultiSelect] 添加选择，新值:', newSelected)
-      onChange(newSelected)
-    }
-  }
-
-  const selectedNames = options
-    .filter((o) => selected.includes(o.code))
-    .map((o) => o.name)
-
-  return (
-    <div className="relative" ref={wrapperRef}>
-      <button
-        ref={buttonRef}
-        type="button"
-        onClick={() => { const next = !open; setOpen(next); if (!next) onClose?.() }}
-        className="flex h-10 w-full items-center justify-between rounded-full border border-white/20 bg-white/10 px-4 py-2 text-sm shadow-[inset_0_1px_0_rgba(255,255,255,.25)] transition-all duration-200 hover:bg-white/15 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-cyan-400/40 focus:ring-offset-0"
-      >
-        <span className="truncate text-sm">
-          {selectedNames.length > 0 ? selectedNames.join('，') : (placeholder || '请选择')}
-        </span>
-        <span className={`ml-2 text-xs text-muted-foreground transition-transform duration-200 ${open ? 'rotate-180' : ''}`}>▼</span>
-      </button>
-      {open && mounted && createPortal(
-        <div
-          ref={dropdownRef}
-          className="dropdown-panel p-2"
-          style={{
-            top: `${dropdownPosition.top}px`,
-            left: `${dropdownPosition.left}px`,
-            width: `${dropdownPosition.width}px`,
-          }}
-        >
-          <div className="flex flex-col gap-2">
-            {options.map((opt) => {
-              const checked = selected.includes(opt.code)
-              return (
-                <div
-                  key={opt.id}
-                  className={`group inline-flex items-center justify-between gap-3 rounded-full px-3 py-2 cursor-pointer transition-all border ${checked ? 'border-teal-300/60 bg-gradient-to-r from-teal-500/12 to-cyan-500/12 text-teal-900 dark:text-teal-200 shadow' : 'border-white/20 bg-white/8 text-foreground hover:bg-white/12'}`}
-                  onClick={(e) => {
-                    console.log('[MultiSelect] div 被点击', {
-                      optionCode: opt.code,
-                      optionName: opt.name,
-                      currentChecked: checked
-                    })
-                    toggle(opt.code)
-                  }}
-                >
-                  <span className="flex items-center gap-3">
-                    <span className={`inline-flex h-4 w-4 items-center justify-center rounded-md border border-white/30 bg-white/10 shadow-inner transition-all ${checked ? 'bg-teal-400/60 border-teal-300/80' : ''}`}></span>
-                    <span className="text-sm truncate">{opt.name}</span>
-                  </span>
-                </div>
-              )
-            })}
-          </div>
-        </div>,
-        document.body
-      )}
-    </div>
-  )
-}

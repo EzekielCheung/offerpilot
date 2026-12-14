@@ -483,26 +483,37 @@ public class Boss {
         dailyLimitReached = false;
         localQuotaReached = false;
         navigationCount = 0;
-        // 2026-12-09：搜索维度 = 关键词 × 城市 × 工作年限 × 学历。
+        // 2026-12-14：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 薪资。
         //
         // 职责拆分（用户定稿）：
         //   * 平台配置（boss_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
         //   * 本地判定配置（local_filter_config）→ 只管【投不投】，在 localFilterSkipReason 里判。
-        // 所以维度取自 config.getExperience()/getDegree()（本身就是 List<String>）。
+        // 所以维度取自 config.getExperience()/getDegree()/getSalary()。
         //
         // 活跃度不参与展开：Boss 搜索 URL 没有活跃度参数，展开只会重复请求同一批结果。
+        // 「不限」(0) 选中时按不限处理，不再为其它档位额外展开（不限是超集）。
+        java.util.List<String> salaryCombos = new java.util.ArrayList<>();
+        if (config.getSalary() != null
+                && !config.getSalary().contains(com.offerpilot.worker.utils.Constant.UNLIMITED_CODE)) {
+            for (String s : config.getSalary()) {
+                if (s != null && !s.trim().isEmpty() && !"不限".equals(s.trim())) {
+                    salaryCombos.add(s.trim());
+                }
+            }
+        }
         java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> allCombos =
                 com.offerpilot.worker.utils.SearchCombos.expand(
                         config.getKeywords(), config.getCityCode(),
                         config.getExperience(),
                         config.getDegree(),
-                        java.util.List.of());
+                        java.util.List.of(),
+                        salaryCombos);
         int totalCombos = allCombos.size();
         if (totalCombos == 0) {
             progressCallback.accept("未配置关键词，执行结束", 0, 0);
             return resultList.size();
         }
-        log.info("[Boss] 搜索组合展开：{} 个组合", totalCombos);
+        log.info("[Boss] 搜索组合展开：{} 个组合（薪资维度 {} 档）", totalCombos, Math.max(1, salaryCombos.size()));
         // 分批轮转：一轮只跑 MAX_COMBOS_PER_ROUND 个组合，游标在每处理完一个后推进
         int startIdx = cursorService.get(COMBO_CURSOR_KEY, 0) % totalCombos;
         int runCount = Math.min(MAX_COMBOS_PER_ROUND, totalCombos);
@@ -671,8 +682,9 @@ public class Boss {
                                int totalCombos) {
         for (com.offerpilot.worker.utils.SearchCombos.Combo combo : combos) {
             String keyword = combo.keyword;
-            // 2026-12-09：每个组合的年限/学历单独下发，URL 必须在循环内按 combo 重算
-            String searchUrl = buildSearchUrl(config, cityCode, combo.experience, combo.degree, null);
+            // 2026-12-14：每个组合的年限/学历/薪资单独下发，URL 必须在循环内按 combo 重算
+            String searchUrl = buildSearchUrl(config, cityCode,
+                    combo.experience, combo.degree, null, combo.salary);
             // 开始处理前推进游标：中途因配额/封禁/停止 return 时，这个组合不会被重复或永久跳过
             cursorService.set(COMBO_CURSOR_KEY, (combo.index + 1) % totalCombos);
             // 检查是否需要停止
@@ -1502,17 +1514,16 @@ public class Boss {
      * 学历/经验/规模/薪资全部由 {@link #localFilterSkipReason} 读取统一配置在本地判定。</p>
      */
     public static String buildSearchUrl(BossConfig config, String cityCode) {
-        return buildSearchUrl(config, cityCode, null, null, null);
+        return buildSearchUrl(config, cityCode, null, null, null, null);
     }
 
     /**
-     * 带单值筛选的搜索 URL（2026-12-09）。
+     * 带单值筛选的搜索 URL（2026-12-14）。
      * <p>组合展开后每个维度只有一个值，这里把它带给站点，让站点侧也按这一档检索。
-     * 值为 null / 空 / 「不限」时不带该参数（"不限"是配置里的一个取值，
-     * 站点没有对应档位，交给本地判定）。</p>
+     * 值为 null / 空 / 「不限」/「0」时不带该参数，交给本地判定。</p>
      */
     public static String buildSearchUrl(BossConfig config, String cityCode,
-                                        String experience, String degree, String scale) {
+                                        String experience, String degree, String scale, String salary) {
         String baseUrl = "https://www.zhipin.com/web/geek/jobs";
         if (config == null) {
             return baseUrl;
@@ -1528,6 +1539,9 @@ public class Boss {
         if (hasValue(scale)) {
             addParam(params, JobUtils.appendListParam("scale", List.of(scale)));
         }
+        if (hasValue(salary)) {
+            addParam(params, JobUtils.appendListParam("salary", List.of(salary)));
+        }
         if (params.isEmpty()) {
             return baseUrl;
         }
@@ -1535,7 +1549,9 @@ public class Boss {
     }
 
     private static boolean hasValue(String v) {
-        return v != null && !v.trim().isEmpty() && !"不限".equals(v.trim());
+        return v != null && !v.trim().isEmpty()
+                && !"不限".equals(v.trim())
+                && !com.offerpilot.worker.utils.Constant.UNLIMITED_CODE.equals(v.trim());
     }
 
     private static void addParam(List<String> params, String param) {

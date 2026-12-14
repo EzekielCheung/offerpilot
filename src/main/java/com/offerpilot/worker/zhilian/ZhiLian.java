@@ -45,7 +45,7 @@ public class ZhiLian {
     /** 组合轮转游标（落盘，重启不丢进度） */
     private final com.offerpilot.application.service.TaskCursorService cursorService;
 
-    /** 本地判定配置（三平台共用一套；站点层已不再下发筛选参数） */
+    /** 本地判定配置（三平台共用一套；站点层下发平台配置的薪资/年限/学历单值，本地判定兜底） */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.offerpilot.application.service.LocalFilterService localFilterService;
 
@@ -461,27 +461,29 @@ public class ZhiLian {
             // 智联的间隔原来只挂在 loadMoreByScroll 上，每词只取 1 屏时那段几乎执行不到，
             // 换关键词就变成零间隔连发导航 —— 跟猎聘被弹验证页的行为特征一样。
             int navigationCount = 0;
-            // 2026-12-09：搜索维度扩展为 关键词 × 城市 × 工作年限 × 学历 × 活跃度。
+            // 2026-12-14：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 活跃度 × 薪资。
             // 站点筛选只认单值，把配置的每一档都当成独立维度展开，保证每一档都被真正检索到。
             // 职责拆分（用户定稿）：
             //   * 平台配置（zhilian_config）→ 只管【搜索】，决定站点 URL 带哪些筛选参数；
             //   * 本地判定配置（local_filter_config）→ 只管【投不投】，在 matchesXxx 里判。
             // 所以展开维度取自 config。
             //
-            // 活跃度仍然不参与展开：智联搜索 URL 只有 el/we，没有活跃度参数，
+            // 活跃度仍然不参与展开：智联搜索 URL 只有 el/we/sl，没有活跃度参数，
             // 展开它只会让同一组条件重复请求（结果完全相同）。
             java.util.List<com.offerpilot.worker.utils.SearchCombos.Combo> combos =
                     com.offerpilot.worker.utils.SearchCombos.expand(
                             config.getKeywords(), resolveCityCodes(),
                             com.offerpilot.application.service.LocalFilterService.split(config.getExperience()),
                             com.offerpilot.application.service.LocalFilterService.split(config.getDegree()),
-                            java.util.List.of());
-            log.info("[智联] 搜索组合展开：{} 个组合（关键词{} × 城市{} × 经验{} × 学历{}；维度取自平台筛选配置）",
+                            java.util.List.of(),
+                            com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(config.getSalary()));
+            log.info("[智联] 搜索组合展开：{} 个组合（关键词{} × 城市{} × 经验{} × 学历{} × 薪资{}；维度取自平台筛选配置）",
                     combos.size(),
                     config.getKeywords() == null ? 0 : config.getKeywords().size(),
                     resolveCityCodes().size(),
                     Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getExperience()).size()),
-                    Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getDegree()).size()));
+                    Math.max(1, com.offerpilot.application.service.LocalFilterService.split(config.getDegree()).size()),
+                    Math.max(1, com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(config.getSalary()).size()));
             int totalCombos = combos.size();
             if (totalCombos == 0) {
                 sendProgress("未配置关键词，执行结束", null, null);
@@ -688,7 +690,8 @@ public class ZhiLian {
             // 比"在搜索框里打字 + 回车"稳定：站点改版后回车经常不触发跳转，页面会停在热门职位页。
             String searchUrl = buildSearchUrl(keyword, cityCode,
                     combo == null ? null : combo.experience,
-                    combo == null ? null : combo.degree);
+                    combo == null ? null : combo.degree,
+                    combo == null ? null : combo.salary);
             log.info("搜索地址: {}", searchUrl);
             // 换关键词/换城市会 navigate 到新页面，旧页面的弹窗会被浏览器丢弃，
             // 但同一页面内投下一个时遮罩会残留，所以切页前也清一次（防御性）。
@@ -1102,9 +1105,10 @@ public class ZhiLian {
                         continue;
                     }
 
-                    // 薪资范围：新版站点没有薪资 URL 参数，只能按卡片上的薪资文案本地判断
+                    // 薪资范围：平台页的薪资只负责搜索；这里按「本地判定」的投递薪资做最终判定
                     if (!matchesSalaryFilter(salary)) {
-                        log.info("岗位【{}】薪资【{}】不在配置范围({})内，跳过", jobTitle, salary, config.getSalary());
+                        log.info("岗位【{}】薪资【{}】不在投递期望 {} - {}k 内，跳过",
+                                jobTitle, salary, lf().getSalaryMin(), lf().getSalaryMax());
                         if (abandonSlide(missStreak, to, keyword, i, "薪资不符")) return to;
                         continue;
                     }
@@ -1341,9 +1345,6 @@ public class ZhiLian {
     }
 
     /**
-     * 构建新版搜索页地址：https://www.zhaopin.com/jobs/?jl=城市码&pageMode=search&kw=关键词
-     */
-    /**
      * 解析配置里的城市码，支持多选（逗号分隔）。
      * <p>"0" / 空 = 不限：只跑一轮全国，不做城市循环——否则会拿 "0" 和真实城市各跑一遍。</p>
      */
@@ -1364,7 +1365,14 @@ public class ZhiLian {
         return codes;
     }
 
-    private String buildSearchUrl(String keyword, String cityCode, String experience, String degree) {
+    /**
+     * 构建新版搜索页地址：https://www.zhaopin.com/jobs/?jl=城市码&pageMode=search&kw=关键词
+     * <p>薪资前置检索（2026-12-14）：智联新版搜索页不认 {@code salary=12000,20000}，
+     * 真正的参数是 {@code sl=min,max}（单位元/月），见 {@link #appendSalaryFilter}。
+     * 站点筛选只负责收窄结果集，是否投递仍由本地判定的期望薪资最终判定。</p>
+     */
+    private String buildSearchUrl(String keyword, String cityCode, String experience,
+                                  String degree, String salary) {
         StringBuilder url = new StringBuilder("https://www.zhaopin.com/jobs/?jl=");
         url.append(cityCode);
         url.append("&pageMode=search&kw=");
@@ -1373,11 +1381,61 @@ public class ZhiLian {
         } catch (Exception e) {
             url.append(keyword);
         }
+        // 薪资前置检索：当前组合的单个薪资档位，只负责收窄站点结果集，
+        // 最终投不投由本地判定的期望薪资决定
+        appendSalaryFilter(url, salary);
         // 2026-12-09：组合展开后每个维度只有一个值，把这一档一并下发给站点，
         // 让站点侧也按这一档检索（单值不会被丢弃）。本地判定仍然兜底，保证语义正确。
         appendFilter(url, "el", DEGREE_CODES, degree);
         appendFilter(url, "we", EXPERIENCE_CODES, experience);
         return url.toString();
+    }
+
+    /**
+     * 薪资前置检索（2026-12-14）。
+     * <p>智联新版搜索页的薪资参数是 {@code sl=min,max}，取值与页面「薪资」下拉的档位代码一致，
+     * 单位<b>元/月</b>；传 {@code salary=12000,20000} 会被站点忽略（实测仍返回 5-7k 的岗位）。</p>
+     * <p>平台档位代码示例：{@code 0000,4000}（4K以下）、{@code 8001,10000}（8K-10K）、
+     * {@code 15001,25000}（15K-25K）。配置里也兼容 {@code 12000,20000} 这类自定义区间；
+     * 空、「不限」、「0」或无法解析时不带该参数，交给本地判定。
+     * <b>只负责搜索收窄，不决定投递</b>。</p>
+     */
+    private void appendSalaryFilter(StringBuilder url, String raw) {
+        if (raw == null) {
+            return;
+        }
+        String v = raw.trim().replace("，", ",").replace(" ", "");
+        if (v.isEmpty() || "不限".equals(v) || "0".equals(v)) {
+            return;
+        }
+        String[] parts = v.split("[,~\\-]");
+        if (parts.length < 2) {
+            return;
+        }
+        String loStr = parts[0].replaceAll("[^0-9]", "");
+        String hiStr = parts[1].replaceAll("[^0-9]", "");
+        if (loStr.isEmpty() || hiStr.isEmpty()) {
+            return;
+        }
+        try {
+            long lo = Long.parseLong(loStr);
+            long hi = Long.parseLong(hiStr);
+            // 「不限」档位代码（0000,9999999）等价于不筛，不必多带一个参数
+            if (hi <= 0 || (lo == 0 && hi >= 9_999_999)) {
+                return;
+            }
+            if (lo > hi) {
+                long tmp = lo;
+                lo = hi;
+                hi = tmp;
+                loStr = String.valueOf(lo);
+                hiStr = String.valueOf(hi);
+            }
+            // 保留平台档位的原始写法（如 0000,4000），站点会自行归一化
+            url.append("&sl=").append(loStr).append(",").append(hiStr);
+        } catch (NumberFormatException e) {
+            log.warn("智联薪资范围【{}】无法解析，本次不带薪资筛选（本地仍会判）", raw);
+        }
     }
 
     /**

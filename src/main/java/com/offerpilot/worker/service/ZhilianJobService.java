@@ -40,7 +40,7 @@ public class ZhilianJobService extends AbstractJobService<ZhilianConfig> {
 
     /**
      * 空转阈值按"跑完整圈"折算（2026-12-09）。
-     * <p>搜索维度扩成 关键词×城市×经验×学历×活跃 后，总量可能上千，
+     * <p>搜索维度扩成 关键词×城市×经验×学历×薪资 后，总量可能上千，
      * 一轮只跑 {@link ZhiLian#MAX_COMBOS_PER_ROUND} 个；沿用默认的 3 轮空转就收尾，
      * 等于几千个组合里只扫了几十个就被判"投空"。</p>
      */
@@ -55,8 +55,9 @@ public class ZhilianJobService extends AbstractJobService<ZhilianConfig> {
             // 维度取自【平台筛选配置】而不是本地判定配置 —— 搜索归平台配置管
             int exp = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getExperience()).size());
             int deg = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getDegree()).size());
+            int sal = Math.max(1, com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(cfg.getSalary()).size());
             // 活跃度不参与组合展开（智联搜索 URL 没有活跃度参数），这里也不计入
-            int total = Math.max(1, kw * city * exp * deg);
+            int total = Math.max(1, kw * city * exp * deg * sal);
             int rounds = (int) Math.ceil(total / (double) ZhiLian.MAX_COMBOS_PER_ROUND);
             return Math.max(MAX_IDLE_ROUNDS, rounds + 2);
         } catch (Exception e) {

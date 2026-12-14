@@ -116,10 +116,12 @@ public class LocalFilterService {
 
     /**
      * 从 liepin_config 继承一份筛选条件（只在统一配置还是空的时候用一次）。
+     * <p><b>不继承薪资</b>：平台页的薪资只负责搜索筛选，和本地投递判定是两回事；
+     * 投递薪资必须由「本地判定」页面单独配置，不能从平台搜索条件带过来。</p>
      * <p>直接走 JDBC，避免与 LiepinService 产生循环依赖；表不存在时静默返回 null。</p>
      */
     private LocalFilterConfigEntity migrateFromLiepin() {
-        String sql = "SELECT degree, experience, company_size, activity, salary_code FROM liepin_config LIMIT 1";
+        String sql = "SELECT degree, experience, company_size, activity FROM liepin_config LIMIT 1";
         try (java.sql.Connection conn = dataSource.getConnection();
              java.sql.Statement st = conn.createStatement();
              java.sql.ResultSet rs = st.executeQuery(sql)) {
@@ -132,18 +134,6 @@ public class LocalFilterService {
             e.setExperience(rs.getString("experience"));
             e.setCompanySize(rs.getString("company_size"));
             e.setActivity(rs.getString("activity"));
-            // 猎聘薪资是 "10$25" 这种 k/月格式，拆成 min/max
-            String salary = rs.getString("salary_code");
-            if (salary != null) {
-                String[] parts = salary.split("[$,，]");
-                if (parts.length >= 2) {
-                    try {
-                        e.setSalaryMin(Integer.parseInt(parts[0].replaceAll("[^0-9]", "")));
-                        e.setSalaryMax(Integer.parseInt(parts[1].replaceAll("[^0-9]", "")));
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-            }
             e.setRelevance(1);
             return e;
         } catch (Exception ex) {

@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { MultiSelect } from '@/components/ui/multi-select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
@@ -58,6 +59,17 @@ function ChipGroup({ label, options, value, onChange, hint }: {
   )
 }
 
+/** 与猎聘搜索页「薪资」下拉一致的固定档位（salaryCode，单位万/年） */
+const LIEPIN_SALARY_OPTIONS = [
+  { name: '10万以下', code: '1' },
+  { name: '10-15万', code: '2' },
+  { name: '16-20万', code: '3' },
+  { name: '21-30万', code: '4' },
+  { name: '31-50万', code: '5' },
+  { name: '51-100万', code: '6' },
+  { name: '100万以上', code: '7' },
+]
+
 interface LiepinConfig {
   id?: number
   keywords?: string
@@ -95,6 +107,10 @@ export default function LiepinPage() {
     activity: '',
     blacklist: '',
   })
+  // 薪资多选：固定档位存 salaryCode（1..7），自定义区间存「下限$上限」（万/年）
+  const [selectedSalary, setSelectedSalary] = useState<string[]>([])
+  const [customSalaryMin, setCustomSalaryMin] = useState('')
+  const [customSalaryMax, setCustomSalaryMax] = useState('')
   const [options, setOptions] = useState<LiepinOptions>({
     city: [],
   })
@@ -243,6 +259,19 @@ export default function LiepinPage() {
             .join(',')
         }
         setConfig(normalized)
+        // 薪资：固定档位码（1..7）回显到多选；自定义区间单独回显到两个输入框
+        const salaryCode = String(normalized.salaryCode || '')
+        const salaryValues = salaryCode.split(';').map((s) => s.trim()).filter(Boolean)
+        setSelectedSalary(salaryValues.filter((v) => /^[1-7]$/.test(v)))
+        const customSalary = salaryValues.find((v) => v.includes('$'))
+        if (customSalary) {
+          const [lo, hi] = customSalary.split('$')
+          setCustomSalaryMin(lo || '')
+          setCustomSalaryMax(hi || '')
+        } else {
+          setCustomSalaryMin('')
+          setCustomSalaryMax('')
+        }
         // 检查当前城市是否都在选项列表中（多选：逐个判断，任一不在就切到手动输入模式）
         if (data.options?.city && data.config.city) {
           const tokens = splitValues(data.config.city)
@@ -330,7 +359,13 @@ export default function LiepinPage() {
 
   const handleSave = async () => {
     try {
-      const payload = { ...config, keywords: serializeKeywordsForDb(config.keywords) }
+      // 多选固定档位 + 可选自定义区间，统一用 ; 分隔存进 salaryCode
+      const salaryValues = [...selectedSalary]
+      if (customSalaryMin.trim() && customSalaryMax.trim()) {
+        salaryValues.push(`${customSalaryMin.trim()}$${customSalaryMax.trim()}`)
+      }
+      const salaryCode = salaryValues.join(';')
+      const payload = { ...config, salaryCode, keywords: serializeKeywordsForDb(config.keywords) }
       const response = await fetch(`${API_BASE}/api/liepin/config`, {
         method: 'PUT',
         headers: {
@@ -687,19 +722,43 @@ export default function LiepinPage() {
               <BiMoney className="text-primary" />
               薪资与经验
             </CardTitle>
-            <CardDescription>设置期望薪资范围与工作年限</CardDescription>
+            <CardDescription>选择平台薪资档位与工作年限</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
-                <Label htmlFor="salaryCode">薪资范围</Label>
-                <Input
-                  id="salaryCode"
-                  value={config.salaryCode || ''}
-                  onChange={(e) => setConfig({ ...config, salaryCode: e.target.value })}
-                  placeholder="例如：15$30"
+                <Label>薪资档位（可多选）</Label>
+                <MultiSelect
+                  options={LIEPIN_SALARY_OPTIONS}
+                  selected={selectedSalary}
+                  onChange={setSelectedSalary}
+                  placeholder="选择薪资档位"
                 />
-                <p className="text-xs text-muted-foreground">薪资范围码（例如：15$30表示15k-30k）</p>
+                <div className="flex items-center gap-2 pt-1">
+                  <span className="whitespace-nowrap text-xs text-muted-foreground">自定义</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    placeholder="下限（万/年）"
+                    value={customSalaryMin}
+                    onChange={(e) => setCustomSalaryMin(e.target.value)}
+                    className="max-w-[140px]"
+                  />
+                  <span className="text-muted-foreground">—</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    placeholder="上限（万/年）"
+                    value={customSalaryMax}
+                    onChange={(e) => setCustomSalaryMax(e.target.value)}
+                    className="max-w-[140px]"
+                  />
+                  <span className="text-xs text-muted-foreground">万/年</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  与猎聘搜索页「薪资」档位严格对应（年薪，单位万），可多选；每个档位会单独展开搜索组合，
+                  不选 = 不按薪资筛。这里只决定搜索筛选条件，不决定是否投递；投递只看「本地判定」的期望薪资（k/月）。
+                </p>
               </div>
               <ChipGroup
                 label="工作年限"

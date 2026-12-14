@@ -45,7 +45,10 @@ public class ZhilianConfig {
     private List<String> areaFilterScope;
 
     /**
-     * 薪资范围
+     * 薪资筛选值（多选，用 {@code ;} 分隔；只用于搜索前置检索）。
+     * <p>与智联搜索页「薪资」档位一致：如 {@code 8001,10000}（8K-10K）、
+     * {@code 15001,25000}（15K-25K），单位元/月。每个档位会单独展开一个搜索组合，
+     * 最终是否投递由本地判定决定。</p>
      */
     private String salary;
 

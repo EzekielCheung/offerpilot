@@ -107,12 +107,13 @@ public class LiepinJobService extends AbstractJobService<LiepinConfig> {
             LiepinConfig cfg = configService.getLiepinConfig();
             int kw = cfg.getKeywords() == null ? 0 : cfg.getKeywords().size();
             int city = (cfg.getCityCode() == null || cfg.getCityCode().isEmpty()) ? 1 : cfg.getCityCode().size();
-            // 2026-12-09：搜索维度扩成 关键词×城市×经验×学历×活跃。
+            // 2026-12-14：搜索维度扩成 关键词×城市×经验×学历×活跃×薪资。
             // 注意维度取自【平台筛选配置】而不是本地判定配置 —— 搜索归平台配置管。
             int exp = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getExperience()).size());
             int deg = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getDegree()).size());
             int act = Math.max(1, com.offerpilot.application.service.LocalFilterService.split(cfg.getActivity()).size());
-            int total = Math.max(1, kw * city * exp * deg * act);
+            int sal = Math.max(1, com.offerpilot.worker.utils.SearchCombos.splitSalaryValues(cfg.getSalary()).size());
+            int total = Math.max(1, kw * city * exp * deg * act * sal);
             int roundsPerCycle = (int) Math.ceil(total / (double) com.offerpilot.worker.liepin.Liepin.MAX_COMBOS_PER_ROUND);
             return Math.max(MAX_IDLE_ROUNDS, roundsPerCycle + 2);
         } catch (Exception e) {

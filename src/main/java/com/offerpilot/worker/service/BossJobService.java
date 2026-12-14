@@ -47,7 +47,7 @@ public class BossJobService extends AbstractJobService<BossConfig> {
     }
 
     /**
-     * 空转阈值按"跑完整圈"折算（2026-12-09）。语义同智联：组合总量上千、
+     * 空转阈值按"跑完整圈"折算（2026-12-09，2026-12-14 增加薪资维度）。语义同智联：组合总量上千、
      * 一轮只跑 {@link Boss#MAX_COMBOS_PER_ROUND} 个，默认 3 轮空转会把任务提前收掉。
      */
     @Override
@@ -60,8 +60,12 @@ public class BossJobService extends AbstractJobService<BossConfig> {
             // Boss 的 experience/degree 本身就是 List<String>，直接用 size。
             int exp = (cfg.getExperience() == null || cfg.getExperience().isEmpty()) ? 1 : cfg.getExperience().size();
             int deg = (cfg.getDegree() == null || cfg.getDegree().isEmpty()) ? 1 : cfg.getDegree().size();
+            // 薪资多选参与组合展开；「不限」(0) 时按 1 档（不限）计算
+            int sal = (cfg.getSalary() == null || cfg.getSalary().isEmpty()
+                    || cfg.getSalary().contains(com.offerpilot.worker.utils.Constant.UNLIMITED_CODE))
+                    ? 1 : cfg.getSalary().size();
             // 活跃度不参与组合展开（Boss 搜索 URL 没有活跃度参数），这里也不计入
-            int total = Math.max(1, kw * city * exp * deg);
+            int total = Math.max(1, kw * city * exp * deg * sal);
             int rounds = (int) Math.ceil(total / (double) Boss.MAX_COMBOS_PER_ROUND);
             return Math.max(MAX_IDLE_ROUNDS, rounds + 2);
         } catch (Exception e) {

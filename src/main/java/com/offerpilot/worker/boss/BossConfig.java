@@ -105,7 +105,9 @@ public class BossConfig {
     private String jobType;
 
     /**
-     * 薪资范围（多选）
+     * 薪资范围（多选，平台档位代码如 405=10-20K）。
+     * <p>只用于搜索前置检索：每个档位会单独展开一个搜索组合；
+     * 最终是否投递由本地判定的期望薪资决定。</p>
      */
     private java.util.List<String> salary;
 
