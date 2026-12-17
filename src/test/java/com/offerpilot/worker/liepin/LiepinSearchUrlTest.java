@@ -12,12 +12,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 猎聘搜索 URL 的筛选项拼接。
  *
- * <p>2026-12-09 起猎聘改成「五维组合」：组合展开后每个维度只剩单值，
- * {@code getSearchUrl} 的签名也随之变成四个入参（cityCode / experience / degree / activity）。
- * 站点只认单值，多值会被整段丢弃，所以这里盯三件事：
+ * <p>2026-12-09 起猎聘改成「五维组合」：组合展开后每个维度只剩单值；
+ * 2026-12-14 薪资也进入搜索组合（{@code salaryCode}），{@code getSearchUrl} 的签名随之变成
+ * 五个入参（cityCode / experience / degree / activity / salary）。
+ * 站点只认单值，多值会被整段丢弃，所以这里盯四件事：
  * <ul>
  *   <li>单值要映射成正确的编码；</li>
  *   <li>取值不在编码表里（例如别的平台的「100-299人」）时不能把 URL 拼坏，也不能让整项条件无声失效；</li>
+ *   <li>薪资档位能按站点格式下发（固定档位 1..7，自定义下限$上限）；</li>
  *   <li>{@code scene=condition} 必须带——缺了站点会把前面的筛选参数当成初始态清空。</li>
  * </ul>
  *
@@ -27,11 +29,16 @@ class LiepinSearchUrlTest {
 
     private static String buildUrl(String cityCode, String experience, String degree, String activity)
             throws Exception {
+        return buildUrl(cityCode, experience, degree, activity, null);
+    }
+
+    private static String buildUrl(String cityCode, String experience, String degree,
+                                   String activity, String salary) throws Exception {
         Liepin liepin = new Liepin();
         Method m = Liepin.class.getDeclaredMethod("getSearchUrl",
-                String.class, String.class, String.class, String.class);
+                String.class, String.class, String.class, String.class, String.class);
         m.setAccessible(true);
-        return (String) m.invoke(liepin, cityCode, experience, degree, activity);
+        return (String) m.invoke(liepin, cityCode, experience, degree, activity, salary);
     }
 
     @Test
@@ -60,6 +67,21 @@ class LiepinSearchUrlTest {
         assertTrue(url.contains("eduLevel=040"), url);
         assertTrue(url.contains("scene=condition"), url);
         assertFalse(url.contains("null"), "未识别值不能拼进 URL: " + url);
+    }
+
+    @Test
+    @DisplayName("薪资进入搜索组合：固定档位与自定义区间都按 salaryCode 下发")
+    void salaryCodeIsEmitted() throws Exception {
+        assertTrue(buildUrl("410", null, null, null, "3").contains("salaryCode=3&"));
+        assertTrue(buildUrl("410", null, null, null, "10$25").contains("salaryCode=10$25&"));
+        assertTrue(buildUrl("410", null, null, null, "10-25").contains("salaryCode=10$25&"));
+        // 空 / 「不限」不应带 salaryCode
+        assertFalse(buildUrl("410", null, null, null, "不限").contains("salaryCode="));
+        assertFalse(buildUrl("410", null, null, null, " ").contains("salaryCode="));
+        // 无法解析的写法不能拼坏 URL
+        String bad = buildUrl("410", null, null, null, "abc-xyz");
+        assertFalse(bad.contains("salaryCode="), "非法薪资不应下发: " + bad);
+        assertFalse(bad.contains("null"), bad);
     }
 
     @Test
