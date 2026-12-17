@@ -1181,12 +1181,17 @@ public class ZhiLian {
 
                     // 泛技术岗 JD 二次确认：标题只写「开发工程师/算法工程师/技术专员」
                     // 这类泛岗位词、看不出 AI 属性时，按详情正文里有没有明确 AI 信号决定。
-                    // 注意读不到正文时一律放行（与活跃度筛选同策略），避免选择器漂移导致整批误杀。
+                    // 2026-12-17：读不到正文不再默认放行 —— 选择器实测已对不上当前页面时，
+                    // 原来的"空正文放行"等于把泛岗位词变成万能通行证（12-17 当天 17/21 个
+                    // 智联投递都是这么进来的），现在空正文和 JD 无 AI 信号一样直接跳过。
                     if (needJdConfirm) {
                         String jdText = readJobDescription();
-                        if (!jdText.isEmpty() && !JobRelevance.jdHasAiSignal(jdText)) {
-                            log.info("岗位【{}】泛技术岗但 JD 无 AI 信号，跳过", jobTitle);
-                            if (abandonSlide(missStreak, to, keyword, i, "JD无AI信号")) return to;
+                        String jdSkip = jdConfirmSkipReason(jdText);
+                        if (jdSkip != null) {
+                            log.info("岗位【{}】泛技术岗{}，跳过（JD 长度 {}）", jobTitle,
+                                    "JD正文读取失败".equals(jdSkip) ? "但读不到 JD 正文" : "但 JD 无 AI 信号",
+                                    jdText == null ? 0 : jdText.length());
+                            if (abandonSlide(missStreak, to, keyword, i, jdSkip)) return to;
                             continue;
                         }
                     }
@@ -1523,20 +1528,67 @@ public class ZhiLian {
     }
 
     /**
+     * JD 正文候选选择器（2026-12-17 按智联当前页面 DOM 实测校准，按优先级排列）。
+     *
+     * <p>实测（工作台左右分栏布局）：
+     * <ul>
+     *   <li>.job-description__content — 纯 JD 正文（不含"职位描述"标题和技能标签），首选；</li>
+     *   <li>.job-description — 正文 + 技能标签；</li>
+     *   <li>.job-detail-card__body — 职位描述卡片正文；</li>
+     *   <li>.job-detail-modules__body — 右侧详情模块正文（含"职位描述"小标题）。</li>
+     * </ul>
+     *
+     * <p>旧选择器 .job-detail-summary__content / .job-detail-content / .job-describe 在当前页面
+     * 已全部不存在；而原来兜底的 .jobs-split-page 是整个页面外层容器，里面混着顶部导航、
+     * 筛选栏和左侧岗位列表 —— 搜"大模型/Agent/RAG"类关键词时，左侧任意一个卡片的标题
+     * 都含 AI 信号词，读它等于永远判定「JD 有 AI 信号」。因此 2026-12-17 起彻底移除宽容器
+     * 兜底，只认详情区内的正文节点。</p>
+     */
+    static final List<String> JD_CONTENT_SELECTORS = List.of(
+            ".job-description__content",
+            ".job-description",
+            ".job-detail-card__body",
+            ".job-detail-modules__body"
+    );
+
+    /**
+     * 泛技术岗 JD 二次确认的判定结果（2026-12-17：空正文不再默认放行）。
+     *
+     * @param jdText 详情区读到的 JD 正文
+     * @return null 表示通过（JD 含明确 AI 信号）；否则返回跳过原因
+     */
+    static String jdConfirmSkipReason(String jdText) {
+        if (jdText == null || jdText.trim().isEmpty()) {
+            return "JD正文读取失败";
+        }
+        if (!JobRelevance.jdHasAiSignal(jdText)) {
+            return "JD无AI信号";
+        }
+        return null;
+    }
+
+    /**
      * 读取详情面板里的职位描述正文（泛技术岗 JD 二次确认用）。
      *
-     * <p>智联改版频繁，正文容器没有稳定单一选择器，所以按候选逐个试，取第一个非空：
-     * 先试语义化的职位详情块，再退回整个分栏面板。读不到返回空串 —— 调用方据此放行，
-     * 宁可漏判也不误杀。</p>
+     * <p>按 {@link #JD_CONTENT_SELECTORS} 顺序取第一个非空文本；首选节点最多等 3 秒，
+     * 给详情面板异步渲染留时间。读不到返回空串，由 {@link #jdConfirmSkipReason} 判为
+     * 跳过（宁可漏投，不能因为选择器失效把不对口岗位全放进来）。</p>
      */
     private String readJobDescription() {
-        String[] selectors = {
-                ".job-detail-summary__content",
-                ".job-detail-content",
-                ".job-describe",
-                ".jobs-split-page"
-        };
-        for (String selector : selectors) {
+        return readJobDescriptionFrom(page);
+    }
+
+    static String readJobDescriptionFrom(Page page) {
+        if (page == null) {
+            return "";
+        }
+        try {
+            page.waitForSelector(JD_CONTENT_SELECTORS.get(0),
+                    new Page.WaitForSelectorOptions().setTimeout(3000));
+        } catch (Exception ignored) {
+            // 3 秒内没等到首选节点，仍按候选顺序各试一次（可能命中兼容布局）
+        }
+        for (String selector : JD_CONTENT_SELECTORS) {
             try {
                 String text = safeText(page.locator(selector).first());
                 if (!text.isEmpty()) {
@@ -1549,7 +1601,7 @@ public class ZhiLian {
     }
 
     /** 元素文本，失败返回空串 */
-    private String safeText(Locator locator) {
+    private static String safeText(Locator locator) {
         try {
             if (locator.count() == 0) {
                 return "";

@@ -65,6 +65,37 @@ public final class JobRelevance {
     );
 
     /**
+     * JD 二次确认的入口排除词（2026-12-17 新增）：明显不对口的职能/方向。
+     *
+     * <p><b>为什么需要单独一份词表：</b>智联的「泛技术岗 JD 二次确认」是唯一会绕过标题方向
+     * 白名单的入口 —— 标题只要含「开发工程师 / 算法工程师 / python / 智能化工程师 / 技术专员」
+     * 就能被放进去读 JD，再由 JD 文本决定投不投。实测 12-17 当天智联投出的 21 个岗位里
+     * 17 个走的是这条路，包括「NC开发工程师」「后端开发工程师(信创适配方向)」「WMS开发工程师」
+     * 「安卓开发工程师」「CATIA二次开发工程师」「视觉算法工程师」「数据开发工程师」等，
+     * 而 JD 读取为空时又按"读不到就放行"兜底，等于泛岗位词成了万能通行证。</p>
+     *
+     * <p>这里在 {@link #needsAiContext} 的第一道就按"方向/职能不对口"直接返回 false：
+     * 这些标题不再进入 JD 确认，仍由方向闸门按「岗位标题未命中投递方向」跳过。</p>
+     *
+     * <p>与 {@link #NON_PYTHON_LANG} 的区别：那边按"语言不对口"排，这边按"方向/职能不对口"排；
+     * 两份词表有少量重叠（如 前端 / 嵌入式）是有意的，改任一份都不会让对应岗位漏进 JD 确认。</p>
+     */
+    private static final List<String> JD_CONFIRM_EXCLUDE_TITLE = List.of(
+            // 端/平台方向
+            "安卓", "后端", "服务端", "web", "前端", "小程序", "客户端", "桌面",
+            // 国产化/信创适配类（多为操作系统/中间件迁移，不是 LLM 应用开发）
+            "信创",
+            // 运维 / 数据 / 实施支持类
+            "运维", "devops", "数据", "测试", "实施", "技术支持", "售后", "售前",
+            // 企业软件 / 工业软件 / 信息化
+            "catia", "nc", "erp", "eap", "wms", "plm", "pdm", "mes", "sap", "oa",
+            // 视觉 / 智驾 / 机器人等算法细分方向
+            "视觉", "图像", "智驾", "自动驾驶", "机器人",
+            // 硬件 / 嵌入式
+            "嵌入式", "单片机", "mcu", "驱动", "硬件"
+    );
+
+    /**
      * JD 二次确认用的强 AI 信号词：标题里出现这些词就直接放行，不必读 JD。
      *
      * <p>刻意不包含「算法」「全栈」「推理」「部署」这类泛工程词 —— 那正是要靠 JD 区分的。
@@ -126,8 +157,12 @@ public final class JobRelevance {
     /**
      * 标题是否需要读 JD 正文二次确认（2026-12-04）。
      *
+     * <p>2026-12-17 收紧入口：标题明确写了非 Python 语言（NON_PYTHON_LANG）或明显不对口的
+     * 职能/方向（JD_CONFIRM_EXCLUDE_TITLE：安卓/web/运维/数据/测试/CATIA/NC/ERP/EAP/WMS/
+     * 视觉/图像/嵌入式等）时，即使含泛岗位词也不进 JD 确认，交回方向闸门按原跳过原因拦掉。</p>
+     *
      * @return true 表示标题命中泛岗位词（python/开发工程师/智能化工程师/算法工程师/技术专员）
-     *         且自身没有明确 AI 信号，调用方必须打开 JD 再判一次
+     *         且不属于上面的排除范围，调用方必须打开 JD 再判一次
      */
     public static boolean needsAiContext(String jobTitle) {
         if (jobTitle == null || jobTitle.trim().isEmpty()) {
@@ -137,6 +172,12 @@ public final class JobRelevance {
         // 用户只会 Python：标题明确写了其他语言的岗，即使 JD 有 AI 信号也投不了，
         // 不给 JD 确认机会，直接维持原有判定。
         if (containsAny(t, NON_PYTHON_LANG)) {
+            return false;
+        }
+        // 2026-12-17：明显不对口的职能/方向（安卓/web/运维/数据/CATIA/NC/ERP/EAP/WMS/
+        // 视觉/图像/嵌入式等）同样不给 JD 确认机会 —— 否则「XX开发工程师」这类泛岗位词
+        // 会把它们放进 JD 确认，而 JD 读不到正文时又会放行，等于绕过了方向白名单。
+        if (containsAnyToken(t, JD_CONFIRM_EXCLUDE_TITLE)) {
             return false;
         }
         // 2026-12-04 修：只看有没有泛岗位词，不再用"标题自带 AI 信号"提前返回 false。
@@ -193,5 +234,56 @@ public final class JobRelevance {
             }
         }
         return false;
+    }
+
+    /**
+     * 命中词库中任意一个词，但纯 ASCII 词要求左右不能紧挨着英文字母（调用方已把文本归一化）。
+     *
+     * <p>用于排除词表里的短英文缩写（nc / oa / mes / web 等）：标题里中文和英文常常直接
+     * 连写（如「NC开发工程师」归一化成「nc开发工程师」），普通 contains 够用，但会把
+     * advance / roadmap / times 这类普通单词里的字母片段误当成缩写命中。要求左右不是
+     * 英文字母后，「nc开发工程师」「OA系统」「web3开发」仍能命中，而无关单词不会误伤。</p>
+     */
+    private static boolean containsAnyToken(String text, List<String> words) {
+        for (String w : words) {
+            if (w == null || w.isEmpty()) {
+                continue;
+            }
+            if (!isAsciiToken(w)) {
+                if (text.contains(w)) {
+                    return true;
+                }
+                continue;
+            }
+            int from = 0;
+            while (true) {
+                int idx = text.indexOf(w, from);
+                if (idx < 0) {
+                    break;
+                }
+                int end = idx + w.length();
+                boolean leftOk = idx == 0 || !isAsciiLetter(text.charAt(idx - 1));
+                boolean rightOk = end >= text.length() || !isAsciiLetter(text.charAt(end));
+                if (leftOk && rightOk) {
+                    return true;
+                }
+                from = idx + 1;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAsciiToken(String w) {
+        for (int i = 0; i < w.length(); i++) {
+            char c = w.charAt(i);
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return c >= 'a' && c <= 'z';
     }
 }
