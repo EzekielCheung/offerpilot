@@ -5,7 +5,7 @@ cd /d "%~dp0"
 rem ============================================================
 rem  OfferPilot启动器（双击运行）
 rem  服务在当前窗口前台运行，关闭窗口即停止。
-rem  首次使用请先双击「配置环境.bat」完成环境配置。
+rem  首次使用请先双击「一键配置环境.bat」完成环境配置。
 rem ============================================================
 
 set "PYTHON_EXE="
@@ -15,7 +15,7 @@ if not defined PYTHON_EXE (
 )
 if not defined PYTHON_EXE (
     echo [ERROR] 未找到可用的 Python 环境。
-    echo         请先双击「配置环境.bat」完成一键环境配置，或手动安装 Python 3.11+。
+    echo         请先双击「一键配置环境.bat」完成一键环境配置，或手动安装 Python 3.11+。
     pause
     exit /b 1
 )

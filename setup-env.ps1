@@ -10,7 +10,7 @@
 #   7. 基线自检（安装测试依赖并运行 tests/ 单元测试；加 -SkipTests 可跳过）
 #
 # 用法：
-#   双击「配置环境.bat」，或在 PowerShell 里：
+#   双击「一键配置环境.bat」，或在 PowerShell 里：
 #     powershell -ExecutionPolicy Bypass -File .\setup-env.ps1
 #     powershell -ExecutionPolicy Bypass -File .\setup-env.ps1 -SkipTests
 
@@ -29,6 +29,25 @@ function Fail { param([string]$Msg) Write-Host "  [X]  $Msg" -ForegroundColor Re
 function Info { param([string]$Msg) Write-Host "       $Msg" -ForegroundColor Gray }
 
 $failures = New-Object System.Collections.Generic.List[string]
+
+# ---------- pip 国内镜像源 ----------
+# 按顺序尝试国内镜像，某个源失败时自动切换下一个
+$script:PipMirrors = @(
+    'https://pypi.tuna.tsinghua.edu.cn/simple',
+    'https://mirrors.aliyun.com/pypi/simple/',
+    'https://mirrors.cloud.tencent.com/pypi/simple'
+)
+
+function Install-PipPackages {
+    param([string]$PythonExe, [string[]]$PipArgs, [string]$Label)
+    foreach ($mirror in $script:PipMirrors) {
+        Info "通过国内镜像安装 ${Label}：$mirror"
+        & $PythonExe -m pip install --disable-pip-version-check --timeout 60 --retries 2 -i $mirror @PipArgs
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Warn "镜像源 $mirror 安装失败（exit=$LASTEXITCODE），尝试下一个镜像源..."
+    }
+    return $false
+}
 
 # ---------- PATH 工具 ----------
 function Refresh-Path {
@@ -250,15 +269,13 @@ if ($venvOk) {
     $reqFile = Join-Path $PSScriptRoot 'requirements.txt'
     Info "pip install -r requirements.txt ..."
     try {
-        & $venvPython -m pip install --disable-pip-version-check -r $reqFile
-        if ($LASTEXITCODE -eq 0) {
+        if (Install-PipPackages -PythonExe $venvPython -PipArgs @('-r', $reqFile) -Label '运行依赖') {
             $aiReqFile = Join-Path $PSScriptRoot 'requirements-ai.txt'
             if (Test-Path $aiReqFile) {
                 Info "pip install -r requirements-ai.txt（BGE / LangGraph / 简历解析 / OCR）..."
-                & $venvPython -m pip install --disable-pip-version-check -r $aiReqFile
-                if ($LASTEXITCODE -ne 0) {
-                    Fail "AI 依赖安装失败（exit=$LASTEXITCODE），AI 匹配将降级本地规则"
-                    Info "可手动执行：.\.venv\Scripts\python.exe -m pip install -r requirements-ai.txt"
+                if (-not (Install-PipPackages -PythonExe $venvPython -PipArgs @('-r', $aiReqFile) -Label 'AI 依赖')) {
+                    Fail "AI 依赖安装失败，AI 匹配将降级本地规则"
+                    Info "可手动执行：.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-ai.txt"
                     $failures.Add('AI 依赖')
                 } else {
                     Ok "Python 依赖已安装（含 AI 匹配依赖）"
@@ -269,8 +286,8 @@ if ($venvOk) {
                 $depsOk = $true
             }
         } else {
-            Fail "Python 依赖安装失败（exit=$LASTEXITCODE）"
-            Info "可检查网络后手动执行：.\.venv\Scripts\python.exe -m pip install -r requirements.txt"
+            Fail "Python 依赖安装失败"
+            Info "可检查网络后手动执行：.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt"
             $failures.Add('Python 依赖')
         }
     } catch {
@@ -437,9 +454,11 @@ if ($SkipTests) {
         if (Test-Path $devReq) {
             Info "安装测试依赖（requirements-dev.txt）..."
             try {
-                & $venvPython -m pip install --disable-pip-version-check -r $devReq
-                if ($LASTEXITCODE -eq 0) { $hasHttpx = $true }
-                else { Warn "测试依赖安装失败（exit=$LASTEXITCODE），跳过基线自检" }
+                if (Install-PipPackages -PythonExe $venvPython -PipArgs @('-r', $devReq) -Label '测试依赖') {
+                    $hasHttpx = $true
+                } else {
+                    Warn "测试依赖安装失败，跳过基线自检"
+                }
             } catch {
                 Warn "测试依赖安装失败：$($_.Exception.Message)，跳过基线自检"
             }
