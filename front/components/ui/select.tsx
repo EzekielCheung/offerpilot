@@ -1,6 +1,7 @@
 import * as React from "react"
 import { createPortal } from "react-dom"
 import { cn } from "@/lib/utils"
+import { computeDropdownPosition, type DropdownPosition } from "@/lib/dropdown-position"
 
 type OptionItem = { value: string; label: React.ReactNode }
 
@@ -21,7 +22,9 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     const wrapperRef = React.useRef<HTMLDivElement>(null)
     const buttonRef = React.useRef<HTMLButtonElement>(null)
     const dropdownRef = React.useRef<HTMLDivElement>(null)
-    const [dropdownPosition, setDropdownPosition] = React.useState({ top: 0, left: 0, width: 0 })
+    const [dropdownPosition, setDropdownPosition] = React.useState<DropdownPosition>({
+      placement: 'down', top: 0, left: 0, width: 0, maxHeight: 320,
+    })
 
     // 确保组件已挂载（解决 SSR 问题）
     React.useEffect(() => {
@@ -41,12 +44,7 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
     // 计算下拉框位置
     const updatePosition = React.useCallback(() => {
       if (buttonRef.current) {
-        const rect = buttonRef.current.getBoundingClientRect()
-        setDropdownPosition({
-          top: rect.bottom + 8,
-          left: rect.left,
-          width: rect.width,
-        })
+        setDropdownPosition(computeDropdownPosition(buttonRef.current))
       }
     }, [])
 
@@ -124,11 +122,21 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
             <div
               ref={dropdownRef}
               className="dropdown-panel"
-              style={{
-                top: `${dropdownPosition.top}px`,
-                left: `${dropdownPosition.left}px`,
-                width: `${dropdownPosition.width}px`,
-              }}
+              style={
+                dropdownPosition.placement === 'up'
+                  ? {
+                      bottom: `${dropdownPosition.bottom}px`,
+                      left: `${dropdownPosition.left}px`,
+                      width: `${dropdownPosition.width}px`,
+                      maxHeight: `${dropdownPosition.maxHeight}px`,
+                    }
+                  : {
+                      top: `${dropdownPosition.top}px`,
+                      left: `${dropdownPosition.left}px`,
+                      width: `${dropdownPosition.width}px`,
+                      maxHeight: `${dropdownPosition.maxHeight}px`,
+                    }
+              }
             >
               <ul className="py-1">
                 {options.map((o) => {

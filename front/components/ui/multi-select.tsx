@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '@/lib/utils'
+import { computeDropdownPosition, type DropdownPosition } from '@/lib/dropdown-position'
 
 export interface MultiSelectOption {
   id?: number | string
@@ -32,7 +33,9 @@ export function MultiSelect({
   const wrapperRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
-  const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0, width: 0 })
+  const [dropdownPosition, setDropdownPosition] = useState<DropdownPosition>({
+    placement: 'down', top: 0, left: 0, width: 0, maxHeight: 320,
+  })
 
   useEffect(() => {
     setMounted(true)
@@ -40,12 +43,7 @@ export function MultiSelect({
 
   const updatePosition = useCallback(() => {
     if (buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect()
-      setDropdownPosition({
-        top: rect.bottom + 8,
-        left: rect.left,
-        width: rect.width,
-      })
+      setDropdownPosition(computeDropdownPosition(buttonRef.current))
     }
   }, [])
 
@@ -119,11 +117,21 @@ export function MultiSelect({
         <div
           ref={dropdownRef}
           className="dropdown-panel p-2"
-          style={{
-            top: `${dropdownPosition.top}px`,
-            left: `${dropdownPosition.left}px`,
-            width: `${dropdownPosition.width}px`,
-          }}
+          style={
+            dropdownPosition.placement === 'up'
+              ? {
+                  bottom: `${dropdownPosition.bottom}px`,
+                  left: `${dropdownPosition.left}px`,
+                  width: `${dropdownPosition.width}px`,
+                  maxHeight: `${dropdownPosition.maxHeight}px`,
+                }
+              : {
+                  top: `${dropdownPosition.top}px`,
+                  left: `${dropdownPosition.left}px`,
+                  width: `${dropdownPosition.width}px`,
+                  maxHeight: `${dropdownPosition.maxHeight}px`,
+                }
+          }
         >
           <div className="flex flex-col gap-2">
             {options.map((opt) => {

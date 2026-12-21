@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { CityPicker } from '@/components/ui/city-picker'
 import { Select } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
@@ -75,8 +76,6 @@ export default function BossPage() {
   const [keywordsDisplay, setKeywordsDisplay] = useState<string>('')
   // 多选选中的代码集合（按括号列表保存）
   const [selectedCity, setSelectedCity] = useState<string[]>(['0'])
-  // 城市多选的搜索过滤词（城市选项有 370+ 条，直接铺开会很难找）
-  const [cityQuery, setCityQuery] = useState('')
   const [selectedIndustry, setSelectedIndustry] = useState<string[]>([])
   const [selectedExperience, setSelectedExperience] = useState<string[]>([])
   const [selectedDegree, setSelectedDegree] = useState<string[]>([])
@@ -732,36 +731,12 @@ export default function BossPage() {
                       已选 {selectedCity.includes('0') ? '不限' : selectedCity.length + ' 个'}
                     </span>
                   </div>
-                  <Input
-                    value={cityQuery}
-                    onChange={(e) => setCityQuery(e.target.value)}
-                    placeholder="搜索城市，例如：北京 / 杭州"
+                  <CityPicker
+                    options={options.city}
+                    isActive={(city) => selectedCity.includes(city.code)}
+                    onToggle={(city) => toggleCityCode(city.code)}
+                    hint="可多选：每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮"
                   />
-                  <div className="flex flex-wrap gap-2 max-h-56 overflow-auto rounded-lg border border-input p-3">
-                    {options.city
-                      .filter((c) => !cityQuery.trim() || c.name.includes(cityQuery.trim()))
-                      .map((city) => {
-                        const active = selectedCity.includes(city.code)
-                        return (
-                          <button
-                            key={city.id}
-                            type="button"
-                            onClick={() => toggleCityCode(city.code)}
-                            className={
-                              'rounded-full px-3 py-1 text-xs transition-colors border ' +
-                              (active
-                                ? 'bg-teal-500 text-white border-teal-500'
-                                : 'bg-transparent text-muted-foreground border-input hover:border-teal-400')
-                            }
-                          >
-                            {city.name}
-                          </button>
-                        )
-                      })}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    可多选：每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮
-                  </p>
                 </div>
 
               <div className="space-y-2">

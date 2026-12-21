@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { CityPicker } from '@/components/ui/city-picker'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
@@ -533,30 +534,17 @@ export default function ZhilianPage() {
                 </div>
                 <div className="space-y-2 md:col-span-2">
                   <Label>城市（可多选）</Label>
-                  <div className="flex flex-wrap gap-2 max-h-40 overflow-auto rounded-lg border border-input p-3">
-                    {options.city.map((o) => {
+                  <CityPicker
+                    options={options.city}
+                    isActive={(o) => {
                       const picked = (config.cityCode || '').split(',').map((x) => x.trim()).filter(Boolean)
-                      const active = o.code === '0' ? picked.length === 0 || picked.includes('0') : picked.includes(o.code)
-                      return (
-                        <button
-                          key={o.code}
-                          type="button"
-                          onClick={() => toggleCity(o.code)}
-                          className={
-                            'rounded-full px-3 py-1 text-xs transition-colors border ' +
-                            (active
-                              ? 'bg-teal-500 text-white border-teal-500'
-                              : 'bg-transparent text-muted-foreground border-input hover:border-teal-400')
-                          }
-                        >
-                          {o.name}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮
-                  </p>
+                      return o.code === '0'
+                        ? picked.length === 0 || picked.includes('0')
+                        : picked.includes(o.code)
+                    }}
+                    onToggle={(o) => toggleCity(o.code)}
+                    hint="选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮"
+                  />
                 </div>
               </div>
             </CardContent>

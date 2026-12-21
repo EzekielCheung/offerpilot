@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { CityPicker } from '@/components/ui/city-picker'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
@@ -620,22 +621,12 @@ export default function LiepinPage() {
                     placeholder="城市码或城市名，多个用逗号分隔，例如：410,050020"
                   />
                 ) : (
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {options.city.map((city) => {
-                      const active = splitValues(config.city).includes(city.name)
-                      return (
-                        <Button
-                          key={city.id}
-                          type="button"
-                          size="sm"
-                          variant={active ? 'default' : 'outline'}
-                          onClick={() => updateCitySelection(toggleValue(config.city, city.name))}
-                        >
-                          {city.name}
-                        </Button>
-                      )
-                    })}
-                  </div>
+                  <CityPicker
+                    options={options.city}
+                    isActive={(city) => splitValues(config.city).includes(city.name)}
+                    onToggle={(city) => updateCitySelection(toggleValue(config.city, city.name))}
+                    hint="可多选：每个城市各跑一轮关键词；选「全国」= 不限，只跑一轮"
+                  />
                 )}
                 <p className="text-xs text-muted-foreground">
                   {isCustomCity
