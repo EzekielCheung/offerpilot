@@ -55,7 +55,13 @@ class JobRelevanceTest {
                 "单片机开发工程师",
                 "硬件开发工程师",
                 "Python实施工程师",
-                "技术专员（售前）"
+                "技术专员（售前）",
+                // 2026-12-21 新增：JD 确认实测误放行的算法细分方向
+                "功能安全开发工程师",
+                "slam算法工程师",
+                "智能感知算法工程师",
+                "人工智能导航算法工程师",
+                "算法工程师（边缘智能方向）"
         };
         for (String title : titles) {
             assertFalse(JobRelevance.needsAiContext(title),
@@ -118,5 +124,66 @@ class JobRelevanceTest {
         assertNull(JobRelevance.directionSkipReason("大模型应用开发", DEFAULT_DIRECTIONS));
         assertNull(JobRelevance.directionSkipReason("NC开发工程师", List.of()));
         assertNull(JobRelevance.directionSkipReason("", DEFAULT_DIRECTIONS));
+    }
+
+    // ===================== 2026-12-21：角色排除 + 非 Python 语言 + 空白归一化 =====================
+
+    @Test
+    @DisplayName("方向词命中但岗位角色不对口：产品/经理/设计师/主播/合伙人/测试/总助等一律拦掉")
+    void roleTitlesAreBlockedEvenIfDirectionWordMatches() {
+        String[] titles = {
+                "AI应用经理",
+                "AI产品经理（企业AI应用方向）8-1.2W",
+                "AI产品经理（智能体方向）-长春",
+                "AI应用产品经理",
+                "Z平面设计师AI应用能力强6000+社保+提成",
+                "AI应用落地经理【电商】",
+                "高薪诚聘AI Agent产品经理FDE合伙人",
+                "产品经理（AI智能体）",
+                "软件产品-AI agent工程师-智能体-杭州",
+                "AI智能体项目负责人",
+                "融资经理（智能体方向）",
+                "Ai智能体城市合伙人",
+                "急招Ai主播（智能体教学/知识付费等）",
+                "AI Agent开发总助",
+                "测试工程师（大模型方向）",
+                "业务数据分析师（AI应用方向）​",
+                "python开发组长"
+        };
+        for (String title : titles) {
+            String reason = JobRelevance.directionSkipReason(title, DEFAULT_DIRECTIONS);
+            assertTrue(reason != null && reason.startsWith("岗位方向无关【角色："), "应被角色词拦截: " + title + " -> " + reason);
+        }
+        // 角色排除出的原因不在 JD 确认豁免清单里，智联也不会把它救回来
+        assertFalse(JobRelevance.shouldExemptForJdConfirm("岗位方向无关【角色：产品】"));
+    }
+
+    @Test
+    @DisplayName("方向词命中但标题明确写了非 Python 语言：照样拦掉（java 开发 AI 岗位也不投）")
+    void nonPythonLanguageTitlesAreBlockedEvenIfDirectionWordMatches() {
+        assertTrue(JobRelevance.directionSkipReason("java开发（AI智能体开发）需要现场面试", DEFAULT_DIRECTIONS)
+                .startsWith("岗位需非 Python 语言【java】"));
+        assertTrue(JobRelevance.directionSkipReason("AI应用工程师（Java）", DEFAULT_DIRECTIONS)
+                .startsWith("岗位需非 Python 语言"));
+        assertTrue(JobRelevance.directionSkipReason("大模型平台开发（C++）", DEFAULT_DIRECTIONS)
+                .startsWith("岗位需非 Python 语言"));
+        assertTrue(JobRelevance.directionSkipReason("AI应用前端开发工程师", DEFAULT_DIRECTIONS)
+                .startsWith("岗位需非 Python 语言"));
+        // 正常 Python/Agent 岗不受影响
+        assertNull(JobRelevance.directionSkipReason("AI Agent开发工程师", DEFAULT_DIRECTIONS));
+        assertNull(JobRelevance.directionSkipReason("Python大模型应用开发", DEFAULT_DIRECTIONS));
+    }
+
+    @Test
+    @DisplayName("方向词匹配做去空白归一化：AI 应用 / AI 开发 这类带空格标题不再被误杀")
+    void directionGateIgnoresWhitespace() {
+        assertNull(JobRelevance.directionSkipReason("AI 应用工程师", DEFAULT_DIRECTIONS));
+        assertNull(JobRelevance.directionSkipReason("AI 应用算法工程师（短剧生产工具方向）", DEFAULT_DIRECTIONS));
+        assertNull(JobRelevance.directionSkipReason("AI 应用解决方案工程师(J10387)", DEFAULT_DIRECTIONS));
+        assertNull(JobRelevance.directionSkipReason("AI Agent 应用开发工程师（LLM+数据中台）", DEFAULT_DIRECTIONS));
+        // 归一化不能让非开发角色混进来
+        assertTrue(JobRelevance.directionSkipReason("AI 产品经理", DEFAULT_DIRECTIONS).startsWith("岗位方向无关【角色："));
+        // 带空格的类型词也要命中
+        assertNull(JobRelevance.directionSkipReason("工程师（AI 应用）", List.of("AI 应用")));
     }
 }

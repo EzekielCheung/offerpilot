@@ -91,6 +91,9 @@ public final class JobRelevance {
             "catia", "nc", "erp", "eap", "wms", "plm", "pdm", "mes", "sap", "oa",
             // 视觉 / 智驾 / 机器人等算法细分方向
             "视觉", "图像", "智驾", "自动驾驶", "机器人",
+            // 2026-12-21 补：JD 确认实测误放行的算法细分方向
+            // （功能安全靠 JD「知识库」放行，SLAM 靠「人工智能等相关专业」放行）
+            "slam", "导航", "感知", "功能安全", "边缘智能", "边缘计算",
             // 硬件 / 嵌入式
             "嵌入式", "单片机", "mcu", "驱动", "硬件"
     );
@@ -100,12 +103,40 @@ public final class JobRelevance {
      *
      * <p>刻意不包含「算法」「全栈」「推理」「部署」这类泛工程词 —— 那正是要靠 JD 区分的。
      * 也不包含裸 "ai"，避免「AI应用专员」靠两个字母绕过 JD 确认。</p>
+     *
+     * <p>2026-12-21 降噪：移除「知识库」「人工智能」两个弱词 ——
+     * 实测「功能安全开发工程师」JD 里只有"沉淀功能安全知识库"命中「知识库」、
+     * 「slam算法工程师」JD 里只有"计算机、电子、自动化、人工智能等相关专业"命中「人工智能」，
+     * 但两者都不是大模型/Agent 开发岗。真做 LLM/RAG 的 JD 一般都会同时出现
+     * 大模型/LLM/Agent/RAG/向量/微调/提示词等强词，去掉这两个弱词不会漏掉对口岗。</p>
      */
     private static final List<String> STRONG_AI = List.of(
             "大模型", "llm", "大语言", "agent", "智能体", "rag", "检索增强",
-            "知识库", "向量", "微调", "提示词", "prompt", "多模态", "生成式",
-            "aigc", "人工智能", "ai应用", "ai开发", "ai工程师", "ai engineer",
+            "向量", "微调", "提示词", "prompt", "多模态", "生成式",
+            "aigc", "ai应用", "ai开发", "ai工程师", "ai engineer",
             "llmops", "mcp", "langchain", "dify"
+    );
+
+    /**
+     * 方向白名单前的角色/职能排除词（2026-12-21 新增）。
+     *
+     * <p><b>为什么需要：</b>方向白名单只判断标题里有没有方向词，不管岗位角色 ——
+     * 12-18 的投递里「AI产品经理」「Z平面设计师AI应用能力强」「急招Ai主播（智能体教学）」
+     * 「融资经理（智能体方向）」「AI智能体项目负责人」「AI Agent开发总助」「测试工程师（大模型方向）」
+     * 都因为标题含「AI应用 / 智能体 / Agent / 大模型」被直接放行。
+     * 这些角色词不拦，白名单等于只挡没蹭到关键词的岗位。</p>
+     *
+     * <p>命中后返回「岗位方向无关【角色】」类原因，这个原因<b>不在</b>
+     * {@link #shouldExemptForJdConfirm} 的豁免清单里，所以智联的 JD 二次确认也不会把它救回来。</p>
+     */
+    private static final List<String> ROLE_EXCLUDE_TITLE = List.of(
+            // 产品 / 管理 / 项目负责
+            "产品", "经理", "总监", "主管", "总助", "助理", "负责人", "组长",
+            // 非开发职能
+            "设计师", "美工", "主播", "讲师", "教师", "训练师",
+            "融资", "销售", "运营", "测试", "分析师", "顾问", "客服", "编辑",
+            // 合作 / 渠道类
+            "合伙人", "代理商", "招商"
     );
 
 
@@ -141,12 +172,30 @@ public final class JobRelevance {
             // 标题读不到就放行：宁可交给后续环节（JD/黑名单）再判，也不在这里误杀
             return null;
         }
-        String t = jobTitle.toLowerCase();
+        String t = normalize(jobTitle);
+
+        // 2026-12-21 补：方向白名单前先拦非开发角色（产品/经理/设计师/主播/合伙人/测试/总助…）。
+        // 只看标题有没有方向词会把「AI产品经理」「急招Ai主播（智能体教学）」一并放行。
+        String role = firstHit(t, ROLE_EXCLUDE_TITLE);
+        if (role != null) {
+            return "岗位方向无关【角色：" + role + "】";
+        }
+
+        // 2026-12-21 补：用户只会 Python，标题明确写了其他语言的岗位，即使蹭到方向词也不投
+        // （例如 Boss 12-18 投出的「java开发（AI智能体开发）需要现场面试」）。
+        // 之前 NON_PYTHON_LANG 只在 needsAiContext 里判，白名单直通的岗位绕过了这道检查。
+        String lang = firstHitToken(t, NON_PYTHON_LANG);
+        if (lang != null) {
+            return "岗位需非 Python 语言【" + lang + "】";
+        }
+
+        // 方向词同样做去空白 + 小写归一化：「AI 应用工程师」里的 "ai 应用" 要能匹配配置里的 "AI应用"
         for (String d : directions) {
             if (d == null || d.isBlank()) {
                 continue;
             }
-            if (t.contains(d.trim().toLowerCase())) {
+            String nd = normalize(d);
+            if (!nd.isEmpty() && t.contains(nd)) {
                 return null;
             }
         }
@@ -228,30 +277,28 @@ public final class JobRelevance {
 
     /** 文本是否命中词库中任意一个词（调用方已把文本归一化） */
     private static boolean containsAny(String text, List<String> words) {
-        for (String w : words) {
-            if (text.contains(w)) {
-                return true;
-            }
-        }
-        return false;
+        return firstHit(text, words) != null;
     }
 
-    /**
-     * 命中词库中任意一个词，但纯 ASCII 词要求左右不能紧挨着英文字母（调用方已把文本归一化）。
-     *
-     * <p>用于排除词表里的短英文缩写（nc / oa / mes / web 等）：标题里中文和英文常常直接
-     * 连写（如「NC开发工程师」归一化成「nc开发工程师」），普通 contains 够用，但会把
-     * advance / roadmap / times 这类普通单词里的字母片段误当成缩写命中。要求左右不是
-     * 英文字母后，「nc开发工程师」「OA系统」「web3开发」仍能命中，而无关单词不会误伤。</p>
-     */
-    private static boolean containsAnyToken(String text, List<String> words) {
+    /** 返回文本命中的第一个词（调用方已把文本归一化），未命中返回 null */
+    private static String firstHit(String text, List<String> words) {
+        for (String w : words) {
+            if (w != null && !w.isEmpty() && text.contains(w)) {
+                return w;
+            }
+        }
+        return null;
+    }
+
+    /** 同 {@link #firstHitToken}，返回命中的词；未命中返回 null */
+    private static String firstHitToken(String text, List<String> words) {
         for (String w : words) {
             if (w == null || w.isEmpty()) {
                 continue;
             }
             if (!isAsciiToken(w)) {
                 if (text.contains(w)) {
-                    return true;
+                    return w;
                 }
                 continue;
             }
@@ -265,12 +312,24 @@ public final class JobRelevance {
                 boolean leftOk = idx == 0 || !isAsciiLetter(text.charAt(idx - 1));
                 boolean rightOk = end >= text.length() || !isAsciiLetter(text.charAt(end));
                 if (leftOk && rightOk) {
-                    return true;
+                    return w;
                 }
                 from = idx + 1;
             }
         }
-        return false;
+        return null;
+    }
+
+    /**
+     * 命中词库中任意一个词，但纯 ASCII 词要求左右不能紧挨着英文字母（调用方已把文本归一化）。
+     *
+     * <p>用于排除词表里的短英文缩写（nc / oa / mes / web 等）：标题里中文和英文常常直接
+     * 连写（如「NC开发工程师」归一化成「nc开发工程师」），普通 contains 够用，但会把
+     * advance / roadmap / times 这类普通单词里的字母片段误当成缩写命中。要求左右不是
+     * 英文字母后，「nc开发工程师」「OA系统」「web3开发」仍能命中，而无关单词不会误伤。</p>
+     */
+    private static boolean containsAnyToken(String text, List<String> words) {
+        return firstHitToken(text, words) != null;
     }
 
     private static boolean isAsciiToken(String w) {

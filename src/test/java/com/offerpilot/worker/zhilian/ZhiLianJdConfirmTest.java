@@ -95,4 +95,18 @@ class ZhiLianJdConfirmTest {
         assertNull(ZhiLian.jdConfirmSkipReason("岗位职责：负责大模型应用与 Agent 平台开发"));
         assertNull(ZhiLian.jdConfirmSkipReason("参与 RAG 知识库与智能体工作流建设"));
     }
+
+    @Test
+    @DisplayName("弱词降噪：JD 只出现「知识库」或「人工智能等相关专业」不再算 AI 信号")
+    void weakWordsAloneNoLongerPassJdConfirm() {
+        // 12-18 实测误放行：功能安全开发工程师 JD 只有「沉淀功能安全知识库」
+        assertEquals("JD无AI信号", ZhiLian.jdConfirmSkipReason(
+                "负责智能底盘转向系统功能安全全生命周期管理，满足ISO26262；沉淀功能安全知识库、规范，对内对外培训赋能"));
+        // 12-18 实测误放行：slam算法工程师 JD 只在任职要求写了「人工智能等相关专业」
+        assertEquals("JD无AI信号", ZhiLian.jdConfirmSkipReason(
+                "负责基于激光雷达、视觉、多传感器融合的SLAM算法开发；任职要求：计算机、电子、自动化、人工智能等相关专业"));
+        // 真正的 LLM/RAG 岗位仍能命中强词
+        assertNull(ZhiLian.jdConfirmSkipReason(
+                "负责基于大模型的知识库问答系统建设，使用 LangChain 与 RAG 检索增强"));
+    }
 }
