@@ -33,16 +33,16 @@ $failures = New-Object System.Collections.Generic.List[string]
 # ---------- pip 国内镜像源 ----------
 # 按顺序尝试国内镜像，某个源失败时自动切换下一个
 $script:PipMirrors = @(
+    'https://mirrors.cloud.tencent.com/pypi/simple',
     'https://pypi.tuna.tsinghua.edu.cn/simple',
-    'https://mirrors.aliyun.com/pypi/simple/',
-    'https://mirrors.cloud.tencent.com/pypi/simple'
+    'https://mirrors.aliyun.com/pypi/simple/'
 )
 
 function Install-PipPackages {
     param([string]$PythonExe, [string[]]$PipArgs, [string]$Label)
     foreach ($mirror in $script:PipMirrors) {
         Info "通过国内镜像安装 ${Label}：$mirror"
-        & $PythonExe -m pip install --disable-pip-version-check --timeout 60 --retries 2 -i $mirror @PipArgs
+        & $PythonExe -u -m pip install --disable-pip-version-check --timeout 60 --retries 2 -i $mirror @PipArgs | Out-Host
         if ($LASTEXITCODE -eq 0) { return $true }
         Warn "镜像源 $mirror 安装失败（exit=$LASTEXITCODE），尝试下一个镜像源..."
     }
@@ -275,7 +275,7 @@ if ($venvOk) {
                 Info "pip install -r requirements-ai.txt（BGE / LangGraph / 简历解析 / OCR）..."
                 if (-not (Install-PipPackages -PythonExe $venvPython -PipArgs @('-r', $aiReqFile) -Label 'AI 依赖')) {
                     Fail "AI 依赖安装失败，AI 匹配将降级本地规则"
-                    Info "可手动执行：.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-ai.txt"
+                    Info "可手动执行：.\.venv\Scripts\python.exe -m pip install -i https://mirrors.cloud.tencent.com/pypi/simple -r requirements-ai.txt"
                     $failures.Add('AI 依赖')
                 } else {
                     Ok "Python 依赖已安装（含 AI 匹配依赖）"

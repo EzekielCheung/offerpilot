@@ -85,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\setup-env.ps1
 
 1. 检测 Python 3.11+（缺失时尝试通过 `winget` 安装）；
 2. 创建虚拟环境 `.venv`；
-3. 通过国内镜像源（清华 / 阿里云 / 腾讯云，失败自动切换）安装 `requirements.txt` 与 `requirements-ai.txt` 中的依赖；
+3. 通过国内镜像源（腾讯云 / 清华 / 阿里云，失败自动切换）安装 `requirements.txt` 与 `requirements-ai.txt` 中的依赖；
 4. 若 `db/offerpilot.db` 不存在，则从 `offerpilot.db.template` 复制创建；
 5. 检查本机 Edge / Chrome 浏览器，必要时安装 Patchright 自带的 Chromium；
 6. 执行语法编译、模块导入与静态页面检查；
@@ -101,8 +101,8 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 # 安装依赖
-.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-ai.txt
+.\.venv\Scripts\python.exe -m pip install -i https://mirrors.cloud.tencent.com/pypi/simple -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -i https://mirrors.cloud.tencent.com/pypi/simple -r requirements-ai.txt
 
 # 启动服务
 .\.venv\Scripts\python.exe run.py
@@ -206,7 +206,7 @@ prepare_job → bge_retrieve → llm_judge（可选）→ route
 ## 测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -i https://mirrors.cloud.tencent.com/pypi/simple -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
