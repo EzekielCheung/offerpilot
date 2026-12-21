@@ -383,11 +383,44 @@ class ZhiLian:
 
     # ==================== 消息中心自动整理黑名单 ====================
 
-    def sync_blacklist_from_chats(self) -> int:
-        """扫描智联消息中心，把平台标记为「不合适」的会话对应的公司写进黑名单。
+    @staticmethod
+    def _read_chat_session_message(item, company: str = "", job: str = "") -> str:
+        """读取智联会话列表项里的最后一条消息文本，供拒绝话术判定使用。"""
+        selectors = (
+            ".im-session-item__last-msg",
+            ".im-session-item__last-message",
+            ".im-session-item__message",
+            ".im-session-item__desc",
+            ".im-session-item__preview",
+            "[class*='last-msg']",
+            "[class*='last-message']",
+        )
+        for sel in selectors:
+            try:
+                el = item.locator(sel)
+                if el.count() > 0:
+                    text = (el.first.text_content() or "").strip()
+                    if text:
+                        return text
+            except Exception:
+                continue
+        # 页面结构变化导致找不到专用选择器时，退化为读取整条会话文本并去掉公司/岗位名
+        try:
+            raw = item.inner_text() or ""
+            if company:
+                raw = raw.replace(company, " ")
+            if job:
+                raw = raw.replace(job, " ")
+            return re.sub(r"\s+", " ", raw).strip()
+        except Exception:
+            return ""
 
-        与猎聘不同，智联的消息页（i.zhaopin.com/im）有平台自带的分类标签：
-        全部 / 未读 / 新招呼 / 沟通中 / 不合适。直接读「不合适」这个分类。
+    def sync_blacklist_from_chats(self) -> int:
+        """扫描智联消息中心，把 HR 明确拒绝过的公司写进黑名单。
+
+        消息页（i.zhaopin.com/im）有平台自带的「不合适」分类标签，但平台分类
+        不一定等于 HR 明确拒绝（例如岗位不匹配、长时间未回复都可能被归进去），
+        因此这里和猎聘保持一致：只有会话最后一条消息命中拒绝话术才写入黑名单。
 
         所有异常都吞掉：拉黑失败不该让一次成功的投递变成失败。
 
@@ -428,7 +461,7 @@ class ZhiLian:
                 log.info("[智联]「不合适」分类下没有会话")
                 self.send_progress("消息中心里没有被标记为不合适的公司", None, None)
                 return 0
-            log.info("[智联]「不合适」分类共 %d 条会话，开始写入黑名单", count)
+            log.info("[智联]「不合适」分类共 %d 条会话，逐条检查是否有明确拒绝话术", count)
 
             existing = (
                 self.blacklist_service.get_companies(PLATFORM_ZHILIAN)
@@ -447,6 +480,23 @@ class ZhiLian:
                     if not reject_phrases.is_usable_company_name(company):
                         continue
 
+                    job = ""
+                    try:
+                        job_el = item.locator(".im-session-item__job")
+                        if job_el.count() > 0:
+                            job = (job_el.first.text_content() or "").strip()
+                    except Exception as e:
+                        log.debug("[智联] 读取会话岗位名失败（不影响判定）: %s", e)
+
+                    message = self._read_chat_session_message(item, company, job)
+                    # 与猎聘对齐：只有聊天记录里出现明确拒绝话术才拉黑
+                    if not reject_phrases.is_rejection(message):
+                        log.debug(
+                            "[智联] 会话未出现明确拒绝话术，跳过：%s（%s）最后消息：%s",
+                            company, job, message,
+                        )
+                        continue
+
                     if any(
                         v is not None and (v in company or company in v)
                         for v in existing
@@ -458,21 +508,14 @@ class ZhiLian:
                         and self.blacklist_service.add(PLATFORM_ZHILIAN, TYPE_COMPANY, company)
                     ):
                         added += 1
-                        job = ""
-                        try:
-                            job_el = item.locator(".im-session-item__job")
-                            job = (job_el.first.text_content() or "") if job_el.count() > 0 else ""
-                        except Exception as e:
-                            # 岗位名只用于日志展示，读不到不影响拉黑本身，但留条 debug 便于对账
-                            log.debug("[智联] 读取黑名单会话岗位名失败（不影响拉黑）: %s", e)
-                        log.info("[智联] 自动加入黑名单：%s（岗位：%s）", company, job)
+                        log.info("[智联] 自动加入黑名单：%s（回复：%s）", company, message)
                 except Exception as e:
                     log.debug("[智联] 解析第 %s 条会话失败：%s", i, e)
 
             msg = (
-                "黑名单已更新：新增 %d 家被标记为不合适的公司" % added
+                "黑名单已更新：新增 %d 家聊天记录明确拒绝的公司" % added
                 if added > 0
-                else "没有新的不合适记录，黑名单未变更"
+                else "聊天记录里没有新的明确拒绝信息，黑名单未变更"
             )
             self.send_progress(msg, None, None)
 

@@ -472,13 +472,41 @@ class Boss:
     # ==================== 从聊天记录更新黑名单 ====================
 
     def update_blacklist_from_chats(self) -> Dict[str, Set[str]]:
-        """更新黑名单（从聊天记录中）。"""
-        self.page.goto("https://www.zhipin.com/web/geek/chat")
-        sleep(3)
+        """扫描 Boss 聊天列表，把 HR 明确拒绝过的公司写进黑名单。
+
+        与猎聘 / 智联保持一致：只有最后一条消息命中拒绝话术才拉黑，
+        不会因为会话被归档或平台分类就整公司拉黑。
+        """
+        if self.page is None:
+            log.warning("[Boss] 页面不可用，跳过聊天记录扫描")
+            return {
+                "blackCompanies": set(self._black_companies or set()),
+                "blackRecruiters": set(self._black_recruiters or set()),
+                "blackJobs": set(self._black_jobs or set()),
+            }
+        if self._black_companies is None:
+            try:
+                self._black_companies = set(self.boss_service.get_black_companies())
+            except Exception:
+                self._black_companies = set()
+        try:
+            self._progress("正在扫描 Boss 聊天记录，自动整理黑名单…", 0, 0)
+            self.page.goto("https://www.zhipin.com/web/geek/chat", timeout=30000, wait_until="domcontentloaded")
+            sleep(3)
+        except Exception as e:
+            log.warning("[Boss] 打开聊天页失败，跳过黑名单扫描：%s", e)
+            return {
+                "blackCompanies": set(self._black_companies or set()),
+                "blackRecruiters": set(self._black_recruiters or set()),
+                "blackJobs": set(self._black_jobs or set()),
+            }
 
         new_blacklist_count = 0
         should_break = False
-        while not should_break:
+        scroll_rounds = 0
+        last_item_count = -1
+        stalled_rounds = 0
+        while not should_break and scroll_rounds < 30:
             try:
                 bottom_locator = self.page.locator(FINISHED_TEXT)
                 if bottom_locator.count() > 0 and bottom_locator.text_content() == "没有更多了":
@@ -488,6 +516,13 @@ class Boss:
 
             items = self.page.locator(CHAT_LIST_ITEM)
             item_count = items.count()
+            if item_count == last_item_count:
+                stalled_rounds += 1
+            else:
+                stalled_rounds = 0
+                last_item_count = item_count
+            if stalled_rounds >= 2:
+                break
 
             for i in range(item_count):
                 try:
@@ -526,27 +561,35 @@ class Boss:
                                 if self._black_companies is None:
                                     self._black_companies = set()
                                 self._black_companies.add(cleaned)
-                                # 保存到数据库
+                                # 保存到数据库（统一黑名单）
                                 self.boss_service.add_blacklist("boss", "company", cleaned)
                                 new_blacklist_count += 1
-                                log.info("黑名单公司：【%s】，信息：【%s】", cleaned, message)
+                                log.info("[Boss] 自动加入黑名单：%s（回复：%s）", cleaned, message)
                 except Exception as e:
                     log.error("寻找黑名单公司异常...: %s", e)
 
+            if should_break:
+                break
+            scroll_rounds += 1
             try:
                 scroll_element = self.page.locator(SCROLL_LOAD_MORE)
                 if scroll_element.count() > 0:
                     scroll_element.scroll_into_view_if_needed()
                 else:
                     self.page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                sleep(1)
             except Exception as e:
                 log.error("滚动元素出错: %s", e)
                 break
         log.info(
-            "黑名单公司数量：%d，本次新增：%d",
+            "[Boss] 黑名单公司数量：%d，本次新增：%d",
             len(self._black_companies) if self._black_companies is not None else 0,
             new_blacklist_count,
         )
+        if new_blacklist_count > 0:
+            self._progress("黑名单已更新：新增 %d 家聊天记录明确拒绝的公司" % new_blacklist_count, 0, 0)
+        else:
+            self._progress("聊天记录里没有新的明确拒绝信息，黑名单未变更", 0, 0)
 
         result: Dict[str, Set[str]] = {}
         result["blackCompanies"] = set(self._black_companies) if self._black_companies is not None else set()

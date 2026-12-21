@@ -143,8 +143,24 @@ class BossJobService(AbstractJobService):
         return f"投递任务完成，共 {ctx.rounds_done} 轮、共发起{ctx.total_delivered}个聊天{dedup_note}"
 
     def after_delivery(self, page, config, progress) -> None:
-        # Boss 不在投递收尾时扫聊天记录
-        pass
+        """投递结束后扫描聊天记录：只把 HR 明确拒绝的公司加入黑名单。"""
+        try:
+            from app.workers.boss.boss import Boss
+            deps = self._deps()
+            scanner = Boss(
+                boss_service=self._boss_svc(),
+                cursor_service=deps.get_task_cursor_service(),
+                playwright_manager=self._playwright_manager,
+                risk_config=deps.get_risk_config(),
+                local_filter_service=self._local_filter_service or deps.get_local_filter_service(),
+                match_service=deps.get_job_match_service(),
+            )
+            scanner.page = page
+            scanner.progress_callback = _make_progress_callback(PLATFORM, progress)
+            scanner.should_stop_callback = lambda: False
+            self._playwright_manager.call_on_playwright(PLATFORM, scanner.update_blacklist_from_chats)
+        except Exception as exc:
+            log.warning("Boss 聊天记录黑名单扫描失败（不影响投递结果）: %s", exc)
 
     def after_stop_signal(self) -> None:
         def watchdog():
