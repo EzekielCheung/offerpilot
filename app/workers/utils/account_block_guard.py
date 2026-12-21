@@ -10,7 +10,7 @@ from typing import Optional
 log = logging.getLogger(__name__)
 
 _BLOCK_URL_MARKS = {
-    "boss": ["/web/passport/zp/403", "403.html", "code=32"],
+    "boss": ["/web/passport/zp/403", "/web/passport/zp/deny", "403.html", "code=32"],
     "liepin": ["403.html", "/403", "access-denied", "access_denied", "no-permission", "forbidden"],
     "zhilian": ["403.html", "/403", "access-denied", "access_denied", "no-permission", "forbidden"],
 }
@@ -19,9 +19,13 @@ _VERIFY_URL_MARKS = ["verify", "captcha", "safe.liepin.com", "security-check"]
 
 _BLOCK_TEXTS = [
     "账号存在异常行为", "账户存在异常行为",
+    "账号存在风险", "账户存在风险", "您的账号存在风险",
     "已被限制访问", "被限制访问", "暂时无法访问",
     "账号存在异常", "账户存在异常",
     "账号已被封禁", "账户已被封禁",
+    "账号已被限制", "账户已被限制",
+    "已被限制登录", "限制登录",
+    "系统检测到异常", "系统检测到您的账号",
     "访问受限", "禁止访问",
 ]
 
@@ -31,6 +35,10 @@ _RESTORE_TIME = re.compile(
     r"将于\s*(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?\s*"
     r"(\d{1,2})\s*[:：]\s*(\d{2})\s*(?:恢复|解除|解封)"
 )
+_RESTORE_RELATIVE = re.compile(
+    r"(\d+)\s*(分钟|小时|天)\s*(?:后|以后|之后)\s*(?:恢复|解除|解封)"
+)
+_RELATIVE_UNIT_MS = {"分钟": 60_000, "小时": 3_600_000, "天": 86_400_000}
 
 
 def is_blocked_url(platform: str, url: Optional[str]) -> bool:
@@ -96,6 +104,11 @@ def parse_restore_time_from_text(text: Optional[str]) -> int:
     try:
         m = _RESTORE_TIME.search(text)
         if not m:
+            rel = _RESTORE_RELATIVE.search(text)
+            if rel:
+                unit_ms = _RELATIVE_UNIT_MS.get(rel.group(2), 0)
+                if unit_ms > 0:
+                    return int(time.time() * 1000) + int(rel.group(1)) * unit_ms
             return 0
         shanghai = timezone(timedelta(hours=8))  # 中国无夏令时，固定 UTC+8 即可，避免依赖 tzdata
         until = datetime(

@@ -65,8 +65,13 @@ class PlatformStateStore:
                 "platform TEXT PRIMARY KEY, "
                 "until_ts INTEGER NOT NULL DEFAULT 0, "
                 "reason TEXT NOT NULL DEFAULT '')", path=self._path())
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS platform_cooldown ("
+                "platform TEXT PRIMARY KEY, "
+                "last_start_at INTEGER NOT NULL DEFAULT 0, "
+                "last_finish_at INTEGER NOT NULL DEFAULT 0)", path=self._path())
             self.migrate_legacy()
-            log.info("平台状态表已就绪（platform_run_state / platform_ban）")
+            log.info("平台状态表已就绪（platform_run_state / platform_ban / platform_cooldown）")
         except Exception as exc:
             log.warning("平台状态表初始化失败，沿用旧 config 存储: %s", exc)
 
@@ -169,6 +174,28 @@ class PlatformStateStore:
             db.execute("DELETE FROM platform_ban WHERE platform=?", (self._scope(platform),), path=self._path())
         except Exception as exc:
             log.debug("[%s] 清除结构化封禁冷却失败: %s", platform, exc)
+
+    # ----- 启停冷却（重启后仍然生效） -----
+
+    def save_cooldown(self, platform: str, last_start_at: int, last_finish_at: int) -> None:
+        try:
+            db.execute(
+                "INSERT OR REPLACE INTO platform_cooldown(platform,last_start_at,last_finish_at) VALUES(?,?,?)",
+                (self._scope(platform), int(last_start_at or 0), int(last_finish_at or 0)),
+                path=self._path())
+        except Exception as exc:
+            log.debug("[%s] 写结构化启停冷却失败: %s", platform, exc)
+
+    def read_cooldown(self, platform: str):
+        try:
+            row = db.query_one(
+                "SELECT last_start_at,last_finish_at FROM platform_cooldown WHERE platform=?",
+                (self._scope(platform),), path=self._path())
+            if row:
+                return _to_long(row.get("last_start_at")), _to_long(row.get("last_finish_at"))
+        except Exception as exc:
+            log.debug("[%s] 读结构化启停冷却失败: %s", platform, exc)
+        return None
 
 
 def _clamp(s: Optional[str]) -> str:

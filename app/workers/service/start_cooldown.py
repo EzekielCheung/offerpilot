@@ -78,14 +78,43 @@ class StartCooldown:
                     self.release(platform)
                     return False
             self._last_start_at[self._scope(platform)] = int(time.time() * 1000)
+            self._persist(platform)
             return True
         finally:
             self._acquiring.pop(platform, None)
+
+    def _persist(self, platform: str) -> None:
+        try:
+            key = self._scope(platform)
+            self._store().save_cooldown(
+                platform,
+                self._last_start_at.get(key, 0),
+                self._last_finish_at.get(key, 0),
+            )
+        except Exception as exc:
+            log.debug("[%s] 保存启停冷却失败（忽略）: %s", platform, exc)
+
+    def _hydrate(self, platform: str) -> None:
+        key = self._scope(platform)
+        if key in self._last_start_at or key in self._last_finish_at:
+            return
+        try:
+            row = self._store().read_cooldown(platform)
+        except Exception:
+            row = None
+        if not row:
+            return
+        last_start, last_finish = row
+        if last_start > 0:
+            self._last_start_at[key] = last_start
+        if last_finish > 0:
+            self._last_finish_at[key] = last_finish
 
     def remaining_wait_ms(self, platform: str) -> int:
         now = int(time.time() * 1000)
         wait = 0
         key = self._scope(platform)
+        self._hydrate(platform)
         last_start = self._last_start_at.get(key)
         if last_start is not None:
             elapsed = now - last_start
@@ -166,10 +195,13 @@ class StartCooldown:
             log.warning("[%s] 启动被冷却拦截：还需等待 %d 秒", platform, remain_sec)
             return f"{platform_name} 请 {remain_sec // 60} 分 {remain_sec % 60} 秒后再开始（频繁启停容易触发平台风控）"
         self._last_start_at[self._scope(platform)] = int(time.time() * 1000)
+        self._persist(platform)
         return None
 
     def mark_finished(self, platform: str) -> None:
         self._last_finish_at[self._scope(platform)] = int(time.time() * 1000)
+        self._persist(platform)
 
     def release(self, platform: str) -> None:
         self._last_start_at.pop(self._scope(platform), None)
+        self._persist(platform)

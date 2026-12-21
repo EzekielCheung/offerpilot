@@ -46,8 +46,41 @@ class RiskGuard:
     STRICT_BATCH_SIZE = 8
     STRICT_SCAN_WAIT_MIN_MS = 8_000
     STRICT_SCAN_WAIT_MAX_MS = 12_000
+    # 猎聘 / 智联的默认节奏比通用档更保守（仍可被 config 表里的 RISK_* 覆盖）
+    STANDARD_PLATFORM_DEFAULTS = {
+        "liepin": {
+            "job_min": 8_000,
+            "job_max": 16_000,
+            "page_min": 5_000,
+            "page_max": 10_000,
+            "keyword_min": 25_000,
+            "keyword_max": 40_000,
+            "batch_size": 12,
+            "batch_rest_min": 15 * 60 * 1000,
+            "batch_rest_max": 25 * 60 * 1000,
+        },
+        "zhilian": {
+            "job_min": 8_000,
+            "job_max": 16_000,
+            "page_min": 5_000,
+            "page_max": 10_000,
+            "keyword_min": 25_000,
+            "keyword_max": 40_000,
+            "batch_size": 12,
+            "batch_rest_min": 15 * 60 * 1000,
+            "batch_rest_max": 25 * 60 * 1000,
+        },
+    }
     FAIL_BACKOFF_THRESHOLD = 5
     FAIL_BACKOFF_MS = 60_000
+    FAIL_BACKOFF_MAX_MS = 10 * 60 * 1000
+    # 通过验证后先冷却一下再继续，避免立刻再次触发风控
+    VERIFY_PASS_COOLDOWN_MIN_MS = 15_000
+    VERIFY_PASS_COOLDOWN_MAX_MS = 30_000
+    # 岗位之间偶尔多停一会儿，打破完全均匀的节奏
+    MICRO_PAUSE_CHANCE = 0.08
+    MICRO_PAUSE_MIN_MS = 3_000
+    MICRO_PAUSE_MAX_MS = 9_000
     VERIFY_WAIT_CYCLE_MS = 60_000
     VERIFY_NOTIFY_INTERVAL_MS = 20_000
 
@@ -55,12 +88,35 @@ class RiskGuard:
         "账号行为异常",
         "安全验证",
         "人机验证",
+        "人机身份验证",
+        "安全校验",
+        "滑块验证",
         "滑动验证",
+        "拖动滑块",
+        "请按住滑块",
+        "滑动拼图",
+        "完成安全验证",
         "图形验证码",
         "访问验证",
         "操作过于频繁",
+        "访问过于频繁",
+        "请求过于频繁",
+        "访问频率过高",
         "请完成下方验证",
+        "请完成安全验证",
+        "点击完成验证",
     ]
+    VERIFY_URL_MARKS = (
+        "/captcha",
+        "captcha",
+        "verify",
+        "geetest",
+        "safe.liepin.com",
+        "safe.zhipin.com",
+        "safe.zhaopin.com",
+        "security-check",
+        "verify-slider",
+    )
     NORMAL_HOST_MARKS = {"liepin": "liepin.com", "boss": "zhipin.com", "zhilian": "zhaopin.com"}
     NEW_TAB_DETECT_AFTER_MS = 3_000
 
@@ -69,14 +125,23 @@ class RiskGuard:
         self.platform_name = platform_name
         cfg = cfg or {}
 
-        self.job_wait_min = _long(cfg, KEY_JOB_WAIT_MIN, self.JOB_WAIT_MIN_MS)
-        self.job_wait_max = _long(cfg, KEY_JOB_WAIT_MAX, self.JOB_WAIT_MAX_MS)
-        self.page_wait_min = _long(cfg, KEY_PAGE_WAIT_MIN, self.PAGE_WAIT_MIN_MS)
-        self.page_wait_max = _long(cfg, KEY_PAGE_WAIT_MAX, self.PAGE_WAIT_MAX_MS)
-        self.keyword_wait_min = _long(cfg, KEY_KEYWORD_WAIT_MIN, self.KEYWORD_WAIT_MIN_MS)
-        self.keyword_wait_max = _long(cfg, KEY_KEYWORD_WAIT_MAX, self.KEYWORD_WAIT_MAX_MS)
-        self.batch_rest_min = _long(cfg, KEY_BATCH_REST_MIN, self.BATCH_REST_MIN_MS)
-        self.batch_rest_max = _long(cfg, KEY_BATCH_REST_MAX, self.BATCH_REST_MAX_MS)
+        prof = self.STANDARD_PLATFORM_DEFAULTS.get(platform, {})
+        self.job_wait_min = _long(cfg, KEY_JOB_WAIT_MIN, prof.get("job_min", self.JOB_WAIT_MIN_MS))
+        self.job_wait_max = _long(cfg, KEY_JOB_WAIT_MAX, prof.get("job_max", self.JOB_WAIT_MAX_MS))
+        self.page_wait_min = _long(cfg, KEY_PAGE_WAIT_MIN, prof.get("page_min", self.PAGE_WAIT_MIN_MS))
+        self.page_wait_max = _long(cfg, KEY_PAGE_WAIT_MAX, prof.get("page_max", self.PAGE_WAIT_MAX_MS))
+        self.keyword_wait_min = _long(
+            cfg, KEY_KEYWORD_WAIT_MIN, prof.get("keyword_min", self.KEYWORD_WAIT_MIN_MS)
+        )
+        self.keyword_wait_max = _long(
+            cfg, KEY_KEYWORD_WAIT_MAX, prof.get("keyword_max", self.KEYWORD_WAIT_MAX_MS)
+        )
+        self.batch_rest_min = _long(
+            cfg, KEY_BATCH_REST_MIN, prof.get("batch_rest_min", self.BATCH_REST_MIN_MS)
+        )
+        self.batch_rest_max = _long(
+            cfg, KEY_BATCH_REST_MAX, prof.get("batch_rest_max", self.BATCH_REST_MAX_MS)
+        )
         self.fail_backoff_threshold = _int(cfg, KEY_FAIL_THRESHOLD, self.FAIL_BACKOFF_THRESHOLD)
         self.fail_backoff_ms = _long(cfg, KEY_FAIL_BACKOFF_MS, self.FAIL_BACKOFF_MS)
 
@@ -90,13 +155,14 @@ class RiskGuard:
         self.batch_size = (
             _int(cfg, KEY_STRICT_BATCH_SIZE, self.STRICT_BATCH_SIZE)
             if strict
-            else _int(cfg, KEY_BATCH_SIZE, self.BATCH_SIZE)
+            else _int(cfg, KEY_BATCH_SIZE, prof.get("batch_size", self.BATCH_SIZE))
         )
         self.scan_wait_min_ms = _long(cfg, KEY_SCAN_MIN, self.STRICT_SCAN_WAIT_MIN_MS) if strict else 0
         self.scan_wait_max_ms = _long(cfg, KEY_SCAN_MAX, self.STRICT_SCAN_WAIT_MAX_MS) if strict else 0
 
         self.delivered = 0
         self.consecutive_failures = 0
+        self._fail_backoff_level = 0
         self.heartbeat: Optional[Callable[[], None]] = None
         self.stop_checker: Optional[Callable[[], bool]] = None
 
@@ -128,6 +194,7 @@ class RiskGuard:
     def reset(self) -> None:
         self.delivered = 0
         self.consecutive_failures = 0
+        self._fail_backoff_level = 0
 
     def delivered_count(self) -> int:
         return self.delivered
@@ -153,22 +220,34 @@ class RiskGuard:
     def on_delivered(self) -> None:
         self.delivered += 1
         self.consecutive_failures = 0
+        self._fail_backoff_level = 0
 
     def on_failure(self, should_stop: Optional[Callable[[], bool]] = None) -> None:
         self.consecutive_failures += 1
         if self.consecutive_failures >= self.fail_backoff_threshold:
+            # 连续失败通常是限流/风控逐步升级，退避时间按 2 倍逐级拉长，成功后再归零
+            self._fail_backoff_level = min(self._fail_backoff_level + 1, 4)
+            wait_ms = min(
+                self.fail_backoff_ms * (2 ** (self._fail_backoff_level - 1)),
+                self.FAIL_BACKOFF_MAX_MS,
+            )
             log.warning(
-                "[%s] 连续 %d 次投递失败，判定可能已被限流，退避 %d 秒",
+                "[%s] 连续 %d 次投递失败，判定可能已被限流，第 %d 级退避 %d 秒",
                 self.platform,
                 self.consecutive_failures,
-                self.fail_backoff_ms // 1000,
+                self._fail_backoff_level,
+                wait_ms // 1000,
             )
-            self._sleep_interruptible(self.fail_backoff_ms, should_stop)
+            self._sleep_interruptible(wait_ms, should_stop)
             self.consecutive_failures = 0
 
     # ---------- 停顿 ----------
     def pause_between_jobs(self, should_stop: Optional[Callable[[], bool]] = None) -> None:
-        self._sleep_interruptible(self._random_between(self.job_wait_min_ms, self.job_wait_max_ms), should_stop)
+        wait_ms = self._random_between(self.job_wait_min_ms, self.job_wait_max_ms)
+        # 偶发多停 3~9 秒：真人不会每次间隔都落在同一窄区间里
+        if random.random() < self.MICRO_PAUSE_CHANCE:
+            wait_ms += random.randint(self.MICRO_PAUSE_MIN_MS, self.MICRO_PAUSE_MAX_MS)
+        self._sleep_interruptible(wait_ms, should_stop)
 
     def pause_between_scans(self, should_stop: Optional[Callable[[], bool]] = None) -> None:
         if self.scan_wait_max_ms <= 0:
@@ -186,7 +265,10 @@ class RiskGuard:
 
     @staticmethod
     def _random_between(min_ms: int, max_ms: int) -> int:
-        return min_ms + random.randrange(max(1, max_ms - min_ms + 1))
+        if max_ms <= min_ms:
+            return max(0, int(min_ms))
+        # 三角分布更接近真人操作间隔（中间概率高、两端概率低），且仍落在配置区间内
+        return int(round(random.triangular(min_ms, max_ms, (min_ms + max_ms) / 2.0)))
 
     def _sleep_interruptible(self, millis: float, should_stop: Optional[Callable[[], bool]]) -> None:
         deadline = time.time() + millis / 1000.0
@@ -204,8 +286,8 @@ class RiskGuard:
         if page is None:
             return False
         try:
-            url = page.url or ""
-            if any(m in url for m in ("/captcha", "verify", "safe.liepin.com", "security-check")):
+            url = (page.url or "").lower()
+            if any(m in url for m in self.VERIFY_URL_MARKS):
                 return True
         except Exception:
             return False
@@ -240,7 +322,7 @@ class RiskGuard:
                 return None
             if not self.is_verify_page(page):
                 log.info("[%s] 验证页已通过，继续投递", self.platform)
-                return page
+                return self._finish_verify(page, should_stop)
             now = time.time()
             if now >= next_tab_check_at:
                 next_tab_check_at = now + 3.0
@@ -251,7 +333,7 @@ class RiskGuard:
                         self.platform,
                         self._safe_url(verified_elsewhere),
                     )
-                    return verified_elsewhere
+                    return self._finish_verify(verified_elsewhere, should_stop)
             if retry_action is not None and now - last_retry >= self.VERIFY_WAIT_CYCLE_MS / 1000.0:
                 last_retry = now
                 passed = False
@@ -261,7 +343,7 @@ class RiskGuard:
                     log.debug("[%s] 自动重试过验证异常（忽略）：%s", self.platform, exc)
                 if passed or not self.is_verify_page(page):
                     log.info("[%s] 自动重试已通过验证，继续投递", self.platform)
-                    return page
+                    return self._finish_verify(page, should_stop)
             if now - last_notify >= self.VERIFY_NOTIFY_INTERVAL_MS / 1000.0:
                 last_notify = now
                 waited_sec = int(now - total_wait_start)
@@ -274,6 +356,24 @@ class RiskGuard:
 
     def wait_for_verify(self, page, should_stop=None, notifier=None, retry_action=None) -> bool:
         return self.wait_for_verify_and_resolve(page, should_stop, notifier, retry_action) is not None
+
+    def cooldown_after_verify(self, should_stop: Optional[Callable[[], bool]] = None) -> None:
+        """验证通过后先冷却一段时间再继续，降低立刻二次触发风控的概率。"""
+        wait_ms = self._random_between(
+            self.VERIFY_PASS_COOLDOWN_MIN_MS, self.VERIFY_PASS_COOLDOWN_MAX_MS
+        )
+        log.info(
+            "[%s] 验证已通过，先冷却 %d 秒再继续投递",
+            self.platform,
+            wait_ms // 1000,
+        )
+        self._sleep_interruptible(wait_ms, should_stop)
+
+    def _finish_verify(self, page, should_stop: Optional[Callable[[], bool]]):
+        self.cooldown_after_verify(should_stop)
+        if should_stop is not None and should_stop():
+            return None
+        return page
 
     def _snapshot_page_urls(self, page) -> set:
         urls = set()

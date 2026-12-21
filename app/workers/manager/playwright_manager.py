@@ -88,7 +88,8 @@ PW_THREAD_PREFIX = "playwright-thread-"
 # 浏览器启动参数（与原 Java 版本保持一致）
 LAUNCH_ARGS = [
     "--start-maximized",
-    "--test-type",
+    # 固定中文环境，避免跟随系统语言产生不一致的浏览器指纹
+    "--lang=zh-CN",
     "--disable-session-crashed-bubble",
     "--hide-crash-restore-bubble",
     "--no-first-run",
@@ -345,6 +346,9 @@ class PlatformSession:
             "slow_mo": 50,
             "no_viewport": True,
             "chromium_sandbox": True,
+            # 与国内站点访问环境保持一致，降低时区 / Accept-Language 指纹异常
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
             "args": list(LAUNCH_ARGS),
         }
         if channel is not None and str(channel).strip():

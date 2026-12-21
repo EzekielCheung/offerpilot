@@ -2647,6 +2647,7 @@ class Boss:
                 0,
             )
             if self._try_auto_pass_slider(page, entry_url):
+                self.risk_guard.cooldown_after_verify(self._is_stopped)
                 return
 
         wait_start = _now_ms()
@@ -2663,6 +2664,7 @@ class Boss:
                 return
             if not self.is_security_verify_url(url):
                 log.info("已离开安全验证页，继续投递：%s", url)
+                self.risk_guard.cooldown_after_verify(self._is_stopped)
                 return
 
             now = _now_ms()

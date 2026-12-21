@@ -125,6 +125,39 @@ class AccountBlockGuardTest(unittest.TestCase):
         past = "将于 2020-01-01 10:00 恢复正常"
         self.assertEqual(0, parse_restore_time_from_text(past))
 
+    def test_extra_signals_and_relative_restore_time(self):
+        from app.workers.utils.account_block_guard import is_blocked_page
+
+        self.assertTrue(is_blocked_url("boss", "https://www.zhipin.com/web/passport/zp/deny"))
+        now = int(time.time() * 1000)
+        rel_hour = parse_restore_time_from_text("您的账号存在风险，预计 2 小时后恢复正常")
+        self.assertGreater(rel_hour, now + 60 * 60 * 1000)
+        self.assertLess(rel_hour, now + 3 * 60 * 60 * 1000)
+        rel_min = parse_restore_time_from_text("将在 30 分钟后解除限制")
+        self.assertGreater(rel_min, now + 10 * 60 * 1000)
+        self.assertLess(rel_min, now + 45 * 60 * 1000)
+        self.assertEqual(0, parse_restore_time_from_text("操作过于频繁"))
+
+        class _BodyPage:
+            def __init__(self, url, body):
+                self.url = url
+                self._body = body
+
+            def is_closed(self):
+                return False
+
+            def locator(self, _selector):
+                return self
+
+            def inner_text(self, timeout=0):
+                return self._body
+
+        self.assertTrue(is_blocked_page(
+            "liepin", _BodyPage("https://www.liepin.com/zhaopin/", "系统检测到您的账号存在风险，已被限制访问")))
+        # 验证页走验证流程，不能被误判成 403 封禁
+        self.assertFalse(is_blocked_page(
+            "liepin", _BodyPage("https://safe.liepin.com/verify/index.html", "账号存在风险")))
+
 
 class RiskGuardTest(unittest.TestCase):
     def test_config_values_and_defaults(self):
@@ -139,6 +172,69 @@ class RiskGuardTest(unittest.TestCase):
         self.assertEqual(5, liepin_guard.batch_size)
         self.assertEqual(0, liepin_guard.scan_wait_max_ms)
         self.assertEqual(18, RiskGuard.BATCH_SIZE)
+        liepin_default = RiskGuard("liepin", "猎聘")
+        self.assertEqual(8_000, liepin_default.job_wait_min_ms)
+        self.assertEqual(16_000, liepin_default.job_wait_max_ms)
+        self.assertEqual(12, liepin_default.batch_size)
+        zhilian_default = RiskGuard("zhilian", "智联招聘")
+        self.assertEqual(12, zhilian_default.batch_size)
+        self.assertEqual(15 * 60 * 1000, zhilian_default.batch_rest_min)
+
+    def test_natural_pacing_backoff_and_verify_cooldown(self):
+        guard = RiskGuard("liepin", "猎聘")
+        for _ in range(50):
+            value = guard._random_between(5_000, 10_000)
+            self.assertGreaterEqual(value, 5_000)
+            self.assertLessEqual(value, 10_000)
+        self.assertEqual(1_000, guard._random_between(1_000, 1_000))
+
+        sleeps = []
+        guard._sleep_interruptible = lambda ms, stop: sleeps.append(ms)
+        for _ in range(guard.fail_backoff_threshold):
+            guard.on_failure()
+        self.assertEqual(guard.fail_backoff_ms, sleeps[-1])
+        for _ in range(guard.fail_backoff_threshold):
+            guard.on_failure()
+        self.assertEqual(guard.fail_backoff_ms * 2, sleeps[-1])
+        guard.on_delivered()
+        self.assertEqual(0, guard._fail_backoff_level)
+
+        class _VerifyPage:
+            def __init__(self, url, body):
+                self.url = url
+                self._body = body
+
+            def locator(self, _selector):
+                return self
+
+            def inner_text(self, timeout=0):
+                return self._body
+
+        self.assertTrue(guard.is_verify_page(
+            _VerifyPage("https://www.liepin.com/zhaopin/", "请拖动滑块完成安全验证")))
+        self.assertTrue(guard.is_verify_page(
+            _VerifyPage("https://safe.zhipin.com/captcha", "")))
+        self.assertFalse(guard.is_verify_page(
+            _VerifyPage("https://www.liepin.com/zhaopin/", "Python 后端开发工程师")))
+
+        page = object()
+        sleeps.clear()
+        guard._sleep_interruptible = lambda ms, stop: sleeps.append(ms)
+        self.assertIs(page, guard._finish_verify(page, lambda: False))
+        self.assertEqual(1, len(sleeps))
+        self.assertGreaterEqual(sleeps[0], guard.VERIFY_PASS_COOLDOWN_MIN_MS)
+        self.assertLessEqual(sleeps[0], guard.VERIFY_PASS_COOLDOWN_MAX_MS)
+        # 冷却期间用户点停止：返回 None 让调用方结束本轮
+        self.assertIsNone(guard._finish_verify(page, lambda: True))
+
+
+class BrowserStealthDefaultsTest(unittest.TestCase):
+    def test_launch_args_have_no_automation_marker_and_fix_locale(self):
+        from app.workers.manager import playwright_manager as pm
+
+        self.assertNotIn("--test-type", pm.LAUNCH_ARGS)
+        self.assertIn("--lang=zh-CN", pm.LAUNCH_ARGS)
+        self.assertIn("--disable-blink-features=AutomationControlled", pm.LAUNCH_ARGS)
 
 
 class StartCooldownTest(unittest.TestCase):
@@ -160,6 +256,9 @@ class StartCooldownTest(unittest.TestCase):
             cooldown = StartCooldown(platform_state_store=store, account_service=acc, account_scope=scope)
             self.assertTrue(cooldown.acquire_and_wait("boss", "Boss直聘"))
             self.assertGreater(cooldown.remaining_wait_ms("boss"), 0)
+            # 重启后（新的 StartCooldown 实例）启停冷却仍然生效
+            restarted = StartCooldown(platform_state_store=store, account_service=acc, account_scope=scope)
+            self.assertGreater(restarted.remaining_wait_ms("boss"), 0)
             # 第二次立即启动会被 acquiring 拦下（并发保护）
             cooldown.mark_finished("boss")
             self.assertGreater(cooldown.remaining_wait_ms("boss"), 0)
