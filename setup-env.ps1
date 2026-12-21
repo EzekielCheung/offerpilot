@@ -1,4 +1,4 @@
-# OfferPilot一键环境配置（Windows / PowerShell）
+﻿# OfferPilot一键环境配置（Windows / PowerShell）
 #
 # 做这些事，已就绪的自动跳过：
 #   1. 找 Python 3.11+（OFFERPILOT_PYTHON / py 启动器 / PATH / 常见安装目录 / winget 安装）
