@@ -26,8 +26,8 @@ module.exports = {
 
   // API 配置（如果需要在构建时使用）
   api: {
-    // 后端 API 地址，需与 application.yaml 的 server.port 一致
-    baseUrl: 'http://localhost:9527',
+    // 留空表示使用同源相对地址（Python 重构版由 FastAPI 同时托管静态页面与 /api）
+    baseUrl: '',
   },
 
   // 其他自定义配置

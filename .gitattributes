@@ -1,15 +1,11 @@
-# Auto detect text files and perform LF normalization
+# 自动识别文本文件并统一按 LF 存储
 * text=auto
 
-# Source code
-*.java text eol=lf
-*.kt text eol=lf
-*.kts text eol=lf
-*.gradle text eol=lf
-
-# Frontend files
+# 源代码与文档
+*.py text eol=lf
 *.js text eol=lf
 *.jsx text eol=lf
+*.mjs text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf
 *.json text eol=lf
@@ -19,26 +15,17 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
-
-# Configuration files
-*.xml text eol=lf
-*.properties text eol=lf
-*.conf text eol=lf
-*.config text eol=lf
+*.toml text eol=lf
+*.txt text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
 .gitignore text eol=lf
 .gitattributes text eol=lf
 
-# Shell scripts
-*.sh text eol=lf
-
-# Windows scripts
-*.bat text eol=crlf
-*.cmd text eol=crlf
-*.ps1 text eol=crlf
-
-# Binary files
+# 二进制文件
 *.db binary
-*.jar binary
+*.sqlite binary
 *.png binary
 *.jpg binary
 *.jpeg binary
@@ -49,14 +36,4 @@
 *.woff2 binary
 *.ttf binary
 *.eot binary
-
-.githooks/* text eol=lf
-.gitmessage text eol=lf
-
-# Windows 批处理与 ps1 脚本必须用 CRLF 换行：cmd.exe 解析不了纯 LF 的 .bat，
-# 会报 "'ut' is not recognized" 这类莫名其妙的错误。
-# 上面的 `* text=auto` 默认按 LF 存储，靠 core.autocrlf=true 才在本地转回 CRLF，
-# 但别人 clone（autocrlf=false）或从网页下载 zip 时拿到的就是 LF，直接跑不起来。
-*.bat text eol=crlf
-*.cmd text eol=crlf
-*.ps1 text eol=crlf
+*.zip binary

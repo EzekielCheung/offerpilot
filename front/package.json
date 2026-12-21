@@ -6,6 +6,7 @@
     "dev": "node start-dev.mjs",
     "build": "next build",
     "build:prod": "next build && node scripts/copy-dist.mjs",
+    "build:static": "next build && node scripts/copy-static.mjs",
     "start": "node start-prod.mjs",
     "lint": "eslint"
   },

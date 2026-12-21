@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { BiLogIn, BiLogOut, BiSave, BiBriefcase, BiPlay, BiPause, BiStop, BiMoney, BiBuilding } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
@@ -11,6 +11,7 @@ import { MultiSelect } from '@/components/ui/multi-select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
+import MessageModal, { MessageModalState } from '@/app/components/MessageModal'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
 import { API_BASE } from '@/lib/api'
 
@@ -128,14 +129,11 @@ export default function ZhilianPage() {
   const [startGuard, setStartGuard] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
-  const [showSaveDialog, setShowSaveDialog] = useState(false)
-  const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
-  const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
-  const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
   const [backendAvailable, setBackendAvailable] = useState(true)
-  const [loginTip, setLoginTip] = useState<string | null>(null)
-  // 提示条自动消失的定时器句柄：组件卸载时必须清掉，否则会在已卸载组件上 setState
-  const loginTipTimerRef = useRef<number | null>(null)
+  const [modal, setModal] = useState<MessageModalState>(null)
+  const showModal = (message: string, type: 'success' | 'error' | 'info' = 'success', title?: string) => {
+    setModal({ type, message, title })
+  }
 
   const [config, setConfig] = useState<ZhilianConfig>({ keywords: '', cityCode: '', salary: '', experience: '', degree: '', companySize: '', activity: '', blacklist: '' })
   const [options, setOptions] = useState<ZhilianOptions>({ city: [] })
@@ -145,28 +143,11 @@ export default function ZhilianPage() {
     try {
       const res = await fetch(`${API_BASE}/api/zhilian/login`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
-      setLoginTip(data?.message || '已在浏览器打开登录页，请扫码')
+      showModal(data?.message || '已在浏览器打开登录页，请扫码', data?.success === false ? 'error' : 'info', '登录提示')
     } catch (e) {
-      setLoginTip('打开登录页失败，请检查后端是否在运行')
+      showModal('打开登录页失败，请检查后端是否在运行', 'error', '登录失败')
     }
-    if (loginTipTimerRef.current !== null) {
-      window.clearTimeout(loginTipTimerRef.current)
-    }
-    loginTipTimerRef.current = window.setTimeout(() => {
-      setLoginTip(null)
-      loginTipTimerRef.current = null
-    }, 8000)
   }
-
-  // 组件卸载时清理提示条定时器，避免卸载后 setState 警告
-  useEffect(() => {
-    return () => {
-      if (loginTipTimerRef.current !== null) {
-        window.clearTimeout(loginTipTimerRef.current)
-        loginTipTimerRef.current = null
-      }
-    }
-  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
@@ -278,7 +259,7 @@ export default function ZhilianPage() {
       setIsPaused(data?.paused === true)
       // 上次任务是被进程重启打断的：明确告诉用户，别让它无声地变回「开始投递」
       if (data?.interrupted) {
-        setLoginTip('上次任务被进程重启打断，未正常收尾')
+        showModal('上次任务被进程重启打断，未正常收尾', 'info', '任务提示')
       }
     } catch (error) {
       console.warn('[智联] 同步投递状态失败:', error)
@@ -351,8 +332,12 @@ export default function ZhilianPage() {
       window.setTimeout(() => setStartGuard(false), 2500)
       const response = await fetch(`${API_BASE}/api/zhilian/start`, { method: 'POST' })
       const data = await response.json()
-      if (!data.success) setIsDelivering(false)
+      if (!data.success) {
+        showModal(data.message || '启动投递失败，请查看后端日志', 'error', '启动失败')
+        setIsDelivering(false)
+      }
     } catch (error) {
+      showModal(`无法连接后端服务（${API_BASE}），请确认服务已启动`, 'error', '启动失败')
       setIsDelivering(false)
     }
   }
@@ -363,9 +348,13 @@ export default function ZhilianPage() {
       setIsPaused(true)
       const response = await fetch(`${API_BASE}/api/zhilian/pause`, { method: 'POST' })
       const data = await response.json()
-      if (!data.success) setIsPaused(false)
+      if (!data.success) {
+        setIsPaused(false)
+        showModal(data.message || '暂停失败，请查看后端日志', 'error', '暂停失败')
+      }
     } catch (error) {
       setIsPaused(false)
+      showModal('暂停失败：网络或服务异常', 'error', '暂停失败')
     }
   }
 
@@ -373,8 +362,14 @@ export default function ZhilianPage() {
     try {
       const response = await fetch(`${API_BASE}/api/zhilian/resume`, { method: 'POST' })
       const data = await response.json()
-      if (data.success) setIsPaused(false)
-    } catch (error) {}
+      if (data.success) {
+        setIsPaused(false)
+      } else {
+        showModal(data.message || '恢复失败，请查看后端日志', 'error', '恢复失败')
+      }
+    } catch (error) {
+      showModal('恢复失败：网络或服务异常', 'error', '恢复失败')
+    }
   }
 
   const handleStopDelivery = async () => {
@@ -384,8 +379,14 @@ export default function ZhilianPage() {
       setIsPaused(false)
       const response = await fetch(`${API_BASE}/api/zhilian/stop`, { method: 'POST' })
       const data = await response.json()
-      if (data.success) setIsDelivering(false)
-    } catch (error) {}
+      if (data.success) {
+        setIsDelivering(false)
+      } else {
+        showModal(data.message || '停止失败，请查看后端日志', 'error', '停止失败')
+      }
+    } catch (error) {
+      showModal('停止失败：网络或服务异常', 'error', '停止失败')
+    }
   }
 
   const triggerLogout = async () => {
@@ -393,11 +394,13 @@ export default function ZhilianPage() {
       const response = await fetch(`${API_BASE}/api/zhilian/logout`, { method: 'POST' })
       const data = await response.json()
       setIsLoggedIn(false)
-      setLogoutResult({ success: data.success, message: data.success ? '已退出登录，Cookie已清空。' : data.message })
-      setShowLogoutResultDialog(true)
+      if (data.success) {
+        showModal('已退出登录，Cookie已清空。', 'success', '退出登录成功')
+      } else {
+        showModal(data.message || '服务返回异常。', 'error', '退出登录失败')
+      }
     } catch (error) {
-      setLogoutResult({ success: false, message: '退出登录失败：网络或服务异常。' })
-      setShowLogoutResultDialog(true)
+      showModal('退出登录失败：网络或服务异常。', 'error', '退出登录失败')
     }
   }
 
@@ -405,11 +408,13 @@ export default function ZhilianPage() {
     try {
       const response = await fetch(`${API_BASE}/api/cookie/save?platform=zhilian`, { method: 'POST' })
       const data = await response.json()
-      setSaveResult({ success: data.success, message: data.success ? '配置保存成功。' : data.message })
-      setShowSaveDialog(true)
+      if (data.success) {
+        showModal('配置保存成功。')
+      } else {
+        showModal(data.message || '配置保存失败。', 'error')
+      }
     } catch (error) {
-      setSaveResult({ success: false, message: '配置保存失败：网络或服务异常。' })
-      setShowSaveDialog(true)
+      showModal('配置保存失败：网络或服务异常。', 'error')
     }
   }
 
@@ -428,15 +433,13 @@ export default function ZhilianPage() {
       if (response.ok) {
         try { await fetch(`${API_BASE}/api/cookie/save?platform=zhilian`, { method: 'POST' }) } catch {}
         await fetchAllData()
-        setSaveResult({ success: true, message: '保存成功，配置已更新。' })
+        showModal('保存成功，配置已更新。')
       } else {
-        setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
+        showModal('保存失败：后端返回异常状态。', 'error')
       }
-      setShowSaveDialog(true)
     } catch (error) {
       console.error('[智联] 保存配置失败:', error)
-      setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
-      setShowSaveDialog(true)
+      showModal('保存失败：网络或服务异常。', 'error')
     }
   }
 
@@ -657,46 +660,7 @@ export default function ZhilianPage() {
       )}
 
       {/* 退出登录结果弹框 */}
-      {loginTip && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-full bg-neutral-900/90 text-white text-sm px-5 py-2.5 shadow-xl">
-          {loginTip}
-        </div>
-      )}
-
-      {showLogoutResultDialog && logoutResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
-          <Card className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border-0">
-            <CardHeader className="pb-2">
-              <CardTitle className="text-lg flex items-center gap-2">
-                <BiLogOut className={logoutResult.success ? 'text-green-500' : 'text-red-500'} />
-                {logoutResult.success ? '退出登录成功' : '退出登录失败'}
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">{logoutResult.message}</p>
-              <Button onClick={() => setShowLogoutResultDialog(false)} className={`rounded-full px-4 ${logoutResult.success ? 'bg-green-500' : 'bg-red-500'} text-white`}>知道了</Button>
-            </CardContent>
-          </Card>
-        </div>
-      )}
-
-      {/* 保存Cookie结果弹框 */}
-      {showSaveDialog && saveResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
-          <Card className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border-0">
-            <CardHeader className="pb-2">
-              <CardTitle className="text-lg flex items-center gap-2">
-                <BiSave className={saveResult.success ? 'text-green-500' : 'text-red-500'} />
-                {saveResult.success ? '保存成功' : '保存失败'}
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">{saveResult.message}</p>
-              <Button onClick={() => setShowSaveDialog(false)} className={`rounded-full px-4 ${saveResult.success ? 'bg-green-500' : 'bg-red-500'} text-white`}>知道了</Button>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+      <MessageModal modal={modal} onClose={() => setModal(null)} />
     </div>
   )
 }

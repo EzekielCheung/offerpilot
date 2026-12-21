@@ -5,6 +5,7 @@ import { BiBuilding, BiBriefcase, BiUserCircle, BiPlus, BiTrash, BiRefresh, BiEr
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import MessageModal, { MessageModalState } from '@/app/components/MessageModal'
 import { API_BASE } from '@/lib/api'
 
 /**
@@ -79,8 +80,7 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
   const [adding, setAdding] = useState(false)
   const [type, setType] = useState('company')
   const [keyword, setKeyword] = useState('')
-  /** 增删这类单次操作的瞬时提示，与列表加载错误分开，避免互相覆盖 */
-  const [error, setError] = useState<string | null>(null)
+  const [modal, setModal] = useState<MessageModalState>(null)
 
   const fetchList = useCallback(async (silent = false) => {
     if (!silent) setLoadState('loading')
@@ -139,15 +139,14 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
         setKeyword('')
         // 静默刷新：刚插进去的那条立刻出现，但不闪骨架屏
         await fetchList(true)
+        setModal({ type: 'success', message: '已加入黑名单' })
       } else {
         // 已存在也走这里：提示比静默失败友好
-        setError(data.message || '添加失败')
-        setTimeout(() => setError(null), 3000)
+        setModal({ type: 'error', message: data.message || '添加失败' })
       }
     } catch (e) {
       console.error('添加黑名单失败:', e)
-      setError('添加失败，请重试')
-      setTimeout(() => setError(null), 3000)
+      setModal({ type: 'error', message: '添加失败，请重试' })
     } finally {
       setAdding(false)
     }
@@ -161,9 +160,13 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
       const data = await res.json()
       if (data.success) {
         setItems((prev) => prev.filter((it) => it.id !== id))
+        setModal({ type: 'success', message: data.message || '已移出黑名单' })
+      } else {
+        setModal({ type: 'error', message: data.message || '删除失败' })
       }
     } catch (e) {
       console.error('删除黑名单失败:', e)
+      setModal({ type: 'error', message: '删除失败，请重试' })
     }
   }
 
@@ -259,10 +262,6 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
           </Button>
         </div>
 
-        {error && (
-          <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
-        )}
-
         {/* 读取失败：必须说清是"没读到"，不是"没有数据" */}
         {loadState === 'error' && items.length === 0 && (
           <div className="space-y-2 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/20 p-4">
@@ -333,6 +332,7 @@ export default function BlacklistPanel({ platform, title = '黑名单管理' }: 
           </div>
         )}
       </CardContent>
+      <MessageModal modal={modal} onClose={() => setModal(null)} />
     </Card>
   )
 }

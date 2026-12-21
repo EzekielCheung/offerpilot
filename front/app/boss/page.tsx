@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiPause, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
@@ -12,6 +12,7 @@ import { Select } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
+import MessageModal, { MessageModalState } from '@/app/components/MessageModal'
 import { API_BASE } from '@/lib/api'
 
 interface BossConfig {
@@ -94,9 +95,10 @@ export default function BossPage() {
   })
   const [loading, setLoading] = useState(true)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [loginTip, setLoginTip] = useState<string | null>(null)
-  // 提示条自动消失的定时器句柄：组件卸载时必须清掉，否则会在已卸载组件上 setState
-  const loginTipTimerRef = useRef<number | null>(null)
+  const [modal, setModal] = useState<MessageModalState>(null)
+  const showModal = (message: string, type: 'success' | 'error' | 'info' = 'success', title?: string) => {
+    setModal({ type, message, title })
+  }
   const [isDelivering, setIsDelivering] = useState(false)
   // 断点续跑：暂停中仍算"运行中"（isDelivering=true），用这个字段单独区分按钮该显示「暂停」还是「继续」
   const [isPaused, setIsPaused] = useState(false)
@@ -107,11 +109,6 @@ export default function BossPage() {
   const [banReason, setBanReason] = useState('')
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
-  const [showSaveDialog, setShowSaveDialog] = useState(false)
-  // title 可选：这个弹框既用于保存结果，也用于投递启动失败等提示
-  const [saveResult, setSaveResult] = useState<{ success: boolean; message: string; title?: string } | null>(null)
-  const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
-  const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
   // 简历文件（PDF 或图片）。Boss 聊天窗口的「发简历」弹层支持 PDF，附件简历走这个文件。
 
   useEffect(() => {
@@ -349,7 +346,7 @@ export default function BossPage() {
       setBanReason(data?.banned ? (data.banReason || '') : '')
       // 上次任务是被进程重启打断的：明确告诉用户，别让它无声地变回「开始投递」
       if (data?.interrupted) {
-        setLoginTip('上次任务被进程重启打断，未正常收尾')
+        showModal('上次任务被进程重启打断，未正常收尾', 'info', '任务提示')
       }
     } catch (error) {
       // 后端不可用时静默忽略，避免页面加载报错
@@ -448,23 +445,18 @@ export default function BossPage() {
 
         fetchAllData()
         if (!silent) {
-          setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
-          setShowSaveDialog(true)
+          showModal('保存成功，配置与Cookie已更新。')
         }
       } else {
-        // 保存失败：不弹框，记录日志
         console.warn('保存失败：后端返回非 2xx 状态')
         if (!silent) {
-          setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
-          setShowSaveDialog(true)
+          showModal('保存失败：后端返回异常状态。', 'error')
         }
       }
     } catch (error) {
       console.error('Failed to save config:', error)
-      // 保存失败：不弹框
       if (!silent) {
-        setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
-        setShowSaveDialog(true)
+        showModal('保存失败：网络或服务异常。', 'error')
       }
     }
   }
@@ -487,18 +479,12 @@ export default function BossPage() {
         // 之前这里只写 console.warn，后端返回"请先登录"或"任务已在运行中"时，
         // 界面上一点反应都没有，看着就像按钮坏了。
         console.warn('启动失败：', data.message)
-        setSaveResult({ success: false, title: '启动失败', message: data.message || '启动投递失败，请查看后端日志' })
-        setShowSaveDialog(true)
+        showModal(data.message || '启动投递失败，请查看后端日志', 'error', '启动失败')
         setIsDelivering(false)
       }
     } catch (error) {
       console.error('Failed to start delivery:', error)
-      setSaveResult({
-        success: false,
-        title: '启动失败',
-        message: `无法连接后端服务（${API_BASE}），请确认服务已启动`,
-      })
-      setShowSaveDialog(true)
+      showModal(`无法连接后端服务（${API_BASE}），请确认服务已启动`, 'error', '启动失败')
       setIsDelivering(false)
     }
   }
@@ -511,10 +497,12 @@ export default function BossPage() {
       if (!data.success) {
         setIsPaused(false)
         console.warn('暂停失败：', data.message)
+        showModal(data.message || '暂停失败，请查看后端日志', 'error', '暂停失败')
       }
     } catch (error) {
       setIsPaused(false)
       console.error('Failed to pause delivery:', error)
+      showModal('暂停失败：网络或服务异常', 'error', '暂停失败')
     }
   }
 
@@ -526,9 +514,11 @@ export default function BossPage() {
         setIsPaused(false)
       } else {
         console.warn('恢复失败：', data.message)
+        showModal(data.message || '恢复失败，请查看后端日志', 'error', '恢复失败')
       }
     } catch (error) {
       console.error('Failed to resume delivery:', error)
+      showModal('恢复失败：网络或服务异常', 'error', '恢复失败')
     }
   }
 
@@ -546,11 +536,13 @@ export default function BossPage() {
       } else {
         // 停止失败：也要将状态设置为未投递（因为可能任务已经结束）
         console.warn('停止失败：', data.message)
+        showModal(data.message || '停止失败，请查看后端日志', 'error', '停止失败')
         setIsDelivering(false)
       }
     } catch (error) {
       console.error('Failed to stop delivery:', error)
       // 停止失败：也要将状态设置为未投递
+      showModal('停止失败：网络或服务异常', 'error', '停止失败')
       setIsDelivering(false)
     }
   }
@@ -559,28 +551,11 @@ export default function BossPage() {
     try {
       const res = await fetch(`${API_BASE}/api/boss/login`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
-      setLoginTip(data?.message || '已在浏览器打开Boss登录页，请扫码')
+      showModal(data?.message || '已在浏览器打开Boss登录页，请扫码', data?.success === false ? 'error' : 'info', '登录提示')
     } catch (e) {
-      setLoginTip('打开登录页失败，请检查后端是否在运行')
+      showModal('打开登录页失败，请检查后端是否在运行', 'error', '登录失败')
     }
-    if (loginTipTimerRef.current !== null) {
-      window.clearTimeout(loginTipTimerRef.current)
-    }
-    loginTipTimerRef.current = window.setTimeout(() => {
-      setLoginTip(null)
-      loginTipTimerRef.current = null
-    }, 8000)
   }
-
-  // 组件卸载时清理提示条定时器，避免卸载后 setState 警告
-  useEffect(() => {
-    return () => {
-      if (loginTipTimerRef.current !== null) {
-        window.clearTimeout(loginTipTimerRef.current)
-        loginTipTimerRef.current = null
-      }
-    }
-  }, [])
 
   const triggerLogout = async () => {
     try {
@@ -590,17 +565,14 @@ export default function BossPage() {
         setIsLoggedIn(false)
         setIsDelivering(false)
         console.info('已退出登录，数据库Cookie已置空')
-        setLogoutResult({ success: true, message: '已退出登录，Cookie已清空。' })
-        setShowLogoutResultDialog(true)
+        showModal('已退出登录，Cookie已清空。', 'success', '退出登录成功')
       } else {
         console.warn('退出登录失败：', data.message)
-        setLogoutResult({ success: false, message: `退出登录失败：${data.message || '服务返回异常。'}` })
-        setShowLogoutResultDialog(true)
+        showModal(`退出登录失败：${data.message || '服务返回异常。'}`, 'error', '退出登录失败')
       }
     } catch (error) {
       console.error('Failed to logout:', error)
-      setLogoutResult({ success: false, message: '退出登录失败：网络或服务异常。' })
-      setShowLogoutResultDialog(true)
+      showModal('退出登录失败：网络或服务异常。', 'error', '退出登录失败')
     }
   }
 
@@ -625,12 +597,12 @@ export default function BossPage() {
       if (data?.success) {
         setBanRemainingMs(0)
         setBanReason('')
-        setLoginTip('已解除封禁冷却，可以重新开始投递')
+        showModal('已解除封禁冷却，可以重新开始投递', 'success', '解除成功')
       } else {
-        setSaveResult({ success: false, title: '解除封禁失败', message: data?.message || '未知错误' })
+        showModal(data?.message || '未知错误', 'error', '解除封禁失败')
       }
     } catch (error) {
-      setSaveResult({ success: false, title: '解除封禁失败', message: String(error) })
+      showModal(String(error), 'error', '解除封禁失败')
     }
   }
 
@@ -951,66 +923,7 @@ export default function BossPage() {
         </div>
       )}
 
-      {/* 登录提示条 */}
-      {loginTip && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-full bg-neutral-900/90 text-white text-sm px-5 py-2.5 shadow-xl">
-          {loginTip}
-        </div>
-      )}
-
-      {/* 退出登录结果弹框 */}
-      {showLogoutResultDialog && logoutResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" role="dialog" aria-modal="true">
-          <div className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border border-gray-200 dark:border-neutral-800 animate-in fade-in zoom-in-95">
-            <Card className="border-0">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <BiLogOut className={logoutResult.success ? 'text-green-500' : 'text-red-500'} />
-                  {logoutResult.success ? '退出登录成功' : '退出登录失败'}
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="pt-0">
-                <p className="text-sm text-muted-foreground mb-4">{logoutResult.message}</p>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    onClick={() => setShowLogoutResultDialog(false)}
-                    className={`rounded-full px-4 ${logoutResult.success ? 'bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white' : 'bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white'}`}
-                  >
-                    知道了
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-        </div>
-      )}
-
-      {/* 保存结果弹框 */}
-      {showSaveDialog && saveResult && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" role="dialog" aria-modal="true">
-          <div className="bg-white dark:bg-neutral-900 rounded-2xl shadow-2xl w-[92%] max-w-sm border border-gray-200 dark:border-neutral-800 animate-in fade-in zoom-in-95">
-            <Card className="border-0">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-lg flex items-center gap-2">
-                  <BiSave className={saveResult.success ? 'text-green-500' : 'text-red-500'} />
-                  {saveResult.title ?? (saveResult.success ? '保存成功' : '保存失败')}
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="pt-0">
-                <p className="text-sm text-muted-foreground mb-4">{saveResult.message}</p>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    onClick={() => setShowSaveDialog(false)}
-                    className={`rounded-full px-4 ${saveResult.success ? 'bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white' : 'bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white'}`}
-                  >
-                    知道了
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-        </div>
-      )}
+      <MessageModal modal={modal} onClose={() => setModal(null)} />
     </div>
   )
 }

@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import PageHeader from '@/app/components/PageHeader'
+import MessageModal, { MessageModalState } from '@/app/components/MessageModal'
 import BlacklistPanel from '@/app/components/BlacklistPanel'
 import { API_BASE } from '@/lib/api'
 
@@ -106,7 +107,11 @@ export default function FilterPage() {
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [message, setMessage] = useState<string>('')
+  const [modal, setModal] = useState<MessageModalState>(null)
+
+  const showModal = (message: string, isError = false) => {
+    setModal({ type: isError ? 'error' : 'success', message })
+  }
 
   /** 投递方向：输入框临时值；回车或点「确定」逐个加入，点标签上的 × 移除 */
   const [newDirection, setNewDirection] = useState('')
@@ -146,7 +151,7 @@ export default function FilterPage() {
           })
         }
       } catch (e) {
-        if (!cancelled) setMessage('读取配置失败：' + String(e))
+        if (!cancelled) showModal('读取配置失败：' + String(e), true)
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -158,7 +163,6 @@ export default function FilterPage() {
 
   async function handleSave() {
     setSaving(true)
-    setMessage('')
     try {
       const res = await fetch(`${API_BASE}/api/local-filter`, {
         method: 'POST',
@@ -167,12 +171,12 @@ export default function FilterPage() {
       })
       const data = await res.json()
       if (data?.success) {
-        setMessage('已保存，下轮投递生效')
+        showModal('已保存，下轮投递生效')
       } else {
-        setMessage('保存失败：' + (data?.message || '未知错误'))
+        showModal('保存失败：' + (data?.message || '未知错误'), true)
       }
     } catch (e) {
-      setMessage('保存失败：' + String(e))
+      showModal('保存失败：' + String(e), true)
     } finally {
       setSaving(false)
     }
@@ -183,7 +187,7 @@ export default function FilterPage() {
       <PageHeader
         icon={<BiFilterAlt />}
         title="本地判定"
-        subtitle="三个平台共用。站点只负责按关键词搜索，投不投全部由这里判定"
+        subtitle="三个平台共用。站点只负责按关键词搜索，本地判定模式下由此页规则决定投不投"
         actions={
           <Button onClick={handleSave} disabled={saving || loading}>
             <BiSave className="mr-2" />
@@ -211,12 +215,6 @@ export default function FilterPage() {
           </p>
         </div>
       </div>
-
-      {message ? (
-        <div className="mb-6 rounded-lg border border-teal-500/30 bg-teal-500/10 px-3 py-2 text-sm text-teal-700 dark:text-teal-300">
-          {message}
-        </div>
-      ) : null}
 
       <div className="space-y-6">
         <Card>
@@ -376,6 +374,8 @@ export default function FilterPage() {
             查询时后端会把「全局 + 本平台」一起带出。 */}
         <BlacklistPanel platform="all" title="黑名单（三平台通用）" />
       </div>
+
+      <MessageModal modal={modal} onClose={() => setModal(null)} />
     </div>
   )
 }

@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
+import MessageModal from '@/app/components/MessageModal'
 import { API_BASE } from '@/lib/api'
 
 interface Account {
@@ -147,16 +148,10 @@ export default function AccountsPage() {
         被封的账号等冷却结束再用；系统不会在被封后自动切到下一个账号。
       </div>
 
-      {result && (
-        <div className={`flex items-center gap-2 rounded-lg border px-4 py-3 text-sm ${
-          result.success
-            ? 'border-teal-300 bg-teal-50 text-teal-900 dark:border-teal-500/30 dark:bg-teal-500/10 dark:text-teal-200'
-            : 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200'
-        }`}>
-          {result.success ? <BiCheckCircle /> : <BiErrorCircle />}
-          <span>{result.message}</span>
-        </div>
-      )}
+      <MessageModal
+        modal={result ? { type: result.success ? 'success' : 'error', message: result.message } : null}
+        onClose={() => setResult(null)}
+      />
 
       <Tabs defaultValue="boss" className="w-full">
         <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">

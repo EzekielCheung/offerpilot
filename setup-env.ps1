@@ -1,17 +1,22 @@
-﻿# OfferPilot 一键环境配置（Windows / PowerShell）
+# OfferPilot一键环境配置（Windows / PowerShell）
 #
 # 做这些事，已就绪的自动跳过：
-#   1. 找 JDK 21（JAVA_HOME / 常见路径 / Gradle toolchain 目录 / winget 安装）
-#   2. 找 Node.js + npm + corepack（PATH / 常见路径 / winget 安装）
-#   3. 从 offerpilot.db.template 建 db/offerpilot.db
-#   4. 装前端依赖（corepack pnpm install）
-#   5. 装 Patchright driver（gradlew installPatchrightDriver）
-#   6. 构建管理页面（gradlew buildFrontend -PrebuildFrontend）
-#   7. 编译验证（gradlew compileJava）
+#   1. 找 Python 3.11+（OFFERPILOT_PYTHON / py 启动器 / PATH / 常见安装目录 / winget 安装）
+#   2. 创建虚拟环境 .venv
+#   3. 安装运行依赖（pip install -r requirements.txt 与 requirements-ai.txt）
+#   4. 从 offerpilot.db.template 建 db/offerpilot.db（兼容旧版 getjobs.db）
+#   5. 检查浏览器（Edge / Chrome，都不可用时安装 Patchright 自带 Chromium）
+#   6. 语法编译、模块导入与静态页面检查
+#   7. 基线自检（安装测试依赖并运行 tests/ 单元测试；加 -SkipTests 可跳过）
 #
 # 用法：
 #   双击「配置环境.bat」，或在 PowerShell 里：
 #     powershell -ExecutionPolicy Bypass -File .\setup-env.ps1
+#     powershell -ExecutionPolicy Bypass -File .\setup-env.ps1 -SkipTests
+
+param(
+    [switch]$SkipTests
+)
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -30,42 +35,6 @@ function Refresh-Path {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user    = [Environment]::GetEnvironmentVariable('Path', 'User')
     $env:PATH = "$machine;$user"
-}
-
-function Find-Executable {
-    param([string]$Name, [string[]]$ExtraCandidates = @())
-    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-
-    $names = if ($IsWindows -or $env:OS -eq 'Windows_NT') {
-        @("$Name.exe", "$Name.cmd", "$Name.bat", $Name)
-    } else { @($Name) }
-    $dirs = @(
-        "$env:ProgramFiles\nodejs",
-        "${env:ProgramFiles(x86)}\nodejs",
-        "$env:LOCALAPPDATA\Programs\nodejs",
-        "$env:USERPROFILE\.gradle\jdks"
-    ) + $ExtraCandidates
-
-    foreach ($dir in $dirs) {
-        if (-not $dir -or -not (Test-Path $dir)) { continue }
-        # 目录本身可能就是 JDK 根（E:\Git_doc\jdk-21），可执行文件在 bin\ 下
-        foreach ($n in $names) {
-            $candidate = Join-Path $dir "bin\$n"
-            if (Test-Path $candidate) { return $candidate }
-            $candidate = Join-Path $dir $n
-            if (Test-Path $candidate) { return $candidate }
-        }
-        # Gradle 下载的 JDK 在 <dir>\<jdk-x>\bin\java.exe
-        # 用普通 foreach 而不是 ForEach-Object：后者的 return 只从管道块返回，不会返回到函数外
-        foreach ($child in (Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue)) {
-            foreach ($n in $names) {
-                $candidate = Join-Path $child.FullName "bin\$n"
-                if (Test-Path $candidate) { return $candidate }
-            }
-        }
-    }
-    return $null
 }
 
 # 尝试用 winget 安装，失败时给出手动指引
@@ -93,219 +62,403 @@ function Install-WithWinget {
     }
 }
 
-# ================================================================
-Step "1/7 检查 JDK 21"
-
-$javaExe = $null
-if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
-    $javaExe = Join-Path $env:JAVA_HOME 'bin\java.exe'
-}
-if (-not $javaExe) {
-    $javaExe = Find-Executable 'java' @('D:\tools\JDK21', 'E:\Git_doc\jdk-21')
-}
-
-function Get-JavaMajor {
-    param([string]$Exe)
-    if (-not $Exe) { return 0 }
+# ---------- Python 探测 ----------
+# 运行候选解释器并返回版本与真实路径；不可用时返回 $null
+function Get-PythonInfo {
+    param([string]$Exe, [string[]]$PrefixArgs = @())
+    if (-not $Exe) { return $null }
     try {
-        # java -version 输出到 stderr，PowerShell 5.1 的 2>&1 会包成 ErrorRecord，
-        # 直接 -match 可能匹配不到。用 cmd /c 拿纯文本最稳。
-        $out = cmd /c "`"$Exe`" -version 2>&1" | Out-String
-        if ($out -match 'version\s+"?(\d+)') {
-            $v = [int]$Matches[1]
-            if ($v -eq 1 -and $out -match '1\.(\d+)') { $v = [int]$Matches[1] }
-            return $v
+        $cmdArgs = @()
+        if ($PrefixArgs) { $cmdArgs += $PrefixArgs }
+        $cmdArgs += @('-c', "import sys; print('%d.%d.%d' % sys.version_info[:3]); print(sys.executable)")
+        $out = & $Exe @cmdArgs 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+        $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($lines.Count -lt 2) { return $null }
+        $parts = $lines[0] -split '\.'
+        if ($parts.Count -lt 2) { return $null }
+        return [pscustomobject]@{
+            Version = $lines[0]
+            Major   = [int]$parts[0]
+            Minor   = [int]$parts[1]
+            Path    = $lines[1]
         }
-    } catch { }
-    return 0
-}
-
-$major = Get-JavaMajor $javaExe
-if ($major -ge 21) {
-    Ok "JDK $major : $javaExe"
-} else {
-    if ($javaExe) { Warn "当前 Java 主版本为 $major（$javaExe），需要 21" }
-    else { Warn "未找到 JDK" }
-    $installed = Install-WithWinget 'EclipseAdoptium.Temurin.21.JDK' 'Temurin JDK 21' `
-        '从 https://adoptium.net 下载 JDK 21 并设置 JAVA_HOME'
-    if ($installed) {
-        $javaExe = Find-Executable 'java'
-        $major = Get-JavaMajor $javaExe
-    }
-    if ($major -ge 21) {
-        Ok "JDK $major 已就绪：$javaExe"
-    } else {
-        Fail "JDK 21 未就绪，后续步骤无法继续"
-        $failures.Add('JDK 21')
+    } catch {
+        return $null
     }
 }
 
-# 把找到的 JDK 暴露给当前进程与 Gradle toolchain
-if ($javaExe -and $major -ge 21) {
-    $jdkHome = Split-Path (Split-Path $javaExe -Parent) -Parent
-    $env:JAVA_HOME = $jdkHome
-    $env:PATH = "$jdkHome\bin;$env:PATH"
-    Ok "JAVA_HOME = $jdkHome"
+function Test-PythonVersionOk {
+    param($Info)
+    if (-not $Info) { return $false }
+    return ($Info.Major -gt 3) -or ($Info.Major -eq 3 -and $Info.Minor -ge 11)
 }
 
-# ================================================================
-Step "2/7 检查 Node.js / npm / corepack"
+# 查找 Python 3.11+，找不到时返回找到的最高版本（供提示）或 $null
+function Find-Python {
+    $candidates = New-Object System.Collections.Generic.List[object]
 
-$nodeExe = Find-Executable 'node'
-$nodeMajor = 0
-if ($nodeExe) {
-    try {
-        $v = (& $nodeExe -v).Trim().TrimStart('v')
-        $nodeMajor = [int]($v -split '\.')[0]
-    } catch { }
-}
+    # 1) 显式指定的解释器
+    if ($env:OFFERPILOT_PYTHON) {
+        $candidates.Add([pscustomobject]@{ Exe = $env:OFFERPILOT_PYTHON; Args = @() })
+    }
 
-if ($nodeMajor -ge 20) {
-    Ok "Node.js $v : $nodeExe"
-} else {
-    if ($nodeExe) { Warn "Node.js 版本为 $v，需要 20+" }
-    else { Warn "未找到 Node.js" }
-    $installed = Install-WithWinget 'OpenJS.NodeJS.LTS' 'Node.js LTS' `
-        '从 https://nodejs.org 下载 Node.js 20+（安装时勾选 npm）'
-    if ($installed) {
-        $nodeExe = Find-Executable 'node'
-        if ($nodeExe) {
-            $v = (& $nodeExe -v).Trim().TrimStart('v')
-            $nodeMajor = [int]($v -split '\.')[0]
+    # 2) py 启动器（Windows 官方安装包自带，能定位到已注册的 Python 3）
+    $pyLauncher = Get-Command 'py' -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        $candidates.Add([pscustomobject]@{ Exe = $pyLauncher.Source; Args = @('-3') })
+    }
+
+    # 3) PATH 里的 python / python3（跳过 Microsoft Store 的占位别名）
+    foreach ($name in @('python', 'python3')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -notlike '*\WindowsApps\*') {
+            $candidates.Add([pscustomobject]@{ Exe = $cmd.Source; Args = @() })
         }
     }
-    if ($nodeMajor -ge 20) {
-        Ok "Node.js $v 已就绪"
-    } else {
-        Fail "Node.js 20+ 未就绪"
-        $failures.Add('Node.js 20+')
+
+    # 4) 常见安装目录（官方安装包 / winget / 便携版）
+    foreach ($parent in @(
+        "$env:LOCALAPPDATA\Programs\Python",
+        "$env:ProgramFiles",
+        "${env:ProgramFiles(x86)}",
+        "C:\",
+        "D:\tools",
+        "E:\Git_doc"
+    )) {
+        if (-not $parent -or -not (Test-Path $parent)) { continue }
+        foreach ($dir in @(Get-ChildItem $parent -Directory -Filter 'Python*' -ErrorAction SilentlyContinue)) {
+            $exe = Join-Path $dir.FullName 'python.exe'
+            if (Test-Path $exe) {
+                $candidates.Add([pscustomobject]@{ Exe = $exe; Args = @() })
+            }
+        }
     }
+
+    $best = $null
+    foreach ($c in $candidates) {
+        $info = Get-PythonInfo -Exe $c.Exe -PrefixArgs $c.Args
+        if (-not $info) { continue }
+        if (Test-PythonVersionOk $info) { return $info }
+        if (-not $best) { $best = $info }
+    }
+    return $best
 }
 
-if ($nodeMajor -ge 20) {
-    if (Get-Command npm -ErrorAction SilentlyContinue) {
-        Ok "npm $((npm -v).Trim())"
-    } else {
-        Warn "npm 未找到（Node.js 安装时应自带）"
-        $failures.Add('npm')
+# ---------- 浏览器探测 ----------
+function Find-BrowserPath {
+    param([string]$ExeName, [string[]]$CandidatePaths)
+    foreach ($p in $CandidatePaths) {
+        if ($p -and (Test-Path $p)) { return $p }
     }
-
-    # corepack：pnpm 由它提供，前端依赖安装要用
-    if (Get-Command corepack -ErrorAction SilentlyContinue) {
-        Ok "corepack 已就绪"
+    foreach ($hive in @('HKLM:', 'HKCU:')) {
+        $keyPath = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$ExeName"
         try {
-            & corepack enable 2>$null
-            $pnpmVer = & corepack pnpm --version 2>$null
-            if ($LASTEXITCODE -eq 0) { Ok "pnpm $($pnpmVer.Trim())" }
-            else { Warn "pnpm 暂不可用，首次构建时会由 Gradle 自动安装" }
-        } catch {
-            Warn "corepack enable 失败：$($_.Exception.Message)"
-        }
+            $regKey = Get-Item -Path $keyPath -ErrorAction SilentlyContinue
+            if ($regKey) {
+                $value = $regKey.GetValue('')
+                if ($value) {
+                    $value = "$value".Trim().Trim('"')
+                    if ($value -and (Test-Path $value)) { return $value }
+                }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Test-PatchrightChromium {
+    $cacheRoot = $env:PLAYWRIGHT_BROWSERS_PATH
+    if (-not $cacheRoot) {
+        $cacheRoot = Join-Path $env:LOCALAPPDATA 'ms-playwright'
+    } elseif ($cacheRoot -eq '0') {
+        $cacheRoot = Join-Path $PSScriptRoot '.venv\Lib\site-packages\patchright\driver\package\.local-browsers'
+    }
+    if (-not (Test-Path $cacheRoot)) { return $false }
+    return [bool](Get-ChildItem $cacheRoot -Directory -Filter 'chromium-*' -ErrorAction SilentlyContinue | Select-Object -First 1)
+}
+
+# ================================================================
+Step "1/7 检查 Python 3.11+"
+
+$pyInfo = Find-Python
+$pyOk = Test-PythonVersionOk $pyInfo
+
+if ($pyOk) {
+    Ok "Python $($pyInfo.Version) : $($pyInfo.Path)"
+} else {
+    if ($pyInfo) { Warn "当前 Python 版本为 $($pyInfo.Version)（$($pyInfo.Path)），需要 3.11+" }
+    else { Warn "未找到 Python" }
+    $installed = Install-WithWinget 'Python.Python.3.13' 'Python 3.13' `
+        '从 https://www.python.org/downloads/ 下载 Python 3.11+（安装时勾选 Add python.exe to PATH）'
+    if ($installed) {
+        $pyInfo = Find-Python
+        $pyOk = Test-PythonVersionOk $pyInfo
+    }
+    if ($pyOk) {
+        Ok "Python $($pyInfo.Version) 已就绪：$($pyInfo.Path)"
     } else {
-        Warn "corepack 未找到，Gradle 构建时会跳过前端依赖自动安装"
-        Info "可手动执行：cd front; npm install -g pnpm; pnpm install"
+        Fail "Python 3.11+ 未就绪，后续步骤无法继续"
+        $failures.Add('Python 3.11+')
     }
 }
 
 # ================================================================
-Step "3/7 准备数据库"
+Step "2/7 创建虚拟环境 .venv"
+
+$venvDir = Join-Path $PSScriptRoot '.venv'
+$venvPython = Join-Path $venvDir 'Scripts\python.exe'
+$venvOk = $false
+
+if ($pyOk) {
+    if (Test-Path $venvPython) {
+        $venvInfo = Get-PythonInfo -Exe $venvPython
+        if (Test-PythonVersionOk $venvInfo) {
+            Ok "虚拟环境已就绪：Python $($venvInfo.Version)（$venvPython）"
+            $venvOk = $true
+        } else {
+            Warn "现有 .venv 版本过低或已损坏，将重新创建"
+            try { Remove-Item -Recurse -Force $venvDir } catch { }
+        }
+    }
+    if (-not $venvOk) {
+        Info "python -m venv .venv ..."
+        try {
+            & $pyInfo.Path -m venv $venvDir
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $venvPython)) {
+                $venvInfo = Get-PythonInfo -Exe $venvPython
+                Ok "虚拟环境已创建：Python $($venvInfo.Version)"
+                $venvOk = $true
+            } else {
+                Fail "虚拟环境创建失败（exit=$LASTEXITCODE）"
+                $failures.Add('虚拟环境')
+            }
+        } catch {
+            Fail "虚拟环境创建失败：$($_.Exception.Message)"
+            $failures.Add('虚拟环境')
+        }
+    }
+} else {
+    Fail "跳过虚拟环境创建（Python 3.11+ 未就绪）"
+}
+
+# ================================================================
+Step "3/7 安装 Python 依赖"
+
+$depsOk = $false
+if ($venvOk) {
+    $reqFile = Join-Path $PSScriptRoot 'requirements.txt'
+    Info "pip install -r requirements.txt ..."
+    try {
+        & $venvPython -m pip install --disable-pip-version-check -r $reqFile
+        if ($LASTEXITCODE -eq 0) {
+            $aiReqFile = Join-Path $PSScriptRoot 'requirements-ai.txt'
+            if (Test-Path $aiReqFile) {
+                Info "pip install -r requirements-ai.txt（BGE / LangGraph / 简历解析 / OCR）..."
+                & $venvPython -m pip install --disable-pip-version-check -r $aiReqFile
+                if ($LASTEXITCODE -ne 0) {
+                    Fail "AI 依赖安装失败（exit=$LASTEXITCODE），AI 匹配将降级本地规则"
+                    Info "可手动执行：.\.venv\Scripts\python.exe -m pip install -r requirements-ai.txt"
+                    $failures.Add('AI 依赖')
+                } else {
+                    Ok "Python 依赖已安装（含 AI 匹配依赖）"
+                    $depsOk = $true
+                }
+            } else {
+                Ok "Python 依赖已安装"
+                $depsOk = $true
+            }
+        } else {
+            Fail "Python 依赖安装失败（exit=$LASTEXITCODE）"
+            Info "可检查网络后手动执行：.\.venv\Scripts\python.exe -m pip install -r requirements.txt"
+            $failures.Add('Python 依赖')
+        }
+    } catch {
+        Fail "Python 依赖安装失败：$($_.Exception.Message)"
+        $failures.Add('Python 依赖')
+    }
+} else {
+    Fail "跳过依赖安装（虚拟环境未就绪）"
+}
+
+# ================================================================
+Step "4/7 准备数据库"
 
 $dbDir = Join-Path $PSScriptRoot 'db'
 $dbFile = Join-Path $dbDir 'offerpilot.db'
 $legacyDb = Join-Path $dbDir 'getjobs.db'
-$template = Join-Path $PSScriptRoot 'offerpilot.db.template'
 
 if (Test-Path $dbFile) {
     Ok "数据库已存在：$dbFile"
 } elseif (Test-Path $legacyDb) {
     Info "发现旧版 getjobs.db，启动时会自动迁移到 offerpilot.db"
     Ok "数据库可用（旧版）"
-} elseif (Test-Path $template) {
-    New-Item -ItemType Directory -Force -Path $dbDir | Out-Null
-    Copy-Item $template $dbFile -Force
-    Ok "已从模板创建 $dbFile"
 } else {
-    Fail "找不到 offerpilot.db.template，且 db/ 下没有数据库"
-    $failures.Add('数据库模板')
+    $template = $null
+    foreach ($candidate in @(
+        (Join-Path $PSScriptRoot 'offerpilot.db.template'),
+        (Join-Path $PSScriptRoot 'app\resources\defaults\offerpilot.db.template')
+    )) {
+        if (Test-Path $candidate) { $template = $candidate; break }
+    }
+    if ($template) {
+        New-Item -ItemType Directory -Force -Path $dbDir | Out-Null
+        Copy-Item $template $dbFile -Force
+        Ok "已从模板创建 $dbFile"
+    } else {
+        Fail "找不到 offerpilot.db.template，且 db/ 下没有数据库"
+        $failures.Add('数据库模板')
+    }
 }
 
 # ================================================================
-Step "4/7 安装前端依赖"
+Step "5/7 检查浏览器"
 
-$frontDir = Join-Path $PSScriptRoot 'front'
-$nextDir = Join-Path $frontDir 'node_modules\next'
+$edgePath = Find-BrowserPath 'msedge.exe' @(
+    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+)
+$chromePath = Find-BrowserPath 'chrome.exe' @(
+    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+)
 
-if (Test-Path $nextDir) {
-    Ok "前端依赖已安装"
-} elseif (-not (Test-Path $frontDir)) {
-    Warn "没有 front/ 目录，跳过（不影响后端启动）"
-} else {
-    if (-not (Get-Command corepack -ErrorAction SilentlyContinue)) {
-        Warn "corepack 不可用，跳过；请手动在 front 目录执行 npm install"
-        $failures.Add('前端依赖')
+# 与 app/config.py 保持一致：未设置时默认使用 msedge
+$channel = 'msedge'
+if ($null -ne $env:OFFERPILOT_BROWSER_CHANNEL) {
+    $channel = "$($env:OFFERPILOT_BROWSER_CHANNEL)".Trim()
+}
+
+$browserOk = $false
+if ($channel -eq '') {
+    Info "OFFERPILOT_BROWSER_CHANNEL 为空，将使用 Patchright 自带 Chromium"
+} elseif ($channel -eq 'msedge') {
+    if ($edgePath) {
+        Ok "Microsoft Edge 已安装：$edgePath"
+        $browserOk = $true
     } else {
-        Info "corepack pnpm install ..."
+        Warn "未找到 Microsoft Edge"
+    }
+} elseif ($channel -eq 'chrome') {
+    if ($chromePath) {
+        Ok "Google Chrome 已安装：$chromePath"
+        $browserOk = $true
+    } else {
+        Warn "未找到 Google Chrome"
+    }
+} else {
+    Warn "配置的浏览器通道为 $channel，本脚本只自动检测 msedge / chrome"
+}
+
+# 指定通道不可用时，程序启动会自动回退：配置通道 -> 本机 Chrome -> 自带 Chromium
+if (-not $browserOk -and $channel -ne 'chrome' -and $channel -ne '' -and $chromePath) {
+    Warn "将回退到本机 Chrome：$chromePath"
+    $browserOk = $true
+}
+
+if (-not $browserOk) {
+    if (Test-PatchrightChromium) {
+        Ok "Patchright 自带 Chromium 已就绪"
+        $browserOk = $true
+    } elseif ($venvOk -and $depsOk) {
+        Info "patchright install chromium ..."
         try {
-            Push-Location $frontDir
-            # pnpm 因忽略 sharp/unrs-resolver 构建脚本会以 1 退出，不算真失败，
-            # 所以不检查退出码，改为检查 node_modules/next 是否到位。
-            & corepack pnpm install 2>&1 | Select-Object -Last 15
-            Pop-Location
-            if (Test-Path $nextDir) { Ok "前端依赖已安装" }
-            else { Fail "pnpm install 后仍找不到 next"; $failures.Add('前端依赖') }
+            & $venvPython -m patchright install chromium
+            if ($LASTEXITCODE -eq 0 -and (Test-PatchrightChromium)) {
+                Ok "Patchright 自带 Chromium 已安装"
+                $browserOk = $true
+            } else {
+                Fail "Patchright Chromium 安装失败（exit=$LASTEXITCODE）"
+                Info "可手动执行：.\.venv\Scripts\python.exe -m patchright install chromium"
+                $failures.Add('浏览器')
+            }
         } catch {
-            Pop-Location
-            Fail "前端依赖安装失败：$($_.Exception.Message)"
-            $failures.Add('前端依赖')
+            Fail "Patchright Chromium 安装失败：$($_.Exception.Message)"
+            Info "可手动执行：.\.venv\Scripts\python.exe -m patchright install chromium"
+            $failures.Add('浏览器')
+        }
+    } else {
+        Fail "无法安装 Patchright Chromium（虚拟环境或依赖未就绪）"
+        $failures.Add('浏览器')
+    }
+}
+
+# ================================================================
+Step "6/7 语法编译与模块导入验证"
+
+if ($venvOk -and $depsOk) {
+    try {
+        & $venvPython -m compileall -q (Join-Path $PSScriptRoot 'app') (Join-Path $PSScriptRoot 'run.py') (Join-Path $PSScriptRoot 'tests')
+        if ($LASTEXITCODE -eq 0) { Ok "Python 源码语法编译通过" }
+        else { Fail "Python 源码语法编译失败（exit=$LASTEXITCODE）"; $failures.Add('语法编译') }
+    } catch {
+        Fail "Python 源码语法编译失败：$($_.Exception.Message)"
+        $failures.Add('语法编译')
+    }
+
+    try {
+        & $venvPython -c "import app.main; print('import-ok')"
+        if ($LASTEXITCODE -eq 0) { Ok "应用模块导入通过" }
+        else { Fail "应用模块导入失败（exit=$LASTEXITCODE）"; $failures.Add('模块导入') }
+    } catch {
+        Fail "应用模块导入失败：$($_.Exception.Message)"
+        $failures.Add('模块导入')
+    }
+
+    $staticIndex = Join-Path $PSScriptRoot 'static\index.html'
+    if (Test-Path $staticIndex) {
+        Ok "管理页面静态产物已就绪"
+    } else {
+        Fail "缺少 static\index.html，管理页面无法访问"
+        $failures.Add('管理页面静态产物')
+    }
+} else {
+    Fail "跳过验证（虚拟环境或依赖未就绪）"
+}
+
+# ================================================================
+Step "7/7 基线自检（单元测试）"
+
+if ($SkipTests) {
+    Info "已指定 -SkipTests，跳过基线自检"
+} elseif ($venvOk -and $depsOk) {
+    $hasHttpx = $false
+    try {
+        & $venvPython -c "import httpx" 2>$null
+        $hasHttpx = ($LASTEXITCODE -eq 0)
+    } catch {
+        $hasHttpx = $false
+    }
+
+    if (-not $hasHttpx) {
+        $devReq = Join-Path $PSScriptRoot 'requirements-dev.txt'
+        if (Test-Path $devReq) {
+            Info "安装测试依赖（requirements-dev.txt）..."
+            try {
+                & $venvPython -m pip install --disable-pip-version-check -r $devReq
+                if ($LASTEXITCODE -eq 0) { $hasHttpx = $true }
+                else { Warn "测试依赖安装失败（exit=$LASTEXITCODE），跳过基线自检" }
+            } catch {
+                Warn "测试依赖安装失败：$($_.Exception.Message)，跳过基线自检"
+            }
         }
     }
-}
 
-# ================================================================
-Step "5/7 安装 Patchright driver"
-
-$driverMarker = Join-Path $PSScriptRoot 'build\patchright-driver\.version'
-if ((Test-Path $driverMarker) -and ((Get-Content $driverMarker -Raw).Trim() -eq '1.62.1')) {
-    Ok "Patchright driver 1.62.1 已就绪"
-} else {
-    Info "gradlew installPatchrightDriver ..."
-    try {
-        & .\gradlew.bat installPatchrightDriver --no-daemon
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $driverMarker)) { Ok "Patchright driver 已安装" }
-        else { Fail "Patchright driver 安装失败（exit=$LASTEXITCODE）"; $failures.Add('Patchright driver') }
-    } catch {
-        Fail "Patchright driver 安装失败：$($_.Exception.Message)"
-        $failures.Add('Patchright driver')
+    if ($hasHttpx) {
+        $testsDir = Join-Path $PSScriptRoot 'tests'
+        try {
+            & $venvPython -m unittest discover -s $testsDir
+            if ($LASTEXITCODE -eq 0) { Ok "基线单元测试全部通过" }
+            else { Fail "基线单元测试失败（exit=$LASTEXITCODE）"; $failures.Add('基线自检') }
+        } catch {
+            Fail "基线单元测试失败：$($_.Exception.Message)"
+            $failures.Add('基线自检')
+        }
     }
-}
-
-# ================================================================
-Step "6/7 构建管理页面"
-
-$distIndex = Join-Path $PSScriptRoot 'src\main\resources\dist\index.html'
-if (Test-Path $distIndex) {
-    Info "已有前端产物，强制重建以包含最新代码"
-}
-try {
-    & .\gradlew.bat buildFrontend -PrebuildFrontend --no-daemon
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $distIndex)) { Ok "管理页面已构建" }
-    elseif (Test-Path $distIndex) { Warn "构建未成功（exit=$LASTEXITCODE），将沿用旧产物" }
-    else { Fail "管理页面构建失败且无旧产物"; $failures.Add('前端构建') }
-} catch {
-    Fail "管理页面构建失败：$($_.Exception.Message)"
-    $failures.Add('前端构建')
-}
-
-# ================================================================
-Step "7/7 编译验证"
-
-try {
-    & .\gradlew.bat compileJava --no-daemon
-    if ($LASTEXITCODE -eq 0) { Ok "后端编译通过" }
-    else { Fail "后端编译失败（exit=$LASTEXITCODE）"; $failures.Add('后端编译') }
-} catch {
-    Fail "后端编译失败：$($_.Exception.Message)"
-    $failures.Add('后端编译')
+} else {
+    Fail "跳过基线自检（虚拟环境或依赖未就绪）"
 }
 
 # ================================================================
