@@ -65,20 +65,24 @@ function ChipGroup({
   )
 }
 
-const DEGREE_OPTIONS = ['不限', '博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下']
-const EXPERIENCE_OPTIONS = ['不限', '应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']
-const SCALE_OPTIONS = [
-  '不限',
-  '1-49人',
-  '50-99人',
-  '100-499人',
-  '500-999人',
-  '1000-2000人',
-  '2000-5000人',
-  '5000-9999人',
-  '10000人以上',
-]
-const ACTIVITY_OPTIONS = ['不限', '一天以内', '三天以内', '一周以内', '一个月以内']
+// 三平台筛选字段选项并集（后端 /api/local-filter 也会返回 options，优先使用后端结果）
+const DEFAULT_OPTIONS = {
+  degree: ['不限', '博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下'],
+  experience: [
+    '不限', '经验不限', '在校生', '应届生', '应届毕业生',
+    '1年以内', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上',
+  ],
+  companySize: [
+    '不限', '0-20人', '20人以下', '1-49人', '50-99人', '20-99人',
+    '100-299人', '300-499人', '100-499人', '500-999人',
+    '1000-2000人', '2000-5000人', '5000-10000人', '5000-9999人',
+    '1000-9999人', '10000人以上',
+  ],
+  activity: [
+    '不限', '在线', '今日活跃', '一日内活跃', '三日内活跃',
+    '一天以内', '三天以内', '一周以内', '一个月以内',
+  ],
+}
 
 interface LocalFilterConfig {
   id?: number
@@ -105,6 +109,7 @@ export default function FilterPage() {
     relevance: 0,
     relevanceInclude: '',
   })
+  const [options, setOptions] = useState(DEFAULT_OPTIONS)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [modal, setModal] = useState<MessageModalState>(null)
@@ -139,6 +144,14 @@ export default function FilterPage() {
         const res = await fetch(`${API_BASE}/api/local-filter`)
         const data = await res.json()
         if (!cancelled && data?.success && data.data) {
+          if (data.options) {
+            setOptions({
+              degree: data.options.degree?.length ? data.options.degree : DEFAULT_OPTIONS.degree,
+              experience: data.options.experience?.length ? data.options.experience : DEFAULT_OPTIONS.experience,
+              companySize: data.options.companySize?.length ? data.options.companySize : DEFAULT_OPTIONS.companySize,
+              activity: data.options.activity?.length ? data.options.activity : DEFAULT_OPTIONS.activity,
+            })
+          }
           setConfig({
             degree: data.data.degree || '',
             experience: data.data.experience || '',
@@ -200,18 +213,18 @@ export default function FilterPage() {
         <BiInfoCircle className="mt-0.5 shrink-0" />
         <div className="space-y-2">
           <p>
-            <strong>本页只决定「投不投」，不影响搜索。</strong>站点搜索时带哪些筛选条件，
-            由各平台页面（Boss / 猎聘 / 智联）的产品配置决定；这里的条件只用于投递前的最终判定。
-            两处配置最好保持接近——本地判定比搜索更严格，搜到的会被判掉；更宽松，想投的档位根本搜不到。
+            <strong>本页只决定「投不投」，不影响搜索。</strong>平台搜索只按关键词和城市（智联额外带经验、学历），
+            其余筛选条件都只在这里判定。筛选选项已合并展示 Boss / 猎聘 / 智联三平台的字段并集，
+            不同平台叫法（如 1年以下 / 1年以内、今日活跃 / 一天以内）都可以直接选择。
           </p>
           <p>
-            <strong>「不限」的含义</strong>：勾选「不限」= 只投<strong>岗位标注"经验不限 / 学历不限"</strong>的那批岗位，
-            它不是"这一项不限制"。想要覆盖全部，请把<strong>所有档位都勾上</strong>；
+            <strong>「不限」岗位与选项</strong>：岗位标注<strong>「学历不限 / 经验不限」</strong>时，
+            即使你选了具体学历或具体年限也会通过；勾选选项里的「不限」= 只投岗位标注不限（或读不到该字段）的岗位；
             整项<strong>一个都不勾</strong>才是"这一项不筛选"。
           </p>
           <p className="text-xs">
-            例：经验只勾「1-3年」→ 只投要求 1-3 年的；勾「1-3年 + 不限」→ 1-3年 和写"经验不限"的都投；
-            全部勾上 → 全部投。
+            例：经验只勾「1-3年」→ 要求 1-3 年、写"经验不限"、读不到年限的岗位都会通过；
+            勾「1-3年 + 不限」→ 1-3年 和写"经验不限"的都投。
           </p>
         </div>
       </div>
@@ -225,31 +238,31 @@ export default function FilterPage() {
           <CardContent className="space-y-6">
             <ChipGroup
               label="学历"
-              options={DEGREE_OPTIONS}
+              options={options.degree}
               value={config.degree}
               onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
-              hint="勾「不限」= 只投岗位写「学历不限」的；要全部请全选各档位"
+              hint="按学历等级匹配；岗位写「学历不限」或读不到学历时直接通过；勾「不限」= 只投岗位写不限/读不到的"
             />
             <ChipGroup
               label="工作年限"
-              options={EXPERIENCE_OPTIONS}
+              options={options.experience}
               value={config.experience}
               onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-              hint="按区间交集判定，多选取并集；勾「不限」= 只投岗位写「经验不限」的"
+              hint="按区间交集判定，多选取并集；岗位写「经验不限」或读不到年限时直接通过；勾「不限」= 只投岗位写不限/读不到的"
             />
             <ChipGroup
               label="企业规模"
-              options={SCALE_OPTIONS}
+              options={options.companySize}
               value={config.companySize}
               onChange={(v) => setConfig((c) => ({ ...c, companySize: v }))}
               hint="多选取并集；勾「不限」= 只投公司规模标注不限的"
             />
             <ChipGroup
               label="招聘者活跃度"
-              options={ACTIVITY_OPTIONS}
+              options={options.activity}
               value={config.activity}
               onChange={(v) => setConfig((c) => ({ ...c, activity: v }))}
-              hint="活跃度没有「岗位不限」的概念，勾「不限」= 不做限制；读不到活跃信息时放行"
+              hint="三平台活跃度选项并集；勾「不限」= 不做限制；读不到活跃信息时放行"
             />
 
             <div className="space-y-2">

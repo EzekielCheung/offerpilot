@@ -12,6 +12,22 @@ log = logging.getLogger(__name__)
 
 SINGLETON_ID = 1
 DEFAULT_DIRECTIONS = ""
+# 三平台筛选字段选项并集（BOSS / 猎聘 / 智联的学历、经验、规模、活跃度档位）
+DEGREE_OPTIONS = ["不限", "博士", "硕士", "本科", "大专", "中专/中技", "高中", "初中及以下"]
+EXPERIENCE_OPTIONS = [
+    "不限", "经验不限", "在校生", "应届生", "应届毕业生",
+    "1年以内", "1年以下", "1-3年", "3-5年", "5-10年", "10年以上",
+]
+COMPANY_SIZE_OPTIONS = [
+    "不限", "0-20人", "20人以下", "1-49人", "50-99人", "20-99人",
+    "100-299人", "300-499人", "100-499人", "500-999人",
+    "1000-2000人", "2000-5000人", "5000-10000人", "5000-9999人",
+    "1000-9999人", "10000人以上",
+]
+ACTIVITY_OPTIONS = [
+    "不限", "在线", "今日活跃", "一日内活跃", "三日内活跃",
+    "一天以内", "三天以内", "一周以内", "一个月以内",
+]
 # 旧版本内置的默认方向词：启动时若库里仍是这套原样默认值，则清空为不限方向
 LEGACY_DEFAULT_DIRECTIONS = "Agent,智能体,大模型,LLM,RAG,AI应用"
 
@@ -149,6 +165,27 @@ class LocalFilterService:
                  data.get("degree"), data.get("experience"), data.get("companySize"),
                  data.get("salaryMin"), data.get("salaryMax"), data.get("activity"), data.get("relevance"))
         return data
+
+    def options(self) -> Dict[str, List[str]]:
+        """本地判定页筛选项：三平台筛选字段的并集（并补充 BOSS 选项表里额外的档位）。"""
+        out: Dict[str, List[str]] = {
+            "degree": list(DEGREE_OPTIONS),
+            "experience": list(EXPERIENCE_OPTIONS),
+            "companySize": list(COMPANY_SIZE_OPTIONS),
+            "activity": list(ACTIVITY_OPTIONS),
+        }
+        try:
+            from app import deps
+            boss = deps.get_boss_service()
+            for key, opt_type in (("degree", "degree"), ("experience", "experience"),
+                                  ("companySize", "scale")):
+                for opt in boss.get_options_by_type(opt_type) or []:
+                    name = str((opt or {}).get("name") or "").strip()
+                    if name and name not in out[key]:
+                        out[key].append(name)
+        except Exception as exc:
+            log.debug("[本地判定] 读取平台选项并集失败（使用内置并集）: %s", exc)
+        return out
 
     @staticmethod
     def split(value: Optional[str]) -> List[str]:

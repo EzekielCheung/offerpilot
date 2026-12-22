@@ -1018,20 +1018,12 @@ class Boss:
                         and boss_active != ""
                         and not activity_freshness.within(boss_active, active_max_level)
                     ):
-                        activity_reason = "招聘者活跃度【%s】不满足本地判定要求" % boss_active
                         log.info(
-                            "被过滤：HR活跃状态不满足本地判定，已放入待投递区 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
+                            "被过滤：HR活跃状态不满足本地判定 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
                             _jstr(boss_company),
                             _jstr(job_name),
                             boss_active,
                             self._lf().get("activity"),
-                        )
-                        self._remember_judged_skip(
-                            job_encrypt_id, job_name or "", boss_company or "", job_city or ""
-                        )
-                        self._record_pending_skip(
-                            job_name, boss_company, job_salary, ", ".join(tags),
-                            job_exp, job_deg, job_desc, job_encrypt_id, activity_reason,
                         )
                         i += 1
                         continue
@@ -1176,14 +1168,10 @@ class Boss:
                                 job_encrypt_id, job_name or "", boss_company or "", job_city or ""
                             )
                             log.info(
-                                "被过滤：%s，已放入待投递区 | 公司：%s | 岗位：%s",
+                                "被过滤：%s | 公司：%s | 岗位：%s",
                                 local_skip,
                                 _jstr(boss_company),
                                 _jstr(job_name),
-                            )
-                            self._record_pending_skip(
-                                job_name, boss_company, job_salary, ", ".join(tags),
-                                job_exp, job_deg, job_desc, job_encrypt_id, local_skip,
                             )
                             i += 1
                             continue
@@ -1611,13 +1599,15 @@ class Boss:
             return -1
         max_level = -1
         for s in sel:
-            if "一天" in s or "今日" in s or "一天以内" in s:
+            if "在线" in s or "刚刚" in s:
+                max_level = max(max_level, activity_freshness.ONLINE)
+            elif "一天" in s or "一日" in s or "今日" in s or "今天" in s:
                 max_level = max(max_level, activity_freshness.TODAY)
-            elif "三天" in s or "3日" in s:
+            elif "三天" in s or "三日" in s or "3日" in s:
                 max_level = max(max_level, activity_freshness.THREE_DAYS)
-            elif "一周" in s or "7日" in s or "本周" in s:
+            elif "一周" in s or "本周" in s or "7日" in s or "周" in s:
                 max_level = max(max_level, activity_freshness.WEEK)
-            elif "一个月" in s or "30日" in s:
+            elif "一个月" in s or "本月" in s or "30日" in s or "月" in s:
                 max_level = max(max_level, activity_freshness.STALE)
         return max_level
 

@@ -441,7 +441,7 @@ class ResumeAndPendingApiTest(unittest.TestCase):
                 "jobUrl": "https://www.zhipin.com/job_detail/local-skip-1.html",
                 "jdText": "负责 Java 后端开发",
             },
-            "工作年限【3-5年】不在所选范围",
+            "岗位标题未命中投递方向",
         )
         self.assertIsNotNone(eid)
         listing = self.client.get("/api/pending?platform=boss&pageSize=50").json()
@@ -449,7 +449,7 @@ class ResumeAndPendingApiTest(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual("pending", item["decision"])
         self.assertEqual("pending", item["status"])
-        self.assertTrue(any("工作年限" in r for r in item["reasons"]))
+        self.assertTrue(any("投递方向" in r for r in item["reasons"]))
         self.assertEqual("负责 Java 后端开发", item["jdText"])
 
     def test_03a_ai_respects_unified_blacklist(self):

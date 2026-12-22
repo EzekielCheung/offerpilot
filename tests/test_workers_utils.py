@@ -35,7 +35,11 @@ class LocalFilterMatcherTest(unittest.TestCase):
         self.assertTrue(local_filter_matcher.match_experience(["3-5年"], "5-10年"))  # 区间端点相交
         self.assertFalse(local_filter_matcher.match_experience(["3-5年"], "10年以上"))
         self.assertTrue(local_filter_matcher.match_experience(["不限"], "经验不限"))
-        self.assertFalse(local_filter_matcher.match_experience(["3-5年"], "经验不限"))
+        # 选了具体年限时，岗位写“经验不限”也通过
+        self.assertTrue(local_filter_matcher.match_experience(["3-5年"], "经验不限"))
+        self.assertTrue(local_filter_matcher.match_experience(["3-5年"], "不限"))
+        # 岗位年限读不到也放行
+        self.assertTrue(local_filter_matcher.match_experience(["3-5年"], ""))
 
     def test_scale(self):
         self.assertTrue(local_filter_matcher.match_company_size(["5000-9999人"], "5000-10000人"))

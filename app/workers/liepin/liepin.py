@@ -884,16 +884,12 @@ class Liepin:
 
     @staticmethod
     def _skip_should_pending(reason: Optional[str]) -> bool:
-        """本地判定/AI 降级过滤的原因是否应放入待投递区。
+        """本地判定/AI 降级过滤时，只有“岗位方向未命中”才放入待投递区。
 
-        黑名单与地域范围属于明确排除，仍直接跳过；学历/经验/薪资/规模/活跃度/方向等判定不通过进入待投递。
+        黑名单、地域、学历/经验/薪资/规模/活跃度等明确不匹配直接跳过。
         """
         text = str(reason or "")
-        if "黑名单" in text:
-            return False
-        if text.startswith("地域【") or text.startswith("地域"):
-            return False
-        return True
+        return "投递方向" in text
 
     def _read_jd_for_pending(self, card: Any, job_name: str) -> str:
         """本地判定过滤时点开详情面板读取 JD（仅用于写入待投递区，不投递）。"""
@@ -1585,7 +1581,8 @@ class Liepin:
         # 活跃度是"人选属性"，不存在"岗位标注活跃不限"这种文案，勾「不限」等价于不限制
         if "不限" in selected:
             return None
-        only_today = len(selected) == 1 and selected[0] == "一天以内"
+        today_like = ("一天以内", "今日活跃", "一日内活跃", "在线", "今日")
+        only_today = len(selected) == 1 and any(w in selected[0] for w in today_like)
         if not only_today:
             return None  # 含更宽档位，接口判不了，放行
         if hr_active is None or hr_active == "":

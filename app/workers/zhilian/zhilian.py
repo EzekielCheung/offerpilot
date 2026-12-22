@@ -1013,10 +1013,6 @@ class ZhiLian:
                                 "岗位【%s】学历【%s】不在配置范围(%s)内，跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
                             )
-                            self._record_pending_with_jd(
-                                card, job_title, company_name, salary, location, degree, experience,
-                                "学历不符",
-                            )
                             self._mark_seen(job_title, company_name, "学历不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
                                 return end
@@ -1028,10 +1024,6 @@ class ZhiLian:
                                 "岗位【%s】工作年限【%s】不在配置范围(%s)内，跳过",
                                 job_title, experience, self.config.experience if self.config is not None else None,
                             )
-                            self._record_pending_with_jd(
-                                card, job_title, company_name, salary, location, degree, experience,
-                                "工作年限不符",
-                            )
                             self._mark_seen(job_title, company_name, "工作年限不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "工作年限不符"):
                                 return end
@@ -1042,10 +1034,6 @@ class ZhiLian:
                             log.info(
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内，跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
-                            )
-                            self._record_pending_with_jd(
-                                card, job_title, company_name, salary, location, degree, experience,
-                                "薪资不符",
                             )
                             self._mark_seen(job_title, company_name, "薪资不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
@@ -1163,12 +1151,15 @@ class ZhiLian:
                                     if not self.matches_activity_filter(self.read_publisher_activity()):
                                         legacy_skip = "活跃度不达标"
                             if legacy_skip is not None:
-                                log.info("岗位【%s】/公司【%s】%s，已放入待投递区", job_title, company_name, legacy_skip)
-                                self._record_pending_skip(
-                                    job_title, company_name, salary, location, degree, experience,
-                                    legacy_skip, job_link=job_link, job_id=job_id,
-                                    jd_text=jd_text if "jd_text" in locals() else "",
-                                )
+                                if "投递方向" in legacy_skip:
+                                    log.info("岗位【%s】/公司【%s】%s，已放入待投递区", job_title, company_name, legacy_skip)
+                                    self._record_pending_skip(
+                                        job_title, company_name, salary, location, degree, experience,
+                                        legacy_skip, job_link=job_link, job_id=job_id,
+                                        jd_text=jd_text if "jd_text" in locals() else "",
+                                    )
+                                else:
+                                    log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, legacy_skip)
                                 self._mark_seen(job_title, company_name, legacy_skip, location)
                                 if self.abandon_slide(miss_streak, end, keyword, i, legacy_skip):
                                     return end
@@ -1187,15 +1178,6 @@ class ZhiLian:
                             log.info(
                                 "岗位【%s】发布者不满足活跃度要求(%s)，活跃信号【%s】，已放入待投递区",
                                 job_title, cfg_activity, activity_text,
-                            )
-                            try:
-                                activity_jd = self.read_job_description() or ""
-                            except Exception:
-                                activity_jd = ""
-                            self._record_pending_skip(
-                                job_title, company_name, salary, location, degree, experience,
-                                "活跃度不达标", job_link=job_link, job_id=job_id,
-                                jd_text=activity_jd,
                             )
                             self._mark_seen(job_title, company_name, "活跃度不达标", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "活跃度不达标"):
@@ -1540,16 +1522,21 @@ class ZhiLian:
         activityText 来自 read_publisher_activity()，只包含发布者的真实活跃信号，
         例如："在线 今日活跃"、"在线 今日回复50+次"、"在线 6分钟前回复 今日回复50+次"。
 
-        2026-12-04 重写：把文案解析成新鲜度等级，按档位比较。
+        2026-12-04 重写：把文案解析成新鲜度等级，按档位比较；兼容三平台并集选项文案。
         """
-        if "在线" in want:
+        w = str(want or "")
+        if "不限" in w:
+            return True
+        if "在线" in w or "刚刚" in w:
             return activity_freshness.within(activity_text, activity_freshness.ONLINE)
-        if "今日" in want:
+        if "一天" in w or "一日" in w or "今日" in w or "今天" in w:
             return activity_freshness.within(activity_text, activity_freshness.TODAY)
-        if "3日" in want or "三日" in want:
+        if "三天" in w or "三日" in w or "3日" in w:
             return activity_freshness.within(activity_text, activity_freshness.THREE_DAYS)
-        if "周" in want:
+        if "一周" in w or "本周" in w or "周" in w or "7日" in w:
             return activity_freshness.within(activity_text, activity_freshness.WEEK)
+        if "一个月" in w or "本月" in w or "30日" in w or "月" in w:
+            return activity_freshness.within(activity_text, activity_freshness.STALE)
         # 未识别的档位：放行，避免误杀
         return True
 

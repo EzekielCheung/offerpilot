@@ -16,7 +16,8 @@ router = APIRouter(prefix="/api/local-filter", tags=["local-filter"])
 @router.get("")
 def get_local_filter():
     try:
-        return {"success": True, "data": deps.get_local_filter_service().get()}
+        svc = deps.get_local_filter_service()
+        return {"success": True, "data": svc.get(), "options": svc.options()}
     except Exception as exc:
         log.error("读取本地判定配置失败", exc_info=True)
         return JSONResponse(status_code=500, content={"success": False, "message": f"读取本地判定配置失败: {exc}"})

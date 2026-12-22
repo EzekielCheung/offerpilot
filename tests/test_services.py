@@ -448,6 +448,24 @@ class LocalFilterServiceTest(_BaseCase):
         self.assertEqual(15, svc.get()["salaryMin"])
         self.assertEqual(["本科", "5000-9999人", "不限"], LocalFilterService.split("本科,5000-10000人,不限"))
 
+    def test_options_union_of_three_platforms(self):
+        svc = LocalFilterService()
+        svc.ensure_table_exists()
+        opts = svc.options()
+        # 学历：BOSS/猎聘/智联并集
+        self.assertIn("博士", opts["degree"])
+        self.assertIn("中专/中技", opts["degree"])
+        # 经验：三平台不同叫法都在（BOSS 在校生/应届毕业生/经验不限，猎聘 应届生/1年以内，智联 1年以下）
+        for name in ("不限", "经验不限", "在校生", "应届生", "应届毕业生", "1年以内", "1年以下", "3-5年"):
+            self.assertIn(name, opts["experience"])
+        # 公司规模：三平台不同档位都在
+        for name in ("0-20人", "20人以下", "1-49人", "20-99人", "1000-2000人", "2000-5000人",
+                     "5000-10000人", "1000-9999人", "10000人以上"):
+            self.assertIn(name, opts["companySize"])
+        # 活跃度：三平台不同文案都在
+        for name in ("在线", "今日活跃", "一日内活跃", "三日内活跃", "一天以内", "三天以内", "一周以内", "一个月以内"):
+            self.assertIn(name, opts["activity"])
+
     def test_legacy_default_directions_migrated_to_unlimited(self):
         svc = LocalFilterService()
         svc.ensure_table_exists()
