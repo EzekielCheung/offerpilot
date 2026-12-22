@@ -86,7 +86,10 @@ class ApiSmokeTest(unittest.TestCase):
                 "salaryMin": 15, "salaryMax": 30, "activity": "一天以内", "relevance": 1,
                 "relevanceInclude": "Agent,大模型"}).json()
             self.assertTrue(lf["success"])
-            self.assertEqual("本科,大专", client.get("/api/local-filter").json()["data"]["degree"])
+            got = client.get("/api/local-filter").json()
+            self.assertEqual("本科,大专", got["data"]["degree"])
+            self.assertIn("1年以内", got["options"]["experience"])
+            self.assertEqual(["猎聘"], got["optionPlatforms"]["experience"]["1年以内"])
 
     def test_blacklist_and_accounts(self):
         with TestClient(self.app) as client:

@@ -33,14 +33,15 @@ def degree_level(text: Optional[str]) -> float:
 def match_degree(selected: Optional[List[str]], job_degree: Optional[str]) -> bool:
     if not selected:
         return True
-    # 岗位标注“学历不限”时，无论选了哪些具体学历都通过
-    if job_degree is not None and "不限" in job_degree:
-        return True
+    job_unlimited = job_degree is not None and "不限" in job_degree
     job_level = degree_level(job_degree)
-    if job_level < 0:
-        return True
+    if job_level < 0 and not job_unlimited:
+        return True  # 读不到学历放行
+    if job_unlimited:
+        # 岗位写“学历不限”：只有本地判定也选了“不限”才命中
+        return any("不限" in s for s in selected)
     for s in selected:
-        if s == "不限" or "不限" in s:
+        if "不限" in s:
             continue
         lv = degree_level(s)
         if lv < 0:
@@ -75,14 +76,15 @@ def year_span(text: Optional[str]) -> Optional[list[int]]:
 def match_experience(selected: Optional[List[str]], job_exp: Optional[str]) -> bool:
     if not selected:
         return True
-    # 岗位标注“经验不限”时，无论选了哪些具体年限都通过
-    if job_exp is not None and "不限" in job_exp:
-        return True
-    job = year_span(job_exp)
-    if job is None:
-        return True
+    job_unlimited = job_exp is not None and "不限" in job_exp
+    job = None if job_unlimited else year_span(job_exp)
+    if job is None and not job_unlimited:
+        return True  # 读不到年限放行
+    if job_unlimited:
+        # 岗位写“经验不限”：只有本地判定也选了“不限/经验不限”才命中
+        return any("不限" in s for s in selected)
     for s in selected:
-        if s == "不限" or "不限" in s:
+        if "不限" in s:
             continue
         want = year_span(s)
         if want is None:

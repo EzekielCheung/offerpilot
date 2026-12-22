@@ -1010,6 +1010,14 @@ class Boss:
                         continue
 
                     ai_ready = self._ai_match_ready()
+                    local_direction_skip = None
+                    if not ai_ready:
+                        _blf = self._lf()
+                        if _blf.get("relevance") is None or _blf.get("relevance") == 1:
+                            local_direction_skip = job_relevance.direction_skip_reason(
+                                job_name,
+                                LocalFilterService.split(_blf.get("relevanceInclude")),
+                            )
                     active_max_level = self._active_fresh_max_level()
                     if (
                         not ai_ready
@@ -1018,13 +1026,30 @@ class Boss:
                         and boss_active != ""
                         and not activity_freshness.within(boss_active, active_max_level)
                     ):
-                        log.info(
-                            "被过滤：HR活跃状态不满足本地判定 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
-                            _jstr(boss_company),
-                            _jstr(job_name),
-                            boss_active,
-                            self._lf().get("activity"),
-                        )
+                        if local_direction_skip is not None:
+                            log.info(
+                                "被过滤：HR活跃状态不满足本地判定且方向未命中，跳过 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
+                                _jstr(boss_company),
+                                _jstr(job_name),
+                                boss_active,
+                                self._lf().get("activity"),
+                            )
+                        else:
+                            activity_reason = "招聘者活跃度【%s】不满足本地判定要求" % boss_active
+                            log.info(
+                                "被过滤：HR活跃状态不满足本地判定，已放入待投递区 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
+                                _jstr(boss_company),
+                                _jstr(job_name),
+                                boss_active,
+                                self._lf().get("activity"),
+                            )
+                            self._remember_judged_skip(
+                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                            )
+                            self._record_pending_skip(
+                                job_name, boss_company, job_salary, ", ".join(tags),
+                                job_exp, job_deg, job_desc, job_encrypt_id, activity_reason,
+                            )
                         i += 1
                         continue
 
@@ -1161,22 +1186,7 @@ class Boss:
                         i += 1
                         continue
                     if decision != "auto_apply":
-                        # 本地判定（学历 / 经验 / 企业规模 / 薪资）兜底
-                        local_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
-                        if local_skip is not None:
-                            self._remember_judged_skip(
-                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
-                            )
-                            log.info(
-                                "被过滤：%s | 公司：%s | 岗位：%s",
-                                local_skip,
-                                _jstr(boss_company),
-                                _jstr(job_name),
-                            )
-                            i += 1
-                            continue
-
-                        # 方向闸门兜底
+                        # 方向闸门先判：方向不相关直接跳过，不进待投递
                         relevance_skip = None
                         blf = self._lf()
                         if blf.get("relevance") is None or blf.get("relevance") == 1:
@@ -1189,14 +1199,29 @@ class Boss:
                                 job_encrypt_id, job_name or "", boss_company or "", job_city or ""
                             )
                             log.info(
-                                "被过滤：%s，已放入待投递区 | 公司：%s | 岗位：%s",
+                                "被过滤：%s | 公司：%s | 岗位：%s",
                                 relevance_skip,
+                                _jstr(boss_company),
+                                _jstr(job_name),
+                            )
+                            i += 1
+                            continue
+
+                        # 方向相关但本地判定（学历 / 经验 / 企业规模 / 薪资）未命中 -> 待投递区
+                        local_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
+                        if local_skip is not None:
+                            self._remember_judged_skip(
+                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                            )
+                            log.info(
+                                "被过滤：%s，已放入待投递区 | 公司：%s | 岗位：%s",
+                                local_skip,
                                 _jstr(boss_company),
                                 _jstr(job_name),
                             )
                             self._record_pending_skip(
                                 job_name, boss_company, job_salary, ", ".join(tags),
-                                job_exp, job_deg, job_desc, job_encrypt_id, relevance_skip,
+                                job_exp, job_deg, job_desc, job_encrypt_id, local_skip,
                             )
                             i += 1
                             continue
@@ -1613,7 +1638,7 @@ class Boss:
 
     def _lf(self) -> Dict[str, Any]:
         """读取统一本地判定配置；未注入时返回空对象（等价"全部不限"）。"""
-        if self.local_filter_service is None:
+        if getattr(self, "local_filter_service", None) is None:
             return {
                 "degree": None,
                 "experience": None,
@@ -1624,7 +1649,7 @@ class Boss:
                 "relevance": 1,
                 "relevanceInclude": None,
             }
-        if self._local_filter_snapshot is None:
+        if getattr(self, "_local_filter_snapshot", None) is None:
             self._local_filter_snapshot = self.local_filter_service.get()
         return self._local_filter_snapshot
 

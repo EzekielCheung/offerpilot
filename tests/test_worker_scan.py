@@ -288,19 +288,19 @@ class WorkerSingleComboDepthTest(unittest.TestCase):
 
 
 class WorkerLocalSkipPendingTest(unittest.TestCase):
-    """本地判定过滤的岗位进入待投递；黑名单/地域仍直接跳过。"""
+    """本地判定过滤的岗位进入待投递；黑名单/地域/方向未命中仍直接跳过。"""
 
     def test_liepin_skip_reason_classification(self):
         self.assertFalse(Liepin._skip_should_pending("公司黑名单命中【外包】"))
         self.assertFalse(Liepin._skip_should_pending("岗位黑名单命中【销售】"))
         self.assertFalse(Liepin._skip_should_pending("HR黑名单命中【某HR】"))
         self.assertFalse(Liepin._skip_should_pending("地域【北京】不在指定范围[上海]"))
-        # 只有岗位方向未命中才进入待投递；学历/经验/薪资/规模/活跃度直接跳过
-        self.assertFalse(Liepin._skip_should_pending("工作年限【3-5年】不在所选范围"))
-        self.assertFalse(Liepin._skip_should_pending("学历要求【博士】不在所选范围"))
-        self.assertFalse(Liepin._skip_should_pending("薪资【10-15K】与期望 20-30k 无交集"))
-        self.assertFalse(Liepin._skip_should_pending("招聘者活跃度【】不满足一天以内"))
-        self.assertTrue(Liepin._skip_should_pending("岗位标题未命中投递方向"))
+        # 方向相关的岗位其他条件未命中进入待投递；黑名单/地域/方向未命中直接跳过
+        self.assertTrue(Liepin._skip_should_pending("工作年限【3-5年】不在所选范围"))
+        self.assertTrue(Liepin._skip_should_pending("学历要求【博士】不在所选范围"))
+        self.assertTrue(Liepin._skip_should_pending("薪资【10-15K】与期望 20-30k 无交集"))
+        self.assertTrue(Liepin._skip_should_pending("招聘者活跃度【】不满足一天以内"))
+        self.assertFalse(Liepin._skip_should_pending("岗位标题未命中投递方向"))
         # AI 硬过滤已取消
         self.assertFalse(hasattr(Liepin, "ai_hard_filter_skip_reason"))
 

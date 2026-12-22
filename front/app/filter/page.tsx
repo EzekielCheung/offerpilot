@@ -36,36 +36,41 @@ function ChipGroup({
   value,
   onChange,
   hint,
+  platforms,
 }: {
   label: string
   options: string[]
   value?: string
   onChange: (v: string) => void
   hint?: string
+  platforms?: Record<string, string[]>
 }) {
   const selected = splitValues(value)
   return (
     <div className="space-y-2">
       <Label>{label}</Label>
       <div className="flex flex-wrap gap-2 pt-1">
-        {options.map((o) => (
-          <Button
-            key={o}
-            type="button"
-            size="sm"
-            variant={selected.includes(o) ? 'default' : 'outline'}
-            onClick={() => onChange(toggleValue(value, o))}
-          >
-            {o}
-          </Button>
-        ))}
+        {options.map((o) => {
+          const from = platforms?.[o] || []
+          return (
+            <Button
+              key={o}
+              type="button"
+              size="sm"
+              variant={selected.includes(o) ? 'default' : 'outline'}
+              onClick={() => onChange(toggleValue(value, o))}
+            >
+              {from.length ? `${o}(${from.join('/')})` : o}
+            </Button>
+          )
+        })}
       </div>
       {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   )
 }
 
-// 三平台筛选字段选项并集（后端 /api/local-filter 也会返回 options，优先使用后端结果）
+// 三平台筛选字段选项并集（后端 /api/local-filter 也会返回 options / optionPlatforms，优先使用后端结果）
 const DEFAULT_OPTIONS = {
   degree: ['不限', '博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下'],
   experience: [
@@ -82,6 +87,63 @@ const DEFAULT_OPTIONS = {
     '不限', '在线', '今日活跃', '一日内活跃', '三日内活跃',
     '一天以内', '三天以内', '一周以内', '一个月以内',
   ],
+}
+
+const ALL_PLATFORMS = ['BOSS', '猎聘', '智联']
+
+const DEFAULT_OPTION_PLATFORMS: Record<string, Record<string, string[]>> = {
+  degree: {
+    '不限': ALL_PLATFORMS,
+    '博士': ['BOSS', '猎聘'],
+    '硕士': ALL_PLATFORMS,
+    '本科': ALL_PLATFORMS,
+    '大专': ALL_PLATFORMS,
+    '中专/中技': ALL_PLATFORMS,
+    '高中': ALL_PLATFORMS,
+    '初中及以下': ALL_PLATFORMS,
+  },
+  experience: {
+    '不限': ALL_PLATFORMS,
+    '经验不限': ['BOSS', '智联'],
+    '在校生': ['BOSS'],
+    '应届生': ['猎聘'],
+    '应届毕业生': ['BOSS'],
+    '1年以内': ['猎聘'],
+    '1年以下': ['BOSS', '智联'],
+    '1-3年': ALL_PLATFORMS,
+    '3-5年': ALL_PLATFORMS,
+    '5-10年': ALL_PLATFORMS,
+    '10年以上': ALL_PLATFORMS,
+  },
+  companySize: {
+    '不限': ALL_PLATFORMS,
+    '0-20人': ['BOSS'],
+    '20人以下': ['智联'],
+    '1-49人': ['猎聘'],
+    '50-99人': ['猎聘'],
+    '20-99人': ['BOSS', '智联'],
+    '100-299人': ['智联'],
+    '300-499人': ['智联'],
+    '100-499人': ['BOSS', '猎聘'],
+    '500-999人': ALL_PLATFORMS,
+    '1000-2000人': ['猎聘'],
+    '2000-5000人': ['猎聘'],
+    '5000-10000人': ['猎聘'],
+    '5000-9999人': ['猎聘'],
+    '1000-9999人': ['BOSS', '智联'],
+    '10000人以上': ALL_PLATFORMS,
+  },
+  activity: {
+    '不限': ALL_PLATFORMS,
+    '在线': ['智联'],
+    '今日活跃': ['BOSS', '智联'],
+    '一日内活跃': ['BOSS'],
+    '三日内活跃': ['BOSS'],
+    '一天以内': ['猎聘'],
+    '三天以内': ['猎聘'],
+    '一周以内': ['猎聘'],
+    '一个月以内': ['猎聘'],
+  },
 }
 
 interface LocalFilterConfig {
@@ -110,6 +172,7 @@ export default function FilterPage() {
     relevanceInclude: '',
   })
   const [options, setOptions] = useState(DEFAULT_OPTIONS)
+  const [optionPlatforms, setOptionPlatforms] = useState(DEFAULT_OPTION_PLATFORMS)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [modal, setModal] = useState<MessageModalState>(null)
@@ -150,6 +213,14 @@ export default function FilterPage() {
               experience: data.options.experience?.length ? data.options.experience : DEFAULT_OPTIONS.experience,
               companySize: data.options.companySize?.length ? data.options.companySize : DEFAULT_OPTIONS.companySize,
               activity: data.options.activity?.length ? data.options.activity : DEFAULT_OPTIONS.activity,
+            })
+          }
+          if (data.optionPlatforms) {
+            setOptionPlatforms({
+              degree: data.optionPlatforms.degree || DEFAULT_OPTION_PLATFORMS.degree,
+              experience: data.optionPlatforms.experience || DEFAULT_OPTION_PLATFORMS.experience,
+              companySize: data.optionPlatforms.companySize || DEFAULT_OPTION_PLATFORMS.companySize,
+              activity: data.optionPlatforms.activity || DEFAULT_OPTION_PLATFORMS.activity,
             })
           }
           setConfig({
@@ -215,16 +286,16 @@ export default function FilterPage() {
           <p>
             <strong>本页只决定「投不投」，不影响搜索。</strong>平台搜索只按关键词和城市（智联额外带经验、学历），
             其余筛选条件都只在这里判定。筛选选项已合并展示 Boss / 猎聘 / 智联三平台的字段并集，
-            不同平台叫法（如 1年以下 / 1年以内、今日活跃 / 一天以内）都可以直接选择。
+            每个选项后面括号里标注了提供该档位的平台；不同平台叫法（如 1年以下 / 1年以内、今日活跃 / 一天以内）都可以直接选择。
           </p>
           <p>
-            <strong>「不限」岗位与选项</strong>：岗位标注<strong>「学历不限 / 经验不限」</strong>时，
-            即使你选了具体学历或具体年限也会通过；勾选选项里的「不限」= 只投岗位标注不限（或读不到该字段）的岗位；
-            整项<strong>一个都不勾</strong>才是"这一项不筛选"。
+            <strong>「不限」岗位与选项</strong>：本地判定选什么就命中什么。岗位标注<strong>「学历不限 / 经验不限」</strong>时，
+            只有你在本地判定也勾选了「不限」才会通过；只勾具体学历或具体年限时，写「不限」的岗位不会命中。
+            勾选选项里的「不限」= 只投岗位标注不限（或读不到该字段）的岗位；整项<strong>一个都不勾</strong>才是"这一项不筛选"。
           </p>
           <p className="text-xs">
-            例：经验只勾「1-3年」→ 要求 1-3 年、写"经验不限"、读不到年限的岗位都会通过；
-            勾「1-3年 + 不限」→ 1-3年 和写"经验不限"的都投。
+            例：经验只勾「1-3年」→ 只投要求 1-3 年的；勾「1-3年 + 不限」→ 1-3年 和写"经验不限"的都投；
+            读不到年限的岗位仍放行。
           </p>
         </div>
       </div>
@@ -233,26 +304,31 @@ export default function FilterPage() {
         <Card>
           <CardHeader>
             <CardTitle>硬性条件</CardTitle>
-            <CardDescription>不满足任一项直接跳过，日志会记录跳过原因</CardDescription>
+            <CardDescription>
+              不满足任一项的岗位不投递：投递方向未命中直接跳过，其他条件未命中进入待投递区
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             <ChipGroup
               label="学历"
               options={options.degree}
+              platforms={optionPlatforms.degree}
               value={config.degree}
               onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
-              hint="按学历等级匹配；岗位写「学历不限」或读不到学历时直接通过；勾「不限」= 只投岗位写不限/读不到的"
+              hint="按学历等级匹配；岗位写「学历不限」时只有勾了「不限」才通过，读不到学历时放行；勾「不限」= 只投岗位写不限/读不到的"
             />
             <ChipGroup
               label="工作年限"
               options={options.experience}
+              platforms={optionPlatforms.experience}
               value={config.experience}
               onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-              hint="按区间交集判定，多选取并集；岗位写「经验不限」或读不到年限时直接通过；勾「不限」= 只投岗位写不限/读不到的"
+              hint="按区间交集判定，多选取并集；岗位写「经验不限」时只有勾了「不限」才通过，读不到年限时放行；勾「不限」= 只投岗位写不限/读不到的"
             />
             <ChipGroup
               label="企业规模"
               options={options.companySize}
+              platforms={optionPlatforms.companySize}
               value={config.companySize}
               onChange={(v) => setConfig((c) => ({ ...c, companySize: v }))}
               hint="多选取并集；勾「不限」= 只投公司规模标注不限的"
@@ -260,6 +336,7 @@ export default function FilterPage() {
             <ChipGroup
               label="招聘者活跃度"
               options={options.activity}
+              platforms={optionPlatforms.activity}
               value={config.activity}
               onChange={(v) => setConfig((c) => ({ ...c, activity: v }))}
               hint="三平台活跃度选项并集；勾「不限」= 不做限制；读不到活跃信息时放行"

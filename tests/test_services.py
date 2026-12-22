@@ -466,6 +466,33 @@ class LocalFilterServiceTest(_BaseCase):
         for name in ("在线", "今日活跃", "一日内活跃", "三日内活跃", "一天以内", "三天以内", "一周以内", "一个月以内"):
             self.assertIn(name, opts["activity"])
 
+        # 每个选项都要标注平台来源，且展示用选项与平台映射保持一致
+        platforms = svc.option_platforms()
+        for key in ("degree", "experience", "companySize", "activity"):
+            self.assertEqual(set(opts[key]), set(platforms[key].keys()))
+            for name in opts[key]:
+                self.assertTrue(platforms[key][name], f"{key}/{name} 缺少平台标注")
+        self.assertEqual(["BOSS", "猎聘"], platforms["degree"]["博士"])
+        self.assertEqual(["BOSS", "猎聘", "智联"], platforms["degree"]["本科"])
+        self.assertEqual(["BOSS"], platforms["experience"]["在校生"])
+        self.assertEqual(["猎聘"], platforms["experience"]["应届生"])
+        self.assertEqual(["BOSS"], platforms["experience"]["应届毕业生"])
+        self.assertEqual(["BOSS", "智联"], platforms["experience"]["经验不限"])
+        self.assertEqual(["猎聘"], platforms["experience"]["1年以内"])
+        self.assertEqual(["BOSS", "智联"], platforms["experience"]["1年以下"])
+        self.assertEqual(["BOSS", "猎聘", "智联"], platforms["experience"]["3-5年"])
+        self.assertEqual(["BOSS"], platforms["companySize"]["0-20人"])
+        self.assertEqual(["智联"], platforms["companySize"]["20人以下"])
+        self.assertEqual(["猎聘"], platforms["companySize"]["1-49人"])
+        self.assertEqual(["BOSS", "智联"], platforms["companySize"]["20-99人"])
+        self.assertEqual(["BOSS", "猎聘"], platforms["companySize"]["100-499人"])
+        self.assertEqual(["智联"], platforms["activity"]["在线"])
+        self.assertEqual(["BOSS", "智联"], platforms["activity"]["今日活跃"])
+        self.assertEqual(["BOSS"], platforms["activity"]["一日内活跃"])
+        self.assertEqual(["BOSS"], platforms["activity"]["三日内活跃"])
+        self.assertEqual(["猎聘"], platforms["activity"]["一天以内"])
+        self.assertEqual(["猎聘"], platforms["activity"]["一个月以内"])
+
     def test_legacy_default_directions_migrated_to_unlimited(self):
         svc = LocalFilterService()
         svc.ensure_table_exists()

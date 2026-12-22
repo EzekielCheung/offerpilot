@@ -884,12 +884,14 @@ class Liepin:
 
     @staticmethod
     def _skip_should_pending(reason: Optional[str]) -> bool:
-        """本地判定/AI 降级过滤时，只有“岗位方向未命中”才放入待投递区。
+        """本地判定/AI 降级过滤时，方向相关的岗位其他条件未命中才放入待投递区。
 
-        黑名单、地域、学历/经验/薪资/规模/活跃度等明确不匹配直接跳过。
+        黑名单、地域、岗位方向未命中直接跳过。
         """
         text = str(reason or "")
-        return "投递方向" in text
+        if "黑名单" in text or text.startswith("地域") or "投递方向" in text:
+            return False
+        return True
 
     def _read_jd_for_pending(self, card: Any, job_name: str) -> str:
         """本地判定过滤时点开详情面板读取 JD（仅用于写入待投递区，不投递）。"""
@@ -1522,6 +1524,15 @@ class Liepin:
 
         # 2026-12-09：筛选条件统一从「本地判定」配置读（三平台共用一套）
         lf = self.local_filter()
+        # 方向闸门先判：方向不相关直接跳过（不进待投递）；方向相关再看其他条件
+        relevance = lf.get("relevance")
+        if relevance is None or relevance == 1:
+            relevance_skip = job_relevance.direction_skip_reason(
+                job_title,
+                LocalFilterService.split(lf.get("relevanceInclude")),
+            )
+            if relevance_skip is not None:
+                return relevance_skip
         # 2026-12-09：统一走 LocalFilterMatcher —— 学历按等级、年限/规模/薪资按区间交集
         if not local_filter_matcher.match_degree(self.split_cfg(lf.get("degree")), job_edu_req):
             return "学历要求【" + str(job_edu_req) + "】不在所选范围"
@@ -1536,15 +1547,6 @@ class Liepin:
         activity_skip = self.check_hr_activity(lf.get("activity"), hr_active)
         if activity_skip is not None:
             return activity_skip
-        # 方向闸门（2026-12-09 语义调整）：从"排除"改为"投递方向白名单"
-        relevance = lf.get("relevance")
-        if relevance is None or relevance == 1:
-            relevance_skip = job_relevance.direction_skip_reason(
-                job_title,
-                LocalFilterService.split(lf.get("relevanceInclude")),
-            )
-            if relevance_skip is not None:
-                return relevance_skip
         return None
 
     def area_filter_active(self, city_code: Optional[str]) -> bool:

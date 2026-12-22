@@ -28,6 +28,69 @@ ACTIVITY_OPTIONS = [
     "不限", "在线", "今日活跃", "一日内活跃", "三日内活跃",
     "一天以内", "三天以内", "一周以内", "一个月以内",
 ]
+
+PLATFORM_BOSS = "BOSS"
+PLATFORM_LIEPIN = "猎聘"
+PLATFORM_ZHILIAN = "智联"
+ALL_PLATFORMS = [PLATFORM_BOSS, PLATFORM_LIEPIN, PLATFORM_ZHILIAN]
+
+# 每个筛选档位来自哪些平台（用于本地判定页在选项后展示平台来源）
+OPTION_PLATFORMS: Dict[str, Dict[str, List[str]]] = {
+    "degree": {
+        "不限": ALL_PLATFORMS,
+        "博士": [PLATFORM_BOSS, PLATFORM_LIEPIN],
+        "硕士": ALL_PLATFORMS,
+        "本科": ALL_PLATFORMS,
+        "大专": ALL_PLATFORMS,
+        "中专/中技": ALL_PLATFORMS,
+        "高中": ALL_PLATFORMS,
+        "初中及以下": ALL_PLATFORMS,
+    },
+    "experience": {
+        "不限": ALL_PLATFORMS,
+        "经验不限": [PLATFORM_BOSS, PLATFORM_ZHILIAN],
+        "在校生": [PLATFORM_BOSS],
+        "应届生": [PLATFORM_LIEPIN],
+        "应届毕业生": [PLATFORM_BOSS],
+        "1年以内": [PLATFORM_LIEPIN],
+        "1年以下": [PLATFORM_BOSS, PLATFORM_ZHILIAN],
+        "1-3年": ALL_PLATFORMS,
+        "3-5年": ALL_PLATFORMS,
+        "5-10年": ALL_PLATFORMS,
+        "10年以上": ALL_PLATFORMS,
+    },
+    "companySize": {
+        "不限": ALL_PLATFORMS,
+        "0-20人": [PLATFORM_BOSS],
+        "20人以下": [PLATFORM_ZHILIAN],
+        "1-49人": [PLATFORM_LIEPIN],
+        "50-99人": [PLATFORM_LIEPIN],
+        "20-99人": [PLATFORM_BOSS, PLATFORM_ZHILIAN],
+        "100-299人": [PLATFORM_ZHILIAN],
+        "300-499人": [PLATFORM_ZHILIAN],
+        "100-499人": [PLATFORM_BOSS, PLATFORM_LIEPIN],
+        "500-999人": ALL_PLATFORMS,
+        "1000-2000人": [PLATFORM_LIEPIN],
+        "2000-5000人": [PLATFORM_LIEPIN],
+        "5000-10000人": [PLATFORM_LIEPIN],
+        # 本地判定旧档位，语义等同猎聘的 5000-10000人（split 会做归一化）
+        "5000-9999人": [PLATFORM_LIEPIN],
+        "1000-9999人": [PLATFORM_BOSS, PLATFORM_ZHILIAN],
+        "10000人以上": ALL_PLATFORMS,
+    },
+    "activity": {
+        "不限": ALL_PLATFORMS,
+        "在线": [PLATFORM_ZHILIAN],
+        "今日活跃": [PLATFORM_BOSS, PLATFORM_ZHILIAN],
+        "一日内活跃": [PLATFORM_BOSS],
+        "三日内活跃": [PLATFORM_BOSS],
+        "一天以内": [PLATFORM_LIEPIN],
+        "三天以内": [PLATFORM_LIEPIN],
+        "一周以内": [PLATFORM_LIEPIN],
+        "一个月以内": [PLATFORM_LIEPIN],
+    },
+}
+
 # 旧版本内置的默认方向词：启动时若库里仍是这套原样默认值，则清空为不限方向
 LEGACY_DEFAULT_DIRECTIONS = "Agent,智能体,大模型,LLM,RAG,AI应用"
 
@@ -166,6 +229,22 @@ class LocalFilterService:
                  data.get("salaryMin"), data.get("salaryMax"), data.get("activity"), data.get("relevance"))
         return data
 
+    def _boss_extra_names(self) -> Dict[str, List[str]]:
+        """读取 BOSS 选项表里额外的学历/经验/规模档位（统一归到 BOSS 平台）。"""
+        extra: Dict[str, List[str]] = {"degree": [], "experience": [], "companySize": []}
+        try:
+            from app import deps
+            boss = deps.get_boss_service()
+            for key, opt_type in (("degree", "degree"), ("experience", "experience"),
+                                  ("companySize", "scale")):
+                for opt in boss.get_options_by_type(opt_type) or []:
+                    name = str((opt or {}).get("name") or "").strip()
+                    if name and name not in extra[key]:
+                        extra[key].append(name)
+        except Exception as exc:
+            log.debug("[本地判定] 读取平台选项并集失败（使用内置并集）: %s", exc)
+        return extra
+
     def options(self) -> Dict[str, List[str]]:
         """本地判定页筛选项：三平台筛选字段的并集（并补充 BOSS 选项表里额外的档位）。"""
         out: Dict[str, List[str]] = {
@@ -174,17 +253,28 @@ class LocalFilterService:
             "companySize": list(COMPANY_SIZE_OPTIONS),
             "activity": list(ACTIVITY_OPTIONS),
         }
-        try:
-            from app import deps
-            boss = deps.get_boss_service()
-            for key, opt_type in (("degree", "degree"), ("experience", "experience"),
-                                  ("companySize", "scale")):
-                for opt in boss.get_options_by_type(opt_type) or []:
-                    name = str((opt or {}).get("name") or "").strip()
-                    if name and name not in out[key]:
-                        out[key].append(name)
-        except Exception as exc:
-            log.debug("[本地判定] 读取平台选项并集失败（使用内置并集）: %s", exc)
+        for key, names in self._boss_extra_names().items():
+            for name in names:
+                if name not in out[key]:
+                    out[key].append(name)
+        return out
+
+    def option_platforms(self) -> Dict[str, Dict[str, List[str]]]:
+        """每个筛选档位对应的平台来源（如 1年以内 -> [猎聘]）。"""
+        extras = self._boss_extra_names()
+        out: Dict[str, Dict[str, List[str]]] = {}
+        for key in ("degree", "experience", "companySize", "activity"):
+            mapping: Dict[str, List[str]] = {}
+            names = list(OPTION_PLATFORMS.get(key, {}).keys())
+            for name in extras.get(key, []):
+                if name not in names:
+                    names.append(name)
+            for name in names:
+                plats = list(OPTION_PLATFORMS.get(key, {}).get(name) or [])
+                if not plats and name in extras.get(key, []):
+                    plats = [PLATFORM_BOSS]
+                mapping[name] = plats
+            out[key] = mapping
         return out
 
     @staticmethod
