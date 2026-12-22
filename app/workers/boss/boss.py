@@ -60,7 +60,7 @@ from app.workers.utils import (
 from app.workers.utils.account_blocked import AccountBlockedException
 from app.workers.utils.constant import UNLIMITED_CODE
 from app.workers.utils.job import Job
-from app.workers.utils.playwright_util import sleep, sleep_ms
+from app.workers.utils.playwright_util import human_mouse_move, sleep, sleep_ms
 from app.workers.utils.risk_guard import RiskGuard
 
 log = logging.getLogger(__name__)
@@ -240,6 +240,8 @@ class Boss:
         self._result_list: List[Job] = []
         self._last_skip_was_already_chat = False
         self._chatted_encrypt_ids: Optional[Set[str]] = None
+        # 已判定跳过岗位的 encryptId 集合（跨轮从 job_evaluation 加载，本轮新判定的补进来）
+        self._judged_skip_ids: Optional[Set[str]] = None
         self._pre_skipped_already_chat = 0
 
         # 本地判定配置快照（一轮内不变）
@@ -317,6 +319,19 @@ class Boss:
         # 批次休整 / 等待验证期间响应停止指令
         self.risk_guard.set_stop_checker(lambda: bool(self.should_stop_callback is not None
                                                       and self.should_stop_callback()))
+        # 等待期间周期性做拟人动作（鼠标小幅移动），降低页面长时间静止带来的机器特征
+        self.risk_guard.set_humanizer(lambda: human_mouse_move(self.page))
+        # 2026-12-22：加载 AI 已判定跳过的岗位（job_evaluation），跨轮不再重复评估
+        try:
+            skipped: Set[str] = set()
+            if self.match_service is not None and hasattr(self.match_service, "list_skipped_keys"):
+                skipped = set(self.match_service.list_skipped_keys("boss") or set())
+            self._judged_skip_ids = set(self._judged_skip_ids or set()) | skipped
+            log.info("Boss 已判定跳过岗位集合加载完成：%d 条", len(self._judged_skip_ids))
+        except Exception as e:
+            log.debug("Boss 加载已判定跳过集合失败（忽略）：%s", e)
+            if self._judged_skip_ids is None:
+                self._judged_skip_ids = set()
         # 调整 boss_data 表结构：将 encrypt_id、encrypt_user_id 前置
         try:
             self.boss_service.ensure_boss_data_column_order()
@@ -460,6 +475,9 @@ class Boss:
             log.error("Boss账号已被限制访问（403），本次任务终止，共发起 %d 个沟通", len(self._result_list))
         elif self._daily_limit_reached:
             log.info("Boss今日沟通次数已达上限，本次任务结束，共发起 %d 个沟通", len(self._result_list))
+        timing = self.risk_guard.format_timings()
+        if timing:
+            log.info("[Boss] 本轮耗时分布：%s", timing)
         return len(self._result_list)
 
     def get_result_list(self) -> List[Job]:
@@ -993,6 +1011,26 @@ class Boss:
                             i += 1
                             continue
 
+                    # 已判定跳过去重（2026-12-22）：此前 AI 判过 skip/pending 的岗位不再重复评估
+                    if self._is_judged_skip(job_encrypt_id):
+                        log.info(
+                            "已判定跳过（库内/AI记录），跳过 | 公司：%s | 岗位：%s",
+                            _jstr(boss_company), _jstr(job_name),
+                        )
+                        i += 1
+                        continue
+                    # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：学历/经验/企业规模/薪资完全不满足配置时跳过
+                    if ai_ready:
+                        hard_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
+                        if hard_skip is not None:
+                            self._remember_judged_skip(job_encrypt_id)
+                            log.info(
+                                "被过滤（AI模式硬过滤）：%s | 公司：%s | 岗位：%s",
+                                hard_skip, _jstr(boss_company), _jstr(job_name),
+                            )
+                            i += 1
+                            continue
+
                     # AI 匹配决策：读取 JD 与简历语义匹配；未启用或降级时沿用本地规则兜底
                     decision = None
                     match_result = None
@@ -1020,6 +1058,7 @@ class Boss:
                         match_result = self._evaluate_ai_match(match_job)
                         decision = match_result.get("decision")
                     if decision == "pending":
+                        self._remember_judged_skip(job_encrypt_id)
                         log.info(
                             "AI匹配进入待投递区（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1028,6 +1067,7 @@ class Boss:
                         i += 1
                         continue
                     if decision == "skip":
+                        self._remember_judged_skip(job_encrypt_id)
                         log.info(
                             "AI匹配跳过（综合 %.1f 分）| 公司：%s | 岗位：%s | 原因：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1506,11 +1546,16 @@ class Boss:
         return self._ai_ready_cache
 
     def _evaluate_ai_match(self, job_data: Dict[str, Any]) -> Dict[str, Any]:
+        started = time.time()
         try:
             return self.match_service.evaluate("boss", job_data)
         except Exception as exc:
             log.warning("Boss AI匹配评估失败，降级本地规则：%s", exc)
             return {"decision": "fallback", "fallbackReason": str(exc)}
+        finally:
+            rg = getattr(self, "risk_guard", None)
+            if rg is not None:
+                rg.add_timing("AI匹配", time.time() - started)
 
     def local_filter_skip_reason(
         self,
@@ -1818,6 +1863,20 @@ class Boss:
             return False
         job_id = job.encryptId
         return job_id is not None and job_id.strip() != "" and job_id in self._chatted_encrypt_ids
+
+    def _is_judged_skip(self, encrypt_id: Optional[str]) -> bool:
+        """该岗位是否此前已被 AI 判定跳过/待定（跨轮从 job_evaluation 加载，本轮动态补录）。"""
+        ids = getattr(self, "_judged_skip_ids", None)
+        if not ids or not encrypt_id:
+            return False
+        return encrypt_id.strip() in ids
+
+    def _remember_judged_skip(self, encrypt_id: Optional[str]) -> None:
+        """把刚被 AI 判定跳过/待定的岗位记入本轮集合（后续关键词不再重复评估）。"""
+        if getattr(self, "_judged_skip_ids", None) is None:
+            self._judged_skip_ids = set()
+        if encrypt_id and encrypt_id.strip():
+            self._judged_skip_ids.add(encrypt_id.strip())
 
     def _remember_chatted(self, job: Optional[Job]) -> None:
         """把刚沟通成功的岗位记进集合，供同一轮后续关键词跳过。"""
@@ -2507,12 +2566,23 @@ class Boss:
             wait_time,
             self.config.debugger if self.config is not None else None,
         )
+        # 自适应降速：验证命中后间隔放大（封顶 2 倍）
+        try:
+            seconds = max(1, int(round(seconds * self.risk_guard.slowdown_factor)))
+        except Exception:
+            pass
+        self.risk_guard.add_timing("等待", seconds)
         # 分段睡：wait_time 允许配得很大，一次性 sleep 几十秒会被卡死看门狗误判
         deadline = _now_ms() + seconds * 1000.0
         while _now_ms() < deadline:
             if self._is_stopped():
                 return
             self._heartbeat()
+            # 等待期间周期性做拟人动作（鼠标小幅移动）
+            try:
+                self.risk_guard.maybe_humanize()
+            except Exception:
+                pass
             remain_ms = deadline - _now_ms()
             sleep(max(1, min(5, int((remain_ms + 999) // 1000))))
 
@@ -2690,6 +2760,7 @@ class Boss:
                 0,
             )
             if self._try_auto_pass_slider(page, entry_url):
+                self.risk_guard.note_verify_hit()
                 self.risk_guard.cooldown_after_verify(self._is_stopped)
                 return
 
@@ -2707,6 +2778,7 @@ class Boss:
                 return
             if not self.is_security_verify_url(url):
                 log.info("已离开安全验证页，继续投递：%s", url)
+                self.risk_guard.note_verify_hit()
                 self.risk_guard.cooldown_after_verify(self._is_stopped)
                 return
 

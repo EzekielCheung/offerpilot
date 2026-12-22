@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app import db
@@ -137,6 +139,57 @@ class JobMatchService:
             return embedding_service.get_embedding_service().is_available()
         except Exception:
             return False
+
+    # ==================== 已判定跳过岗位（去重） ====================
+
+    def _active_resume_id(self):
+        try:
+            row = self._resumes().get_active_row()
+            return row.get("id") if row else None
+        except Exception:
+            return None
+
+    def _skipped_rows(self, platform: str, columns: str, max_age_days: int):
+        p = str(platform or "").strip().lower()
+        resume_id = self._active_resume_id()
+        if resume_id is None:
+            return []
+        days = max(1, int(max_age_days))
+        since = (datetime.now() - timedelta(days=days)).isoformat()
+        return db.query_all(
+            f"SELECT {columns} FROM job_evaluation WHERE platform=? AND decision='skip' "
+            "AND resume_id=? AND (fallback_reason IS NULL OR fallback_reason='') "
+            "AND (reasons IS NULL OR reasons NOT LIKE '%黑名单%') AND updated_at >= ?",
+            (p, resume_id, since), path=self._path())
+
+    def list_skipped_keys(self, platform: str, max_age_days: int = 7) -> set:
+        """返回指定平台下被判定为 skip 的岗位 key（job_key），供 worker 卡片层去重。
+
+        只复用：当前激活简历、非降级结果、非黑名单命中、最近 max_age_days 天内的 skip。
+        配置/简历变化后旧结论可能过期，用时间窗口限制影响范围。
+        """
+        keys = set()
+        try:
+            for r in self._skipped_rows(platform, "job_key", max_age_days) or []:
+                k = str(r.get("job_key") or "").strip()
+                if k:
+                    keys.add(k)
+        except Exception as exc:
+            log.debug("[AI匹配] 读取已判定跳过集合失败（忽略）: %s", exc)
+        return keys
+
+    def list_skipped_title_company_keys(self, platform: str, max_age_days: int = 7) -> set:
+        """返回 skip 岗位的「标题\\u0001公司」键（智联卡片层拿不到 jobId 时用）。"""
+        keys = set()
+        try:
+            for r in self._skipped_rows(platform, "job_title, company_name", max_age_days) or []:
+                t = re.sub(r"\s+", "", str(r.get("job_title") or ""))
+                c = re.sub(r"\s+", "", str(r.get("company_name") or ""))
+                if t and c:
+                    keys.add(t + "\u0001" + c)
+        except Exception as exc:
+            log.debug("[AI匹配] 读取已判定跳过(标题公司)集合失败（忽略）: %s", exc)
+        return keys
 
     # ==================== 评估入口 ====================
 

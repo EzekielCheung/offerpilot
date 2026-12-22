@@ -24,6 +24,11 @@ KEY_STRICT_JOB_MAX = "RISK_STRICT_JOB_WAIT_MAX_MS"
 KEY_STRICT_BATCH_SIZE = "RISK_STRICT_BATCH_SIZE"
 KEY_SCAN_MIN = "RISK_SCAN_WAIT_MIN_MS"
 KEY_SCAN_MAX = "RISK_SCAN_WAIT_MAX_MS"
+# 保护性节奏（猎聘 / 智联等使用；Boss 自带小时配额与静默时段）
+KEY_HOURLY_QUOTA = "RISK_HOURLY_QUOTA"
+KEY_QUIET_START_HOUR = "RISK_QUIET_START_HOUR"
+KEY_QUIET_END_HOUR = "RISK_QUIET_END_HOUR"
+KEY_MAX_ROUND_MINUTES = "RISK_MAX_ROUND_MINUTES"
 
 
 def int_from(snapshot: Dict[str, str], key: str, default_value: int) -> int:
@@ -81,6 +86,10 @@ class RiskConfig:
             (KEY_STRICT_BATCH_SIZE, RiskGuard.STRICT_BATCH_SIZE),
             (KEY_SCAN_MIN, RiskGuard.STRICT_SCAN_WAIT_MIN_MS),
             (KEY_SCAN_MAX, RiskGuard.STRICT_SCAN_WAIT_MAX_MS),
+            (KEY_HOURLY_QUOTA, RiskGuard.HOURLY_DELIVERY_QUOTA),
+            (KEY_QUIET_START_HOUR, RiskGuard.QUIET_START_HOUR),
+            (KEY_QUIET_END_HOUR, RiskGuard.QUIET_END_HOUR),
+            (KEY_MAX_ROUND_MINUTES, RiskGuard.MAX_ROUND_MINUTES),
         ]
         for key, default_value in pairs:
             raw = all_cfg.get(key)

@@ -5,6 +5,7 @@
 - 提供列迁移工具 ensure_columns（替代原 SqliteSchemaSupport）；
 - 提供启动时的旧库迁移、模板建库与按天备份（替代原 OfferPilotApplication.main）。
 """
+
 from __future__ import annotations
 
 import logging
@@ -190,6 +191,7 @@ def today_str() -> str:
 # ---------------------------------------------------------------------------
 # 启动期数据库准备（对齐 OfferPilotApplication.main）
 # ---------------------------------------------------------------------------
+
 
 def migrate_legacy_database() -> None:
     """把旧库 db/getjobs.db 复制成 db/offerpilot.db（保留旧文件）。"""

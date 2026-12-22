@@ -175,6 +175,18 @@ class MatchGraphTest(unittest.TestCase):
         self.assertIn("LLM", result["fallback_reason"])
         llm_module.set_default_client(None)
 
+    def test_llm_pruned_when_upper_bound_below_skip(self):
+        # BGE 0 分、权重 bge=0.1 / llm=0.9 -> LLM 满分理论上限 90 分；跳过阈值 95 -> 无需调 LLM
+        cfg = {"llmEnabled": True, "autoApplyScore": 99.0, "skipScore": 95.0,
+               "bgeWeight": 0.1, "llmWeight": 0.9}
+        fake = FakeLlm(100.0)
+        result = run_match(_resume_state(llm=fake, cfg=cfg, jd="SKIP_TEST 岗位"))
+        self.assertEqual(0, fake.calls)
+        self.assertFalse(result["llm_used"])
+        self.assertEqual("skip", result["decision"])
+        self.assertLess(result["final_score"], 95.0)
+        self.assertTrue(any("跳过 LLM 精排" in r for r in result["reasons"]), result["reasons"])
+
     def test_parse_llm_output_code_fence(self):
         parsed = llm_module.parse_llm_output(
             '```json\n{"score": 88, "matchedSkills": ["Python"], "reasons": ["ok"]}\n```'
@@ -264,6 +276,17 @@ class ResumeAndPendingApiTest(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual("ready", self.client.get(f"/api/resume/{rid}").json()["resume"]["status"])
         self.assertIn("Python", self.client.get(f"/api/resume/{rid}").json()["resume"]["rawText"])
+
+    def test_01b_bundle_cache(self):
+        # 激活简历 bundle 缓存：连续两次取到同一对象，主动失效后重新加载
+        b1 = self.resume_svc.get_active_bundle()
+        b2 = self.resume_svc.get_active_bundle()
+        self.assertIsNotNone(b1)
+        self.assertIs(b1, b2)
+        self.resume_svc.invalidate_bundle_cache()
+        b3 = self.resume_svc.get_active_bundle()
+        self.assertIsNotNone(b3)
+        self.assertIsNot(b1, b3)
 
     def test_02_ai_config_and_status(self):
         res = self.client.get("/api/ai/config")
@@ -440,6 +463,13 @@ class ResumeAndPendingApiTest(unittest.TestCase):
             for row in rows:
                 if row["value"] in (company_value, hr_value):
                     self.client.delete(f"/api/blacklist/all/{row['id']}")
+
+    def test_03b_skipped_keys_from_evaluation(self):
+        # 已判定跳过查询：只返回当前激活简历、非黑名单的 skip 记录
+        self.assertIn("z-skip-1", self.match_svc.list_skipped_keys("zhilian"))
+        self.assertIn("不匹配岗位\u0001B公司", self.match_svc.list_skipped_title_company_keys("zhilian"))
+        # 黑名单命中的 skip 不进入复用集合（黑名单移除后还能重新评估）
+        self.assertNotIn("blacklist-company-1", self.match_svc.list_skipped_keys("boss"))
 
     def test_04_chunk_and_batch_endpoints(self):
         self.match_svc.evaluate(

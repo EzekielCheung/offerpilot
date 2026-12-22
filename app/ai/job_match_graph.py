@@ -28,12 +28,28 @@ class MatchState(TypedDict, total=False):
     missing_skills: List[str]
     suggested_greeting: str
     llm_used: bool
+    llm_pruned: bool
     bge_score: float
     bge_percent: float
     llm_score: Any
     final_score: float
     matched_chunks: List[Dict[str, Any]]
     llm_error: str
+
+
+def _weights(cfg: Dict[str, Any]) -> tuple:
+    """读取 BGE / LLM 权重；都 <=0 时与路由节点一致回落到 0.4 / 0.6。"""
+    wb = float(cfg.get("bgeWeight") or 0.0)
+    wl = float(cfg.get("llmWeight") or 0.0)
+    if wb + wl <= 0:
+        return 0.4, 0.6
+    return wb, wl
+
+
+def _llm_upper_bound(cfg: Dict[str, Any], bge_percent: float) -> float:
+    """LLM 给满分 100 时的综合分理论上限（用于无损剪枝）。"""
+    wb, wl = _weights(cfg)
+    return (wb * bge_percent + wl * 100.0) / (wb + wl)
 
 
 def _init_state(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -45,6 +61,7 @@ def _init_state(state: Dict[str, Any]) -> Dict[str, Any]:
     s.setdefault("missing_skills", [])
     s.setdefault("suggested_greeting", "")
     s.setdefault("llm_used", False)
+    s.setdefault("llm_pruned", False)
     s.setdefault("bge_score", 0.0)
     s.setdefault("bge_percent", 0.0)
     s.setdefault("llm_score", None)
@@ -121,6 +138,12 @@ def node_bge_retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
         for r in results[:3]
     ]
     s["reasons"] = [f"BGE 向量相似度 {percent:.1f} 分（原始余弦 {raw:.3f}）"]
+    # LLM 无损剪枝：即使 LLM 给满分 100，综合分也低于跳过阈值 -> 调用 LLM 不可能改变结论
+    s["llm_pruned"] = False
+    if cfg.get("llmEnabled") and s.get("llm_client") is not None:
+        skip_threshold = float(cfg.get("skipScore") or 45.0)
+        if _llm_upper_bound(cfg, percent) < skip_threshold:
+            s["llm_pruned"] = True
     return s
 
 
@@ -129,7 +152,7 @@ def after_bge(state: Dict[str, Any]) -> str:
         return "end"
     cfg = state.get("config") or {}
     client = state.get("llm_client")
-    if cfg.get("llmEnabled") and client is not None:
+    if cfg.get("llmEnabled") and client is not None and not state.get("llm_pruned"):
         return "llm"
     return "route"
 
@@ -188,13 +211,20 @@ def node_route(state: Dict[str, Any]) -> Dict[str, Any]:
         return s
     cfg = s.get("config") or {}
     bge_percent = float(s.get("bge_percent") or 0.0)
+    if s.get("llm_pruned"):
+        # 理论上限都低于跳过阈值：直接判 skip，不调用 LLM
+        skip_threshold = float(cfg.get("skipScore") or 45.0)
+        upper = max(0.0, min(100.0, _llm_upper_bound(cfg, bge_percent)))
+        s["final_score"] = round(upper, 2)
+        s["decision"] = "skip"
+        s.setdefault("reasons", []).append(
+            f"BGE 相似度 {bge_percent:.1f} 分过低，即使 LLM 满分综合分也仅 {upper:.1f}，"
+            f"低于跳过阈值 {skip_threshold:.0f}，已跳过 LLM 精排"
+        )
+        return s
     if s.get("llm_used") and s.get("llm_score") is not None:
-        wb = float(cfg.get("bgeWeight") or 0.0)
-        wl = float(cfg.get("llmWeight") or 0.0)
-        total = wb + wl
-        if total <= 0:
-            wb, wl, total = 0.4, 0.6, 1.0
-        final = (wb * bge_percent + wl * float(s.get("llm_score"))) / total
+        wb, wl = _weights(cfg)
+        final = (wb * bge_percent + wl * float(s.get("llm_score"))) / (wb + wl)
     else:
         final = bge_percent
     final = max(0.0, min(100.0, final))

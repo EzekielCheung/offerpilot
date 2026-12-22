@@ -1,4 +1,5 @@
 """日志排版测试：模块名缩写、换行折叠、按显示宽度折行。"""
+
 from __future__ import annotations
 
 import logging
@@ -36,10 +37,17 @@ class LoggingLayoutTest(unittest.TestCase):
         self.assertIn("后端 开发工程师", line)
         self.assertIn("西安思航 信息科技", line)
         # 折叠后中文标点两侧不残留多余空格
-        msg = formatter.format(logging.LogRecord(
-            name="app.workers.zhilian.zhilian", level=logging.INFO, pathname=__file__, lineno=1,
-            msg="岗位【%s】/公司【%s】", args=("后端\n开发", "\n西安思航\n"), exc_info=None,
-        ))
+        msg = formatter.format(
+            logging.LogRecord(
+                name="app.workers.zhilian.zhilian",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="岗位【%s】/公司【%s】",
+                args=("后端\n开发", "\n西安思航\n"),
+                exc_info=None,
+            )
+        )
         self.assertIn("岗位【后端 开发】/公司【西安思航】", msg)
 
     def test_wrap_respects_display_width_and_indent(self):

@@ -78,7 +78,17 @@ class LiepinJobService(AbstractJobService):
 
     def before_execute(self) -> None:
         self.judged_job_ids = set(self._liepin_svc().list_delivered_job_ids())
-        log.info("猎聘去重集合初始化完成：%d 条已投递岗位", len(self.judged_job_ids))
+        # 2026-12-22：合并 AI 已判定跳过的岗位（job_evaluation），跨轮不再重复点开/调 LLM
+        try:
+            skipped = self._deps().get_job_match_service().list_skipped_keys("liepin")
+            for k in skipped or set():
+                try:
+                    self.judged_job_ids.add(int(str(k).strip()))
+                except (TypeError, ValueError):
+                    continue
+        except Exception as exc:
+            log.debug("猎聘合并已判定跳过集合失败（忽略）：%s", exc)
+        log.info("猎聘去重集合初始化完成：%d 条已投递/已判定跳过岗位", len(self.judged_job_ids))
 
     def run_one_round(self, page, config, progress) -> RoundOutcome:
         from app.workers.liepin.liepin import Liepin
@@ -102,6 +112,7 @@ class LiepinJobService(AbstractJobService):
             outcome.scanned = int(liepin.get_scanned_count() or 0)
             outcome.already_judged = int(liepin.get_already_judged_skips() or 0)
             outcome.reached_limit = bool(liepin.is_daily_limit_reached())
+            outcome.stop_reason = liepin.get_stop_reason()
             _fill_blocked(outcome, liepin.is_account_blocked(), liepin.get_account_blocked_url(),
                           liepin.get_account_blocked_until())
             return outcome
@@ -120,6 +131,8 @@ class LiepinJobService(AbstractJobService):
 
     def build_summary(self, ctx: SummaryContext) -> str:
         dedup_note = f"（另跳过{ctx.total_already_judged}个本轮已判定的岗位）" if ctx.total_already_judged > 0 else ""
+        if ctx.stop_reason:
+            return f"{ctx.stop_reason}（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天{dedup_note}）"
         if ctx.blocked_hit:
             return (f"猎聘账号被限制访问（403），已停止（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天）；"
                     f"已记 {ctx.cooldown_text} 封禁冷却，期间请勿重启重试")

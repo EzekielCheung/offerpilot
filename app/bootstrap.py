@@ -1,4 +1,5 @@
 """启动引导：建表/迁移/默认配置初始化/后台调度线程。"""
+
 from __future__ import annotations
 
 import json
@@ -19,6 +20,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 默认页面配置（对应原 DefaultPageConfigInitializer）
 # ---------------------------------------------------------------------------
+
 
 def init_default_page_config() -> None:
     try:
@@ -49,8 +51,8 @@ def init_default_page_config() -> None:
                     names = list(row.keys())
                     placeholders = ",".join("?" for _ in names)
                     db.execute(
-                        f"INSERT INTO {table} ({','.join(names)}) VALUES ({placeholders})",
-                        [row[n] for n in names])
+                        f"INSERT INTO {table} ({','.join(names)}) VALUES ({placeholders})", [row[n] for n in names]
+                    )
             log.info("已加载默认页面配置（三个平台、Boss黑名单）")
         else:
             log.info("检测到已有页面配置，保留用户设置，不加载项目默认值")
@@ -61,12 +63,14 @@ def init_default_page_config() -> None:
 
 def _valid_col(name: str) -> bool:
     import re
+
     return bool(re.match(r"^[a-z_]+$", name or ""))
 
 
 # ---------------------------------------------------------------------------
 # 启动初始化顺序（对齐 Spring @PostConstruct + CommandLineRunner）
 # ---------------------------------------------------------------------------
+
 
 def initialize_services() -> None:
     deps.get_account_service().init()
@@ -78,7 +82,8 @@ def initialize_services() -> None:
             "CREATE TABLE IF NOT EXISTS zhilian_option ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " type VARCHAR(50), name VARCHAR(100), code VARCHAR(100),"
-            " sort_order INTEGER, created_at DATETIME, updated_at DATETIME)")
+            " sort_order INTEGER, created_at DATETIME, updated_at DATETIME)"
+        )
         log.info("确保 zhilian_option 表已存在")
     except Exception as exc:
         log.warning("创建 zhilian_option 表失败: %s", exc)
@@ -100,6 +105,7 @@ def initialize_services() -> None:
 # ---------------------------------------------------------------------------
 # 后台调度：登录状态探测 / 卡死看门狗 / SSE 心跳
 # ---------------------------------------------------------------------------
+
 
 def start_scheduler(stop_event: threading.Event) -> threading.Thread:
     def loop():
@@ -140,7 +146,9 @@ def start_scheduler(stop_event: threading.Event) -> threading.Thread:
         # 后台预热 BGE 模型（不阻塞启动）
         try:
             from app.ai import embedding_service as _embedding
+
             if deps.get_resume_service().get_active() is not None:
+
                 def _warm():
                     try:
                         svc = _embedding.get_embedding_service()
@@ -148,6 +156,7 @@ def start_scheduler(stop_event: threading.Event) -> threading.Thread:
                             svc.encode(["预热"])
                     except Exception as exc:
                         log.debug("BGE 模型预热失败（忽略）: %s", exc)
+
                 threading.Thread(target=_warm, name="offerpilot-bge-warmup", daemon=True).start()
         except Exception as exc:
             log.debug("启动 BGE 预热失败（忽略）: %s", exc)
@@ -157,6 +166,7 @@ def start_scheduler(stop_event: threading.Event) -> threading.Thread:
 # ---------------------------------------------------------------------------
 # 启动后：打开管理页面 + 初始化浏览器（对应原 StartupRunner）
 # ---------------------------------------------------------------------------
+
 
 def open_management_page(port: int) -> None:
     if not config.OPEN_BROWSER_ON_START:

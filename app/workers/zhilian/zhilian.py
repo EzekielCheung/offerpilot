@@ -5,6 +5,7 @@ OfferPilot 职航 - 求职自动化控制台。
 from __future__ import annotations
 
 import logging
+import random
 import re
 import time
 import urllib.parse
@@ -28,7 +29,7 @@ from app.workers.utils import search_combos
 from app.workers.utils.account_blocked import AccountBlockedException
 from app.workers.utils.constant import UNLIMITED_CODE
 from app.workers.utils.job import Job
-from app.workers.utils.playwright_util import sleep, sleep_ms
+from app.workers.utils.playwright_util import human_mouse_move, sleep, sleep_ms
 from app.workers.utils.risk_guard import RiskGuard
 from app.workers.zhilian.zhilian_config import ZhilianConfig
 from app.services.blacklist_service import (
@@ -145,8 +146,14 @@ class ZhiLian:
 
         # 「已投递」岗位的标题+公司集合（清洗过空白，键为 标题\u0001公司）；None = 还没加载
         self.delivered_keys: Optional[set] = None
+        # 「已判定跳过」岗位的标题+公司集合（清洗过空白，键同 delivered_keys）；None = 还没加载
+        self.judged_skip_keys: Optional[set] = None
         # 本次运行因为「库里已投递」而跳过的卡片数
         self.already_delivered_skips: int = 0
+        # 本轮提前收尾原因（静默时段 / 小时上限 / 单轮超时），供 service 收尾文案使用
+        self._stop_reason: Optional[str] = None
+        # 本轮开始时刻（epoch 毫秒），用于单轮最长时长的保护性检查
+        self._run_start_ms: int = 0
 
         # 今日已投递数的本地缓存（-1 表示还没从库里读过）
         self.cached_today_count: int = -1
@@ -194,6 +201,10 @@ class ZhiLian:
     def get_already_delivered_skips(self) -> int:
         """本次运行因为「库里已投递」而跳过的卡片数（收尾报告用）。"""
         return self.already_delivered_skips
+
+    def get_stop_reason(self) -> Optional[str]:
+        """本轮因保护性节奏（静默时段 / 小时上限 / 单轮超时）提前收尾的原因；没有则返回 None。"""
+        return self._stop_reason
 
     # ==================== 账号封禁检测 ====================
 
@@ -253,6 +264,20 @@ class ZhiLian:
         self.account_blocked_until = 0
         # -1 = 下一轮第一次投递时重新从库里读基数（不要沿用上一轮的值）
         self.cached_today_count = -1
+        # 保护性节奏标记复位
+        self._stop_reason = None
+        # 已判定跳过集合：和已投递集合一样跨轮保留（本轮新判定的会补进集合）
+        if self.judged_skip_keys is None:
+            keys = set()
+            try:
+                if self.match_service is not None and hasattr(
+                    self.match_service, "list_skipped_title_company_keys"
+                ):
+                    keys = set(self.match_service.list_skipped_title_company_keys("zhilian") or set())
+            except Exception as e:
+                log.debug("[智联] 加载已判定跳过岗位失败（忽略）：%s", e)
+            self.judged_skip_keys = keys
+            log.info("[智联] 已加载 %d 条已判定跳过岗位用于去重", len(keys))
         # 去重集合的加载：每轮一次全表查询（库里 ~1000 行，毫秒级），
         # 相对一轮几分钟的投递完全可忽略，因此不额外做跨轮缓存。
         # 注意：本轮新投出去的岗位会在 mark_delivered 里补进集合，
@@ -275,8 +300,12 @@ class ZhiLian:
         """
         log.info("智联招聘投递任务开始...")
         start_ms = int(time.time() * 1000)
+        self._run_start_ms = start_ms
+        self._stop_reason = None
         # 复位风控计数（单次上限 / 连续失败）
         self.risk_guard.reset()
+        # 等待期间周期性做拟人动作（鼠标小幅移动），降低页面长时间静止带来的机器特征
+        self.risk_guard.set_humanizer(lambda: human_mouse_move(self.page))
         # 每轮重新加载黑名单缓存（统一黑名单在「本地判定」维护，含平台历史数据）
         self.black_type_cache.clear()
         # 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
@@ -305,23 +334,28 @@ class ZhiLian:
             salary_values = (
                 search_combos.split_salary_values(self.config.salary) if self.config else []
             )
+            # 2026-12-22：智联 URL 支持多选（学历 el=4,3 实测生效；经验 we 用逗号叠加），
+            # 经验/学历不再拆成笛卡尔积，合并成一个多选值下发，减少搜索页导航次数（每次导航都是一次风控暴露）。
+            # 薪资 sl 只支持单个区间，仍按档位展开；城市 jl 仍是单值。
+            merged_experience = [",".join(experience_values)] if experience_values else []
+            merged_degree = [",".join(degree_values)] if degree_values else []
             combos = search_combos.expand(
                 self.config.keywords if self.config else [],
                 city_codes,
-                experience_values,
-                degree_values,
+                merged_experience,
+                merged_degree,
                 [],
                 salary_values,
             )
             keywords = self.config.keywords if self.config is not None else None
             log.info(
-                "[智联] 搜索组合展开：%d 个组合（关键词%d × 城市%d × 经验%d × 学历%d × 薪资%d；维度取自平台筛选配置）",
+                "[智联] 搜索组合展开：%d 个组合（关键词%d × 城市%d × 薪资%d档；经验%d档/学历%d档已合并为多选参数）",
                 len(combos),
                 0 if keywords is None else len(keywords),
                 len(city_codes),
-                max(1, len(experience_values)),
-                max(1, len(degree_values)),
                 max(1, len(salary_values)),
+                len(experience_values),
+                len(degree_values),
             )
             total_combos = len(combos)
             if total_combos == 0:
@@ -341,6 +375,14 @@ class ZhiLian:
                 if self.should_stop() or self.is_limit:
                     self.send_progress("用户取消投递", None, None)
                     break
+                if self._stop_reason:
+                    break
+                # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
+                stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
+                if stop_reason:
+                    self._stop_reason = stop_reason
+                    self.send_progress(stop_reason, None, None)
+                    break
                 idx = (start_idx + ci) % total_combos
                 combo = combos[idx]
                 # 投满一批会自动休整后继续，任务不结束
@@ -354,6 +396,9 @@ class ZhiLian:
                 self.cursor_service.set(self.COMBO_CURSOR_KEY, (idx + 1) % total_combos)
 
             duration = int(time.time() * 1000) - start_ms
+            timing = self.risk_guard.format_timings()
+            if timing:
+                log.info("[智联] 本轮耗时分布：%s", timing)
             message = "智联招聘投递完成，共投递%d个岗位，用时%s" % (
                 len(self.result_list), self.format_duration(duration),
             )
@@ -553,8 +598,10 @@ class ZhiLian:
             # 换关键词/换城市会 navigate 到新页面，旧页面的弹窗会被浏览器丢弃，
             # 但同一页面内投下一个时遮罩会残留，所以切页前也清一次（防御性）。
             self.dismiss_delivery_modal(0)
+            nav_start = time.time()
             self.page.goto(search_url, timeout=30000, wait_until="domcontentloaded")
             sleep(3)
+            self.risk_guard.add_timing("导航", time.time() - nav_start)
 
             # 账号级封禁必须先于「列表没出来」的兜底逻辑判断：
             # 403 页面上当然没有岗位卡片，按旧逻辑会被当成「搜索无结果」跳过。
@@ -824,6 +871,12 @@ class ZhiLian:
                 if self.should_stop():
                     self.send_progress("用户取消投递或已达上限", None, None)
                     return -1
+                # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
+                stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
+                if stop_reason:
+                    self._stop_reason = stop_reason
+                    self.send_progress(stop_reason, None, None)
+                    return -1
 
                 # 智联的列表会回收已经滚过去的卡片节点，按绝对下标取 nth(i) 时若元素不存在，
                 # Playwright 会一直等到 5 秒超时才报错。先看一眼当前真实卡片数，越界直接结束本屏。
@@ -862,6 +915,13 @@ class ZhiLian:
                             return end
                         continue
 
+                    # 已判定跳过去重（2026-12-22）：AI 判过 skip/pending 的岗位不再重复点开 + 重复调 LLM
+                    if self.is_judged_skip(job_title, company_name):
+                        log.debug("岗位【%s】/公司【%s】此前已判定跳过，跳过", job_title, company_name)
+                        if self.abandon_slide(miss_streak, end, keyword, i, "此前已判定跳过"):
+                            return end
+                        continue
+
                     # 地域过滤（可选）：智联城市筛选只到地级市，选保定会连带雄安全部区县。
                     # areaFilterScope 限定"搜的是哪个城市才启用"。
                     if self.area_filter_active(city_code):
@@ -881,6 +941,25 @@ class ZhiLian:
                     ai_ready = self._ai_match_ready()
                     relevance_skip = None
                     need_jd_confirm = False
+                    if ai_ready:
+                        # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：
+                        # 学历 / 薪资完全不满足本地判定配置时不必点开详情、也不必调 LLM。
+                        if not self.matches_degree_filter(degree):
+                            log.info(
+                                "岗位【%s】学历【%s】不在配置范围(%s)内（AI模式硬过滤），跳过",
+                                job_title, degree, self.config.degree if self.config is not None else None,
+                            )
+                            if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
+                                return end
+                            continue
+                        if not self.matches_salary_filter(salary):
+                            log.info(
+                                "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内（AI模式硬过滤），跳过",
+                                job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
+                            )
+                            if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
+                                return end
+                            continue
                     if not ai_ready:
                         # 方向闸门（2026-12-09 语义调整）：从"排除"改为"投递方向白名单"。
                         # 标题必须命中配置的方向词之一；不投的（外包/销售/某公司）交给黑名单。
@@ -935,9 +1014,11 @@ class ZhiLian:
                     # 传 0：这里只是清残留，不等它新弹出来
                     self.dismiss_delivery_modal(0)
 
-                    # 风控闸门：投满一批会自动休整后继续（任务不结束），再按随机间隔降速。
+                    # 风控闸门：批次休整仍在扫描卡片前触发；但"岗位间隔等待"挪到确认投递前，
+                    # 被 AI / 本地规则跳过的岗位不再白等 8~16 秒（2026-12-22）。
                     self.risk_guard.can_deliver()
-                    self.risk_guard.pause_between_jobs(self.should_stop)
+                    # 保留一个短随机停顿，避免连续快速点开详情触发操作频率检测
+                    sleep(random.uniform(1.0, 2.0))
 
                     # 点开卡片，右侧异步加载详情面板。
                     # 超时收窄到 5 秒，失败时先清一次遮罩再重试一次，只有两次都失败才跳过这个岗位。
@@ -1007,6 +1088,8 @@ class ZhiLian:
                         match_result = self._evaluate_ai_match(match_job)
                         decision = match_result.get("decision")
                         if decision in ("pending", "skip"):
+                            # 记入本轮已判定集合：同一岗位在后续关键词/城市结果里不再重复评估
+                            self.remember_judged(job_title, company_name)
                             log.info(
                                 "[智联] AI匹配%s（综合 %.1f 分）| 岗位【%s】/公司【%s】",
                                 "进入待投递区" if decision == "pending" else "跳过",
@@ -1081,6 +1164,13 @@ class ZhiLian:
                         experience, degree, company_name,
                     )
 
+                    # 确认要投递：在点击"立即投递"前按风控节奏等待（投递动作之间保持随机间隔）
+                    self.risk_guard.pause_between_jobs(self.should_stop)
+                    if self.should_stop():
+                        self.send_progress("用户取消投递", None, None)
+                        return -1
+
+                    deliver_start = time.time()
                     apply_btn.click(timeout=15000)
                     sleep(2)
 
@@ -1089,10 +1179,12 @@ class ZhiLian:
                     self.dismiss_delivery_modal(3)
 
                     if self.check_is_limit():
+                        self.risk_guard.add_timing("投递", time.time() - deliver_start)
                         self.send_progress("用户取消投递或已达上限", None, None)
                         return -1
 
                     self.mark_delivered(job_id, job_title, company_name, salary, experience, degree)
+                    self.risk_guard.add_timing("投递", time.time() - deliver_start)
                     self.risk_guard.on_delivered()
                     delivered_this_range += 1
                     # 投递成功 = 这一屏是有产出的，连续未命中归零，继续老老实实扫剩下的卡片
@@ -1600,11 +1692,16 @@ class ZhiLian:
         return self._ai_ready_cache
 
     def _evaluate_ai_match(self, job_data: Dict[str, Any]) -> Dict[str, Any]:
+        started = time.time()
         try:
             return self.match_service.evaluate("zhilian", job_data)
         except Exception as exc:
             log.warning("[智联] AI匹配评估失败，降级本地规则：%s", exc)
             return {"decision": "fallback", "fallbackReason": str(exc)}
+        finally:
+            rg = getattr(self, "risk_guard", None)
+            if rg is not None:
+                rg.add_timing("AI匹配", time.time() - started)
 
     def lf(self) -> Dict[str, Any]:
         """本轮配置快照（2026-12-09）。
@@ -1696,6 +1793,29 @@ class ZhiLian:
         if t == "" or c == "":
             return False
         return (t + "\u0001" + c) in self.delivered_keys
+
+    def is_judged_skip(self, job_title: Optional[str], company_name: Optional[str]) -> bool:
+        """卡片层判断「这个岗位此前已被 AI 判定跳过/待定」。
+
+        与 delivered_keys 使用相同的 标题\\u0001公司 键（去空白后）。
+        """
+        keys = getattr(self, "judged_skip_keys", None)
+        if not keys:
+            return False
+        t = re.sub(r"\s+", "", job_title or "")
+        c = re.sub(r"\s+", "", company_name or "")
+        if t == "" or c == "":
+            return False
+        return (t + "\u0001" + c) in keys
+
+    def remember_judged(self, job_title: Optional[str], company_name: Optional[str]) -> None:
+        """把刚被 AI 判定跳过/待定的岗位记入本轮已判定集合（后续组合不再重复评估）。"""
+        if getattr(self, "judged_skip_keys", None) is None:
+            self.judged_skip_keys = set()
+        t = re.sub(r"\s+", "", job_title or "")
+        c = re.sub(r"\s+", "", company_name or "")
+        if t != "" and c != "":
+            self.judged_skip_keys.add(t + "\u0001" + c)
 
     def mark_delivered(self, job_id: Optional[str], job_title: Optional[str],
                        company_name: Optional[str], salary: Optional[str],

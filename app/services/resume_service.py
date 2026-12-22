@@ -37,6 +37,10 @@ class ResumeService:
         self._db_path = db_path
         self._upload_dir = Path(upload_dir) if upload_dir is not None else config.RESUME_UPLOAD_DIR
         self._embedder = embedder
+        # 激活简历 bundle 缓存（含向量）：实例级缓存，按 (id, status, updated_at) 失效
+        self._bundle_cache: Optional[Dict[str, Any]] = None
+        self._bundle_cache_key: Optional[tuple] = None
+        self._bundle_lock = threading.Lock()
 
     def _path(self):
         return self._db_path
@@ -121,10 +125,18 @@ class ResumeService:
         return self._row_to_dict(row) if row else None
 
     def get_active_bundle(self) -> Optional[Dict[str, Any]]:
-        """返回当前激活简历及其带向量的片段，供匹配服务使用。"""
+        """返回当前激活简历及其带向量的片段，供匹配服务使用。
+
+        每个岗位评估都会调用一次，而简历一轮内不会变：按 (id, status, updated_at) 缓存，
+        避免重复反序列化所有 chunk 的向量（解析/编辑/激活都会更新 updated_at，缓存自动失效）。
+        """
         row = self.get_active_row()
         if not row or row.get("status") != "ready":
             return None
+        cache_key = (row.get("id"), row.get("status"), row.get("updated_at"))
+        with self._bundle_lock:
+            if self._bundle_cache is not None and self._bundle_cache_key == cache_key:
+                return self._bundle_cache
         chunks = db.query_all(
             "SELECT * FROM resume_chunk WHERE resume_id=? ORDER BY chunk_index", (row["id"],),
             path=self._path())
@@ -132,7 +144,17 @@ class ResumeService:
             return None
         for c in chunks:
             c["embedding_vec"] = vector_store.deserialize_vector(c.get("embedding"))
-        return {"profile": row, "chunks": chunks}
+        bundle = {"profile": row, "chunks": chunks}
+        with self._bundle_lock:
+            self._bundle_cache = bundle
+            self._bundle_cache_key = cache_key
+        return bundle
+
+    def invalidate_bundle_cache(self) -> None:
+        """主动清空激活简历缓存（简历内容/向量变化时调用）。"""
+        with self._bundle_lock:
+            self._bundle_cache = None
+            self._bundle_cache_key = None
 
     # ==================== 上传 / 解析 ====================
 

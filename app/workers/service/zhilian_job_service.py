@@ -41,10 +41,9 @@ class ZhilianJobService(AbstractJobService):
             kw = len(cfg.keywords) if cfg.keywords else 0
             cities = cfg.city_code
             city = 1 if not cities or not cities.strip() else len(re.split(r"[,，]", cities))
-            exp = max(1, len(LocalFilterService.split(cfg.experience)))
-            deg = max(1, len(LocalFilterService.split(cfg.degree)))
+            # 2026-12-22：经验/学历在 URL 上合并为多选参数，不再乘进组合数
             sal = max(1, len(split_salary_values(cfg.salary)))
-            total = max(1, kw * city * exp * deg * sal)
+            total = max(1, kw * city * sal)
             rounds = int(math.ceil(total / float(ZhiLian.MAX_COMBOS_PER_ROUND)))
             return max(self.MAX_IDLE_ROUNDS, rounds + 2)
         except Exception:
@@ -93,6 +92,7 @@ class ZhilianJobService(AbstractJobService):
             outcome.reached_limit = bool(zhilian.is_limit_reached())
             outcome.local_quota_reached = bool(zhilian.is_local_quota_reached())
             outcome.duplicate_skips = int(zhilian.get_already_delivered_skips() or 0)
+            outcome.stop_reason = zhilian.get_stop_reason()
             _fill_blocked(outcome, zhilian.is_account_blocked(), zhilian.get_account_blocked_url(),
                           zhilian.get_account_blocked_until())
             return outcome
@@ -109,6 +109,8 @@ class ZhilianJobService(AbstractJobService):
                 else f"投递{outcome.delivered}个职位")
 
     def build_summary(self, ctx: SummaryContext) -> str:
+        if ctx.stop_reason:
+            return f"{ctx.stop_reason}（本次共 {ctx.rounds_done} 轮、投递{ctx.total_delivered}个职位）"
         if ctx.blocked_hit:
             return (f"智联账号被限制访问（403），已停止（本次共 {ctx.rounds_done} 轮、投递{ctx.total_delivered}个职位）；"
                     f"已记 {ctx.cooldown_text} 封禁冷却，期间请勿重启重试")

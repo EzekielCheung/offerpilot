@@ -128,6 +128,8 @@ class BossJobService(AbstractJobService):
     def build_summary(self, ctx: SummaryContext) -> str:
         dedup_note = (f"（另跳过{ctx.total_already_judged}个已沟通岗位，未打开详情页）"
                       if ctx.total_already_judged > 0 else "")
+        if ctx.stop_reason:
+            return f"{ctx.stop_reason}（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天{dedup_note}）"
         if ctx.blocked_hit:
             return (f"Boss账号被限制访问（403），已停止（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天）；"
                     f"已记 {ctx.cooldown_text} 封禁冷却，期间请勿重启重试")

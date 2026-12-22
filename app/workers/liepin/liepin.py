@@ -2,48 +2,26 @@
 
 OfferPilot 职航 - 求职自动化控制台。
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import math
 import re
+import time
 import urllib.parse
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
+from patchright.sync_api import Error as PlaywrightError
 from patchright.sync_api import (
-    Page,
     Locator,
+    Page,
     Response,
-    Error as PlaywrightError,
-    TimeoutError as PlaywrightTimeoutError,
 )
+from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from app.workers.liepin.locators import (
-    PAGINATION_BOX,
-    NEXT_PAGE,
-    SUBSCRIBE_CLOSE_BTN,
-    JOB_CARDS,
-    CHAT_HEADER,
-    CHAT_CLOSE,
-    IM_CHAT_MODAL,
-    IM_CHAT_CLOSE,
-    IM_CONTACT_ENTRY,
-    IM_CONTACT_ITEM,
-    IM_CONTACT_NAME,
-    IM_CONTACT_TITLE_SUB,
-    IM_CONTACT_LAST_MSG,
-)
-from app.workers.liepin.liepin_config import LiepinConfig
-from app.workers.utils import account_block_guard
-from app.workers.utils import job_relevance
-from app.workers.utils import local_filter_matcher
-from app.workers.utils import search_combos
-from app.workers.utils.account_blocked import AccountBlockedException
-from app.workers.utils.playwright_util import sleep, sleep_ms
-from app.workers.utils.risk_guard import RiskGuard
-from app.workers.service import reject_phrases
 from app.services.blacklist_service import (
     PLATFORM_LIEPIN,
     TYPE_COMPANY,
@@ -51,6 +29,27 @@ from app.services.blacklist_service import (
     TYPE_RECRUITER,
 )
 from app.services.local_filter_service import LocalFilterService
+from app.workers.liepin.liepin_config import LiepinConfig
+from app.workers.liepin.locators import (
+    CHAT_CLOSE,
+    CHAT_HEADER,
+    IM_CHAT_CLOSE,
+    IM_CHAT_MODAL,
+    IM_CONTACT_ENTRY,
+    IM_CONTACT_ITEM,
+    IM_CONTACT_LAST_MSG,
+    IM_CONTACT_NAME,
+    IM_CONTACT_TITLE_SUB,
+    JOB_CARDS,
+    NEXT_PAGE,
+    PAGINATION_BOX,
+    SUBSCRIBE_CLOSE_BTN,
+)
+from app.workers.service import reject_phrases
+from app.workers.utils import account_block_guard, job_relevance, local_filter_matcher, search_combos
+from app.workers.utils.account_blocked import AccountBlockedException
+from app.workers.utils.playwright_util import human_mouse_move, sleep, sleep_ms
+from app.workers.utils.risk_guard import RiskGuard
 
 log = logging.getLogger(__name__)
 
@@ -124,14 +123,17 @@ class Liepin:
 
     # 详情面板里的「聊一聊」按钮。
     # 优先用埋点 id（最稳定），再退化到文本匹配，避免整类 class 名带随机串时失效。
-    CHAT_BTN_IN_DETAIL = (
-        "[data-tlg-elem-id='c_pc_search_job_detail_card_chat_btn'], button:has-text('聊一聊')"
-    )
+    CHAT_BTN_IN_DETAIL = "[data-tlg-elem-id='c_pc_search_job_detail_card_chat_btn'], button:has-text('聊一聊')"
 
     # 站点提示/广告位文本的特征词（2026-12-09）。
     DIRTY_TITLE_HINTS = [
-        "您已突破", "已突破每日", "每日投递已达上限", "请稍后重试",
-        "请完成验证", "访问过于频繁", "安全验证",
+        "您已突破",
+        "已突破每日",
+        "每日投递已达上限",
+        "请稍后重试",
+        "请完成验证",
+        "访问过于频繁",
+        "安全验证",
     ]
 
     # 工作年限 -> 猎聘 workYearCode（实测：格式为"起始$结束"）
@@ -164,9 +166,16 @@ class Liepin:
         "初中及以下": "090",
     }
 
-    def __init__(self, liepin_service=None, blacklist_service=None, cursor_service=None,
-                 local_filter_service=None, playwright_manager=None, risk_config=None,
-                 match_service=None):
+    def __init__(
+        self,
+        liepin_service=None,
+        blacklist_service=None,
+        cursor_service=None,
+        local_filter_service=None,
+        playwright_manager=None,
+        risk_config=None,
+        match_service=None,
+    ):
         from app import deps
 
         self.liepin_service = liepin_service if liepin_service is not None else deps.get_liepin_service()
@@ -214,6 +223,10 @@ class Liepin:
 
         # 本次运行是否撞上"今日投递/沟通已达上限"
         self.daily_limit_reached: bool = False
+        # 本轮提前收尾原因（静默时段 / 小时上限 / 单轮超时），供 service 收尾文案使用
+        self._stop_reason: Optional[str] = None
+        # 本轮开始时刻（epoch 毫秒），用于单轮最长时长的保护性检查
+        self._run_start_ms: int = 0
 
         # 按类型缓存的黑名单（company / job / recruiter）
         self.black_cache: Dict[str, List[str]] = {}
@@ -232,6 +245,10 @@ class Liepin:
     def get_already_judged_skips(self) -> int:
         """本轮因"已判定过"跳过的岗位数（供服务层生成收尾文案）。"""
         return self.already_judged_skips
+
+    def get_stop_reason(self) -> Optional[str]:
+        """本轮因保护性节奏（静默时段 / 小时上限 / 单轮超时）提前收尾的原因；没有则返回 None。"""
+        return self._stop_reason
 
     def is_daily_limit_reached(self) -> bool:
         return self.daily_limit_reached
@@ -271,7 +288,8 @@ class Liepin:
         self.account_blocked_until = account_block_guard.parse_restore_time(self.page)
         log.error(
             "[猎聘] 在【%s】命中账号级封禁（403），立即停止整轮，不再换关键词重试：%s",
-            scene, account_block_guard.short_url(url),
+            scene,
+            account_block_guard.short_url(url),
         )
         if self.account_blocked_until > 0:
             try:
@@ -326,11 +344,13 @@ class Liepin:
         self.risk_guard.reset()
         # 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         self.risk_guard.set_heartbeat(
-            lambda: self.playwright_manager.heartbeat("liepin")
-            if self.playwright_manager is not None else None
+            lambda: self.playwright_manager.heartbeat("liepin") if self.playwright_manager is not None else None
         )
         # 批次休整 / 等待验证期间响应停止指令
         self.risk_guard.set_stop_checker(self.should_stop)
+        # 等待期间周期性做拟人动作（鼠标小幅移动），降低页面长时间静止带来的机器特征
+        self.risk_guard.set_humanizer(lambda: human_mouse_move(self.page))
+        self._stop_reason = None
         self.verify_probe_counter = 0
         self.page_switched_during_verify = False
         self.already_judged_skips = 0
@@ -390,6 +410,7 @@ class Liepin:
 
         导航偶发被其他 Playwright 操作干扰，失败时重试一次。
         """
+
         def action() -> None:
             try:
                 self.page.goto(url, wait_until="domcontentloaded")
@@ -430,6 +451,7 @@ class Liepin:
 
         # 在开始执行前确保已注册接口监听 / 复位计数
         self.prepare()
+        self._run_start_ms = int(time.time() * 1000)
 
         # 封禁状态是「一轮一个生命周期」：上一轮如果撞过 403，这里必须清掉
         self.account_blocked = False
@@ -469,7 +491,8 @@ class Liepin:
             return 0
         log.info(
             "[猎聘] 搜索组合展开：关键词%d × 城市%d × 经验%d × 学历%d × 活跃%d × 薪资%d = %d 个组合（维度取自平台筛选配置）",
-            len(keywords), len(city_codes),
+            len(keywords),
+            len(city_codes),
             max(1, len(experience_values)),
             max(1, len(degree_values)),
             max(1, len(activity_values)),
@@ -483,11 +506,11 @@ class Liepin:
         if run_count < total_combos:
             log.info(
                 "本轮按轮转取 %d 个组合（全量 %d 个，从第 %d 个开始），剩余组合下一轮继续",
-                run_count, total_combos, start_index + 1,
+                run_count,
+                total_combos,
+                start_index + 1,
             )
-            self.info(
-                f"本轮跑 {run_count} 个搜索组合（全量 {total_combos} 个，按轮转分批，剩下的下一轮继续）"
-            )
+            self.info(f"本轮跑 {run_count} 个搜索组合（全量 {total_combos} 个，按轮转分批，剩下的下一轮继续）")
 
         # 每次"重新导航一次搜索页"之前都要随机停顿，第一轮除外（还没发生过请求）。
         navigation_count = 0
@@ -504,6 +527,14 @@ class Liepin:
             # 日上限命中后不要继续换组合：配额当天不会恢复，继续跑只是空转 + 加风控证据
             if self.daily_limit_reached:
                 self.info("今日投递已达上限，结束本轮剩余组合")
+                break
+            if self._stop_reason:
+                break
+            # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
+            stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
+            if stop_reason:
+                self._stop_reason = stop_reason
+                self.info(stop_reason)
                 break
             try:
                 if not self.ensure_page_alive():
@@ -527,7 +558,10 @@ class Liepin:
                     return len(self.result_list)
                 log.error(
                     "猎聘关键词【%s】城市【%s】投递失败，跳过继续下一个：%s",
-                    keyword, city_code, e, exc_info=True,
+                    keyword,
+                    city_code,
+                    e,
+                    exc_info=True,
                 )
                 self.info(f"【{keyword}】投递异常，跳过该城市: {e}")
                 # 页面挂了就重建浏览器再继续，不再结束整轮任务
@@ -546,6 +580,9 @@ class Liepin:
                         self.info(f"【{keyword}】页面恢复后重投失败，跳过该城市")
             # 这个组合已经处理过（成功或已尽力重试），游标推进到下一位
             self.cursor_service.set(self.COMBO_CURSOR_KEY, (idx + 1) % total_combos)
+        timing = self.risk_guard.format_timings()
+        if timing:
+            log.info("[猎聘] 本轮耗时分布：%s", timing)
         return len(self.result_list)
 
     # ==================== 聊天记录自动拉黑 ====================
@@ -612,15 +649,11 @@ class Liepin:
                         continue
 
                     # 本地已有则跳过，省一次数据库往返
-                    if any(
-                        v is not None and (v in company or company in v)
-                        for v in existing
-                    ):
+                    if any(v is not None and (v in company or company in v) for v in existing):
                         continue
 
-                    if (
-                        self.blacklist_service is not None
-                        and self.blacklist_service.add(PLATFORM_LIEPIN, TYPE_COMPANY, company)
+                    if self.blacklist_service is not None and self.blacklist_service.add(
+                        PLATFORM_LIEPIN, TYPE_COMPANY, company
                     ):
                         added += 1
                         log.info("[猎聘] 自动加入黑名单：%s（回复：%s）", company, message)
@@ -628,11 +661,7 @@ class Liepin:
                     # 单条会话解析失败不影响其余会话
                     log.debug("[猎聘] 解析第 %s 条会话失败：%s", i, e)
 
-            self.info(
-                f"黑名单已更新：新增 {added} 家公司"
-                if added > 0
-                else "聊天记录里没有新的拒绝信息，黑名单未变更"
-            )
+            self.info(f"黑名单已更新：新增 {added} 家公司" if added > 0 else "聊天记录里没有新的拒绝信息，黑名单未变更")
 
         except Exception as e:
             log.warning("[猎聘] 聊天记录扫描失败（不影响投递结果）：%s", e)
@@ -650,7 +679,7 @@ class Liepin:
         text = sub.strip()
         idx = text.find("·")
         if idx >= 0 and idx + 1 < len(text):
-            return text[idx + 1:].strip()
+            return text[idx + 1 :].strip()
         return text
 
     # ==================== 黑名单 / 本地判定配置 ====================
@@ -664,11 +693,16 @@ class Liepin:
         return self._ai_ready_cache
 
     def _evaluate_ai_match(self, job_data: Dict[str, Any]) -> Dict[str, Any]:
+        started = time.time()
         try:
             return self.match_service.evaluate("liepin", job_data)
         except Exception as exc:
             log.warning("[猎聘] AI匹配评估失败，降级本地规则：%s", exc)
             return {"decision": "fallback", "fallbackReason": str(exc)}
+        finally:
+            rg = getattr(self, "risk_guard", None)
+            if rg is not None:
+                rg.add_timing("AI匹配", time.time() - started)
 
     def local_filter(self) -> Dict[str, Any]:
         """本轮配置快照：一轮内配置不变，缓存到实例字段即可。"""
@@ -1020,15 +1054,21 @@ class Liepin:
         clean_keyword = "" if keyword is None else keyword.replace('"', "").strip()
         # 导航 + 同线程抓取本次搜索结果（避免回调线程死锁，也避免异步读 body 的竞态）
         # 2026-12-14：组合里的年限/学历/活跃度/薪资单值一并带到站点，让站点侧也按这一档检索
-        target_url = self.get_search_url(
-            city_code,
-            combo.experience if combo is not None else None,
-            combo.degree if combo is not None else None,
-            combo.activity if combo is not None else None,
-            combo.salary if combo is not None else None,
-        ) + "&key=" + clean_keyword
+        target_url = (
+            self.get_search_url(
+                city_code,
+                combo.experience if combo is not None else None,
+                combo.degree if combo is not None else None,
+                combo.activity if combo is not None else None,
+                combo.salary if combo is not None else None,
+            )
+            + "&key="
+            + clean_keyword
+        )
         self.last_api_entities = []
+        nav_start = time.time()
         self.parse_search_response(self.navigate_and_capture(target_url))
+        self.risk_guard.add_timing("导航", time.time() - nav_start)
 
         # 账号级封禁必须先于验证页判断：403 没有「完成验证」这条路
         self.check_account_blocked("搜索结果页")
@@ -1042,9 +1082,7 @@ class Liepin:
 
         # 打开搜索页后先看一眼是不是被弹到验证页：命中就等人工过验证
         if self.risk_guard.is_verify_page(self.page):
-            verified_page = self.risk_guard.wait_for_verify_and_resolve(
-                self.page, self.should_stop, self.info, None
-            )
+            verified_page = self.risk_guard.wait_for_verify_and_resolve(self.page, self.should_stop, self.info, None)
             if verified_page is None:
                 return
             self.adopt_verified_page(verified_page)
@@ -1131,9 +1169,14 @@ class Liepin:
 
     # ==================== 搜索 URL 构造 ====================
 
-    def get_search_url(self, city_code: Optional[str], experience: Optional[str],
-                       degree: Optional[str], activity: Optional[str],
-                       salary: Optional[str]) -> str:
+    def get_search_url(
+        self,
+        city_code: Optional[str],
+        experience: Optional[str],
+        degree: Optional[str],
+        activity: Optional[str],
+        salary: Optional[str],
+    ) -> str:
         """构造搜索 URL：城市 + 关键词 + 单值筛选条件（2026-12-14）。"""
         parts: List[str] = ["https://www.liepin.com/zhaopin/?"]
         if city_code is not None and city_code != "":
@@ -1168,11 +1211,7 @@ class Liepin:
         # 平台自定义档位：下限$上限（万/年）
         if "$" in v:
             pair = v.split("$")
-            if (
-                len(pair) == 2
-                and re.fullmatch(r"\d+(?:\.\d+)?", pair[0])
-                and re.fullmatch(r"\d+(?:\.\d+)?", pair[1])
-            ):
+            if len(pair) == 2 and re.fullmatch(r"\d+(?:\.\d+)?", pair[0]) and re.fullmatch(r"\d+(?:\.\d+)?", pair[1]):
                 sb.append("salaryCode=" + pair[0] + "$" + pair[1] + "&")
             return
         # 兼容 10-25 / 10,25 这类写法，统一成平台的自定义格式 10$25
@@ -1183,8 +1222,9 @@ class Liepin:
             if lo != "" and hi != "":
                 sb.append("salaryCode=" + lo + "$" + hi + "&")
 
-    def append_single_code(self, sb: List[str], param: str,
-                           codes: Dict[str, str], value: Optional[str], label: str) -> None:
+    def append_single_code(
+        self, sb: List[str], param: str, codes: Dict[str, str], value: Optional[str], label: str
+    ) -> None:
         """单值编码下发（组合展开后每个维度只有一个值，不会再出现逗号多值）。"""
         if value is None or value.strip() == "" or value.strip() == "不限":
             return
@@ -1239,8 +1279,26 @@ class Liepin:
 
     # ==================== 本地过滤判定 ====================
 
-    def multi_filter_skip_reason(self, entity: Any, city_code: Optional[str],
-                                 force_rules: bool = False) -> Optional[str]:
+    def ai_hard_filter_skip_reason(self, entity: Any) -> Optional[str]:
+        """AI 判定模式下仍保留的确定性硬过滤（2026-12-22）：学历 / 薪资完全不满足配置时跳过。
+
+        只在 AI 模式启用；语义相关的方向/年限/活跃度/公司规模仍交给 AI 判断。
+        """
+        if entity is None:
+            return None
+        lf = self.local_filter()
+        job_edu_req = _entity_field(entity, "jobEduReq")
+        if not local_filter_matcher.match_degree(self.split_cfg(lf.get("degree")), job_edu_req):
+            return "学历要求【" + str(job_edu_req) + "】不在所选范围"
+        job_salary_text = _entity_field(entity, "jobSalaryText")
+        salary_skip = local_filter_matcher.salary_skip_reason(lf.get("salaryMin"), lf.get("salaryMax"), job_salary_text)
+        if salary_skip is not None:
+            return salary_skip
+        return None
+
+    def multi_filter_skip_reason(
+        self, entity: Any, city_code: Optional[str], force_rules: bool = False
+    ) -> Optional[str]:
         """多选筛选的本地校验。
 
         :param force_rules: AI 不可用时强制使用原本地规则兜底
@@ -1265,9 +1323,7 @@ class Liepin:
             job_area, self.config.area_filter if self.config is not None else None
         ):
             area_text = "[" + ", ".join(str(x) for x in (self.config.area_filter or [])) + "]"
-            return (
-                "地域【" + ("" if job_area is None else job_area) + "】不在指定范围" + area_text
-            )
+            return "地域【" + ("" if job_area is None else job_area) + "】不在指定范围" + area_text
 
         # 黑名单（2026-12-09 修）：按类型分开匹配 —— 公司类只比公司名，岗位类只比岗位名
         job_title_for_black = "" if job_title is None else job_title
@@ -1292,21 +1348,13 @@ class Liepin:
         # 2026-12-09：筛选条件统一从「本地判定」配置读（三平台共用一套）
         lf = self.local_filter()
         # 2026-12-09：统一走 LocalFilterMatcher —— 学历按等级、年限/规模/薪资按区间交集
-        if not local_filter_matcher.match_degree(
-            self.split_cfg(lf.get("degree")), job_edu_req
-        ):
+        if not local_filter_matcher.match_degree(self.split_cfg(lf.get("degree")), job_edu_req):
             return "学历要求【" + str(job_edu_req) + "】不在所选范围"
-        if not local_filter_matcher.match_experience(
-            self.split_cfg(lf.get("experience")), job_exp_req
-        ):
+        if not local_filter_matcher.match_experience(self.split_cfg(lf.get("experience")), job_exp_req):
             return "工作年限【" + str(job_exp_req) + "】不在所选范围"
-        if not local_filter_matcher.match_company_size(
-            self.split_cfg(lf.get("companySize")), comp_scale
-        ):
+        if not local_filter_matcher.match_company_size(self.split_cfg(lf.get("companySize")), comp_scale):
             return "公司人数【" + str(comp_scale) + "】不在所选范围"
-        salary_skip = local_filter_matcher.salary_skip_reason(
-            lf.get("salaryMin"), lf.get("salaryMax"), job_salary_text
-        )
+        salary_skip = local_filter_matcher.salary_skip_reason(lf.get("salaryMin"), lf.get("salaryMax"), job_salary_text)
         if salary_skip is not None:
             return salary_skip
         # 活跃度：猎聘接口只给 recruiter.inDay（今天是否活跃）
@@ -1462,6 +1510,12 @@ class Liepin:
                 self.playwright_manager.heartbeat("liepin")
             if self.should_stop():
                 self.info("收到停止指令，结束卡片遍历")
+                return
+            # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
+            stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
+            if stop_reason:
+                self._stop_reason = stop_reason
+                self.info(stop_reason)
                 return
             # 前面已经判定封禁 -> 剩下的卡片一张都不点，直接抛给 execute 收尾
             if self.account_blocked:
@@ -1654,6 +1708,18 @@ class Liepin:
 
             # 检查按钮文本并点击
             if button is not None and "聊一聊" in button_text:
+                # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：学历/薪资完全不满足配置时不必进详情调 LLM
+                if self._ai_match_ready() and api_entity is not None:
+                    hard_skip = self.ai_hard_filter_skip_reason(api_entity)
+                    if hard_skip is not None:
+                        self.remember_judged(api_entity)
+                        log.info(
+                            "岗位【%s·%s】%s（AI模式硬过滤），跳过",
+                            company_name or "",
+                            job_name or "",
+                            hard_skip,
+                        )
+                        continue
                 # AI 匹配：读取详情面板 JD 与简历语义匹配，未达自动阈值则跳过/进入待投递区
                 if self._ai_match_ready() and api_entity is not None:
                     jd_text = self.read_detail_job_description()
@@ -1684,7 +1750,8 @@ class Liepin:
                             "[猎聘] AI匹配%s（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             "进入待投递区" if decision == "pending" else "跳过",
                             float(match_result.get("finalScore") or 0.0),
-                            company_name or "", job_name or "",
+                            company_name or "",
+                            job_name or "",
                         )
                         continue
                     if decision == "fallback":
@@ -1693,14 +1760,17 @@ class Liepin:
                             self.remember_judged(api_entity)
                             log.info(
                                 "岗位【%s·%s】%s，跳过",
-                                company_name or "", job_name or "", fallback_skip,
+                                company_name or "",
+                                job_name or "",
+                                fallback_skip,
                             )
                             continue
                     elif decision == "auto_apply":
                         log.info(
                             "[猎聘] AI匹配通过，自动投递（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float(match_result.get("finalScore") or 0.0),
-                            company_name or "", job_name or "",
+                            company_name or "",
+                            job_name or "",
                         )
 
                 # 投满一批会自动休整后继续，任务不结束
@@ -1737,6 +1807,7 @@ class Liepin:
                     # 点击上限 6 秒
                     job_label = ((company_name or "") + " " + (job_name or "")).strip()
                     log.info("点击聊一聊：%s", job_label)
+                    deliver_start = time.time()
                     try:
                         button.click(timeout=6000)
                     except Exception as click_error:
@@ -1753,10 +1824,10 @@ class Liepin:
                         self.close_chat_window(self.page)
                     except Exception as e:
                         log.warning("关闭聊天窗口失败，但投递可能已成功: %s", e)
+                    self.risk_guard.add_timing("投递", time.time() - deliver_start)
 
                     self.result_list.append(
-                        "【" + company_name + " " + job_name + " " + salary + " "
-                        + recruiter_name + " " + "】"
+                        "【" + company_name + " " + job_name + " " + salary + " " + recruiter_name + " " + "】"
                     )
                     # 点击成功后标记为已投递
                     if job_id_for_update is not None:
@@ -1771,7 +1842,10 @@ class Liepin:
                 if button is not None:
                     log.debug(
                         "跳过岗位（按钮文本不匹配）: 【%s】的【%s·%s】岗位，按钮文本: '%s'",
-                        company_name, job_name, salary, button_text,
+                        company_name,
+                        job_name,
+                        salary,
+                        button_text,
                     )
 
             # 每处理几个岗位复核一次验证页（读正文有 1.5 秒开销，不逐岗做）

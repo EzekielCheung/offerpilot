@@ -26,6 +26,7 @@ class RoundOutcome:
     blocked_detail: Optional[str] = None
     blocked_until: int = 0
     fatal_message: Optional[str] = None
+    stop_reason: Optional[str] = None
 
     @classmethod
     def of(cls, delivered: int) -> "RoundOutcome":
@@ -46,6 +47,7 @@ class SummaryContext:
     idle_hit: bool = False
     idle_rounds: int = 0
     cooldown_text: str = ""
+    stop_reason: Optional[str] = None
 
 
 class AbstractJobService(Generic[C]):
@@ -167,6 +169,7 @@ class AbstractJobService(Generic[C]):
         blocked_detail = None
         blocked_until = 0
         cooldown_text = ""
+        stop_reason = None
 
         try:
             abort_reason = self.check_start_precondition()
@@ -269,6 +272,13 @@ class AbstractJobService(Generic[C]):
                 progress(JobProgressMessage.info(
                     platform, f"第 {rounds_done} 轮结束：{self.build_round_message(outcome)}"))
 
+                # 保护性节奏命中（静默时段 / 小时上限 / 单轮超时）：本轮收尾，不再自动续跑
+                stop_reason = getattr(outcome, "stop_reason", None)
+                if stop_reason:
+                    log.info("[%s] %s，任务收尾", platform, stop_reason)
+                    progress(JobProgressMessage.info(platform, stop_reason))
+                    break
+
                 if self.supports_daily_limit() and outcome.reached_limit:
                     limit_hit = True
                     reach_local_quota = outcome.local_quota_reached
@@ -318,7 +328,7 @@ class AbstractJobService(Generic[C]):
                 total_already_judged=total_already_judged, duplicate_skips=duplicate_skips,
                 blocked_hit=blocked_hit, limit_hit=limit_hit, reach_local_quota=reach_local_quota,
                 stop_requested=self.stop_requested, idle_hit=idle_hit, idle_rounds=idle_rounds,
-                cooldown_text=cooldown_text,
+                cooldown_text=cooldown_text, stop_reason=stop_reason,
             )
             delivered_summary = self.build_summary(ctx)
             progress(JobProgressMessage.warning(platform, delivered_summary) if blocked_hit

@@ -227,6 +227,100 @@ class RiskGuardTest(unittest.TestCase):
         # 冷却期间用户点停止：返回 None 让调用方结束本轮
         self.assertIsNone(guard._finish_verify(page, lambda: True))
 
+    def test_protective_limits(self):
+        from datetime import datetime as _dt
+
+        guard = RiskGuard("zhilian", "智联招聘")
+        # 静默时段：把窗口设为当前小时 [now, now+1)
+        now_hour = _dt.now().hour
+        guard.quiet_start_hour = now_hour
+        guard.quiet_end_hour = now_hour + 1
+        reason = guard.check_protective_limits()
+        self.assertIsNotNone(reason)
+        self.assertIn("静默时段", reason)
+
+        # 关闭静默，测滑动窗口小时配额
+        guard.quiet_start_hour = 0
+        guard.quiet_end_hour = 0
+        guard.hourly_quota = 2
+        self.assertIsNone(guard.check_protective_limits())
+        guard.delivery_timestamps.append(time.time())
+        self.assertIsNone(guard.check_protective_limits())
+        guard.delivery_timestamps.append(time.time())
+        reason = guard.check_protective_limits()
+        self.assertIsNotNone(reason)
+        self.assertIn("小时上限", reason)
+
+        # 单轮最长时长
+        guard.hourly_quota = 999
+        guard.max_round_ms = 1000
+        old_start = int(time.time() * 1000) - 5000
+        reason = guard.check_protective_limits(old_start)
+        self.assertIsNotNone(reason)
+        self.assertIn("超过", reason)
+        # started_at_ms 为 0 时不做时长判断（兼容未设置开始时间的调用方）
+        self.assertIsNone(guard.check_protective_limits(0))
+
+    def test_verify_hit_slowdown_and_recovery(self):
+        guard = RiskGuard("liepin", "猎聘")
+        self.assertEqual(1.0, guard.slowdown_factor)
+        guard.note_verify_hit()
+        self.assertAlmostEqual(1.25, guard.slowdown_factor, places=4)
+        guard.note_verify_hit()
+        self.assertAlmostEqual(1.25 * 1.25, guard.slowdown_factor, places=4)
+        for _ in range(guard.SLOWDOWN_RECOVER_AFTER):
+            guard.on_delivered()
+        self.assertLess(guard.slowdown_factor, 1.25 * 1.25)
+        # 降速倍率封顶 2 倍
+        for _ in range(10):
+            guard.note_verify_hit()
+        self.assertLessEqual(guard.slowdown_factor, guard.SLOWDOWN_MAX_FACTOR + 1e-9)
+
+    def test_timings_and_humanizer(self):
+        guard = RiskGuard("boss", "Boss直聘")
+        guard.add_timing("等待", 3.0)
+        guard.add_timing("AI匹配", 1.5)
+        guard.add_timing("等待", 2.0)
+        summary = guard.format_timings()
+        self.assertIn("等待 5.0s", summary)
+        self.assertIn("AI匹配 1.5s", summary)
+
+        calls = []
+        guard.set_humanizer(lambda: calls.append(1))
+        guard.maybe_humanize()
+        guard.maybe_humanize()  # 间隔未到，不再触发
+        self.assertEqual(1, len(calls))
+
+    def test_human_mouse_move_tolerates_fake_page(self):
+        from app.workers.utils.playwright_util import human_mouse_move
+
+        class _Mouse:
+            def __init__(self):
+                self.moves = []
+
+            def move(self, x, y, steps=None):
+                self.moves.append((x, y, steps))
+
+        class _Page:
+            def __init__(self):
+                self.mouse = _Mouse()
+
+            def is_closed(self):
+                return False
+
+        page = _Page()
+        human_mouse_move(page)
+        self.assertEqual(1, len(page.mouse.moves))
+        human_mouse_move(None)  # 不应抛异常
+
+    def test_zhilian_merged_multi_filters_in_url(self):
+        from app.workers.zhilian.zhilian import ZhiLian
+
+        obj = object.__new__(ZhiLian)
+        url = obj.build_search_url("大模型", "530", "1-3年,3-5年", "本科,硕士", None)
+        self.assertIn("we=0103,0305", url)
+        self.assertIn("el=4,3", url)
+
 
 class BrowserStealthDefaultsTest(unittest.TestCase):
     def test_launch_args_have_no_automation_marker_and_fix_locale(self):

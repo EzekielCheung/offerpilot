@@ -6,6 +6,7 @@
 - 控制台输出按终端宽度自动折行，续行与消息起始列对齐；
 - httpx / httpcore / openai 等第三方请求日志降级为 WARNING，避免刷屏。
 """
+
 from __future__ import annotations
 
 import logging
@@ -75,18 +76,18 @@ def shorten_logger_name(name: Optional[str]) -> str:
         return _LOGGER_ALIASES[raw]
     short = raw[4:] if raw.startswith("app.") else raw
     if short.startswith("workers."):
-        short = short[len("workers."):]
+        short = short[len("workers.") :]
         parts = short.split(".")
         if len(parts) >= 2 and parts[0] == parts[1]:
             return parts[0]
         return ".".join(parts)
     if short.startswith("services."):
-        short = short[len("services."):]
+        short = short[len("services.") :]
         if short.endswith("_service"):
-            short = short[:-len("_service")]
+            short = short[: -len("_service")]
         return short
     if short.startswith("routers."):
-        return "api." + short[len("routers."):]
+        return "api." + short[len("routers.") :]
     if len(short) > _NAME_WIDTH:
         parts = short.split(".")
         return ".".join(parts[-2:]) if len(parts) > 1 else short[:_NAME_WIDTH]
@@ -187,7 +188,13 @@ def setup_logging(level: int = logging.INFO, log_file: Path | None = None) -> No
 
     # 第三方库的噪音日志降级（httpx 的每次请求/响应日志会刷屏）
     for noisy in (
-        "uvicorn.access", "watchfiles", "patchright", "asyncio",
-        "httpx", "httpcore", "openai", "urllib3",
+        "uvicorn.access",
+        "watchfiles",
+        "patchright",
+        "asyncio",
+        "httpx",
+        "httpcore",
+        "openai",
+        "urllib3",
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
