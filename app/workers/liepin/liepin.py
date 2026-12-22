@@ -792,14 +792,14 @@ class Liepin:
         publish_time = _entity_field(entity, "jobPublishTime")
         return job_freshness.is_stale(publish_time, self.MAX_JOB_AGE_DAYS)
 
-    def is_cross_seen(self, job_title: Any, company_name: Any) -> bool:
-        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\\u0001公司」）。"""
+    def is_cross_seen(self, city: Any, job_title: Any, company_name: Any) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「城市\\u0001标题\\u0001公司」）。"""
         keys = getattr(self, "cross_seen_keys", None)
         if not keys:
             return False
         try:
             from app.services.seen_job_service import cross_key
-            k = cross_key(job_title, company_name)
+            k = cross_key(city, job_title, company_name)
             return bool(k) and k in keys
         except Exception:
             return False
@@ -848,7 +848,7 @@ class Liepin:
             pass
 
     def _mark_seen(self, job_id: Any, job_title: str = "", company_name: str = "",
-                   reason: str = "") -> None:
+                   reason: str = "", city: str = "") -> None:
         """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
         if job_id is None:
             return
@@ -858,7 +858,7 @@ class Liepin:
         svc = self._seen_svc()
         if svc is not None:
             try:
-                svc.mark_seen("liepin", key, job_title or "", company_name or "", reason)
+                svc.mark_seen("liepin", key, job_title or "", company_name or "", reason, city or "")
             except Exception:
                 pass
         if getattr(self, "judged_job_ids", None) is not None:
@@ -879,19 +879,21 @@ class Liepin:
                     self.safe_text(_entity_field(entity, "jobTitle")),
                     self.safe_text(_entity_field(entity, "compName")),
                     "已判定",
+                    self.safe_text(_entity_field(entity, "jobArea")),
                 )
 
     def mark_delivered_and_remember(
-        self, job_id: Optional[int], job_title: str = "", company_name: str = ""
+        self, job_id: Optional[int], job_title: str = "", company_name: str = "",
+        city: str = "",
     ) -> None:
-        """标记已投递 = 写库 + 记入已判定集合（带上标题/公司供跨平台去重）。"""
+        """标记已投递 = 写库 + 记入已判定集合（带上城市/标题/公司供跨平台去重）。"""
         if job_id is None:
             return
         if self.liepin_service is not None:
             self.liepin_service.mark_delivered(job_id)
         if self.judged_job_ids is not None:
             self.judged_job_ids.add(job_id)
-        self._mark_seen(job_id, job_title or "", company_name or "", "已投递")
+        self._mark_seen(job_id, job_title or "", company_name or "", "已投递", city or "")
 
     # ==================== 页面存活与恢复 ====================
 
@@ -1663,7 +1665,9 @@ class Liepin:
 
                 # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复判定/投递
                 if self.is_cross_seen(
-                    _entity_field(api_entity, "jobTitle"), _entity_field(api_entity, "compName")
+                    _entity_field(api_entity, "jobArea"),
+                    _entity_field(api_entity, "jobTitle"),
+                    _entity_field(api_entity, "compName"),
                 ):
                     self.remember_judged(api_entity)
                     log.info(
@@ -1968,14 +1972,20 @@ class Liepin:
                     )
                     # 点击成功后标记为已投递
                     if job_id_for_update is not None:
-                        self.mark_delivered_and_remember(job_id_for_update, job_name, company_name)
+                        self.mark_delivered_and_remember(
+                        job_id_for_update, job_name, company_name,
+                        self.safe_text(_entity_field(api_entity, "jobArea")),
+                    )
 
                 except Exception as e:
                     log.error("点击按钮失败: %s", e)
             else:
                 # 如果按钮是"继续聊"，视为已投递
                 if button is not None and "继续聊" in button_text and job_id_for_update is not None:
-                    self.mark_delivered_and_remember(job_id_for_update, job_name, company_name)
+                    self.mark_delivered_and_remember(
+                        job_id_for_update, job_name, company_name,
+                        self.safe_text(_entity_field(api_entity, "jobArea")),
+                    )
                 if button is not None:
                     log.debug(
                         "跳过岗位（按钮文本不匹配）: 【%s】的【%s·%s】岗位，按钮文本: '%s'",

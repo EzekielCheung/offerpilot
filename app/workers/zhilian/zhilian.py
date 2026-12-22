@@ -958,12 +958,12 @@ class ZhiLian:
                         continue
 
                     # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复投递
-                    if self.is_cross_seen(job_title, company_name):
+                    if self.is_cross_seen(location, job_title, company_name):
                         log.info(
                             "岗位【%s】/公司【%s】在其他平台已投递或最近已见，跳过",
                             job_title, company_name,
                         )
-                        self._mark_seen(job_title, company_name, "跨平台去重")
+                        self._mark_seen(job_title, company_name, "跨平台去重", location)
                         if self.abandon_slide(miss_streak, end, keyword, i, "跨平台已投递/已见"):
                             return end
                         continue
@@ -980,7 +980,7 @@ class ZhiLian:
                                 "岗位【%s】/公司【%s】地域【%s】不在指定范围%s，跳过",
                                 job_title, company_name, location, area_filter,
                             )
-                            self._mark_seen(job_title, company_name, "地域不在范围")
+                            self._mark_seen(job_title, company_name, "地域不在范围", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "地域不在范围"):
                                 return end
                             continue
@@ -996,7 +996,7 @@ class ZhiLian:
                                 "岗位【%s】学历【%s】不在配置范围(%s)内（AI模式硬过滤），跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
                             )
-                            self._mark_seen(job_title, company_name, "学历不符")
+                            self._mark_seen(job_title, company_name, "学历不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
                                 return end
                             continue
@@ -1005,7 +1005,7 @@ class ZhiLian:
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内（AI模式硬过滤），跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
                             )
-                            self._mark_seen(job_title, company_name, "薪资不符")
+                            self._mark_seen(job_title, company_name, "薪资不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
                                 return end
                             continue
@@ -1025,7 +1025,7 @@ class ZhiLian:
                             relevance_skip = None
                         if relevance_skip is not None:
                             log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, relevance_skip)
-                            self._mark_seen(job_title, company_name, relevance_skip)
+                            self._mark_seen(job_title, company_name, relevance_skip, location)
                             if self.abandon_slide(miss_streak, end, keyword, i, relevance_skip):
                                 return end
                             continue
@@ -1036,7 +1036,7 @@ class ZhiLian:
                                 "岗位【%s】学历【%s】不在配置范围(%s)内，跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
                             )
-                            self._mark_seen(job_title, company_name, "学历不符")
+                            self._mark_seen(job_title, company_name, "学历不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
                                 return end
                             continue
@@ -1047,7 +1047,7 @@ class ZhiLian:
                                 "岗位【%s】工作年限【%s】不在配置范围(%s)内，跳过",
                                 job_title, experience, self.config.experience if self.config is not None else None,
                             )
-                            self._mark_seen(job_title, company_name, "工作年限不符")
+                            self._mark_seen(job_title, company_name, "工作年限不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "工作年限不符"):
                                 return end
                             continue
@@ -1058,7 +1058,7 @@ class ZhiLian:
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内，跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
                             )
-                            self._mark_seen(job_title, company_name, "薪资不符")
+                            self._mark_seen(job_title, company_name, "薪资不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
                                 return end
                             continue
@@ -1094,7 +1094,7 @@ class ZhiLian:
                     apply_btn = self.page.locator("button.job-detail-summary__apply").first
                     if apply_btn.count() == 0:
                         log.info("岗位【%s】未找到立即投递按钮，跳过", job_title)
-                        self._mark_seen(job_title, company_name, "无投递按钮")
+                        self._mark_seen(job_title, company_name, "无投递按钮", location)
                         if self.abandon_slide(miss_streak, end, keyword, i, "无投递按钮"):
                             return end
                         continue
@@ -1106,7 +1106,7 @@ class ZhiLian:
                         pass
                     if btn_text is not None and ("已投递" in btn_text or "继续沟通" in btn_text):
                         log.info("岗位【%s】已投递过，跳过", job_title)
-                        self._mark_seen(job_title, company_name, "已投递过")
+                        self._mark_seen(job_title, company_name, "已投递过", location)
                         if self.abandon_slide(miss_streak, end, keyword, i, "已投递过"):
                             return end
                         continue
@@ -1144,7 +1144,7 @@ class ZhiLian:
                         decision = match_result.get("decision")
                         if decision in ("pending", "skip"):
                             # 记入本轮已判定集合：同一岗位在后续关键词/城市结果里不再重复评估
-                            self.remember_judged(job_title, company_name)
+                            self.remember_judged(job_title, company_name, location)
                             log.info(
                                 "[智联] AI匹配%s（综合 %.1f 分）| 岗位【%s】/公司【%s】",
                                 "进入待投递区" if decision == "pending" else "跳过",
@@ -1177,7 +1177,7 @@ class ZhiLian:
                                 legacy_skip = self.jd_confirm_skip_reason(jd_text)
                             if legacy_skip is not None:
                                 log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, legacy_skip)
-                                self._mark_seen(job_title, company_name, legacy_skip)
+                                self._mark_seen(job_title, company_name, legacy_skip, location)
                                 if self.abandon_slide(miss_streak, end, keyword, i, legacy_skip):
                                     return end
                                 continue
@@ -1196,7 +1196,7 @@ class ZhiLian:
                                 "岗位【%s】发布者不满足活跃度要求(%s)，活跃信号【%s】，跳过",
                                 job_title, cfg_activity, activity_text,
                             )
-                            self._mark_seen(job_title, company_name, "活跃度不达标")
+                            self._mark_seen(job_title, company_name, "活跃度不达标", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "活跃度不达标"):
                                 return end
                             continue
@@ -1212,7 +1212,7 @@ class ZhiLian:
                                 "但读不到 JD 正文" if jd_skip == "JD正文读取失败" else "但 JD 无 AI 信号",
                                 0 if jd_text is None else len(jd_text),
                             )
-                            self._mark_seen(job_title, company_name, jd_skip)
+                            self._mark_seen(job_title, company_name, jd_skip, location)
                             if self.abandon_slide(miss_streak, end, keyword, i, jd_skip):
                                 return end
                             continue
@@ -1241,7 +1241,7 @@ class ZhiLian:
                         self.send_progress("用户取消投递或已达上限", None, None)
                         return -1
 
-                    self.mark_delivered(job_id, job_title, company_name, salary, experience, degree)
+                    self.mark_delivered(job_id, job_title, company_name, salary, experience, degree, location)
                     self.risk_guard.add_timing("投递", time.time() - deliver_start)
                     self.risk_guard.on_delivered()
                     delivered_this_range += 1
@@ -1866,19 +1866,23 @@ class ZhiLian:
             return False
         return (t + "\u0001" + c) in keys
 
-    def is_cross_seen(self, job_title: Optional[str], company_name: Optional[str]) -> bool:
-        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\\u0001公司」）。"""
+    def is_cross_seen(
+        self, city: Optional[str], job_title: Optional[str], company_name: Optional[str]
+    ) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「城市\\u0001标题\\u0001公司」）。"""
         keys = getattr(self, "cross_seen_keys", None)
         if not keys:
             return False
         try:
             from app.services.seen_job_service import cross_key
-            k = cross_key(job_title, company_name)
+            k = cross_key(city, job_title, company_name)
             return bool(k) and k in keys
         except Exception:
             return False
 
-    def remember_judged(self, job_title: Optional[str], company_name: Optional[str]) -> None:
+    def remember_judged(
+        self, job_title: Optional[str], company_name: Optional[str], city: Optional[str] = None
+    ) -> None:
         """把刚被 AI 判定跳过/待定的岗位记入本轮已判定集合（后续组合不再重复评估）。"""
         if getattr(self, "judged_skip_keys", None) is None:
             self.judged_skip_keys = set()
@@ -1886,7 +1890,7 @@ class ZhiLian:
         c = re.sub(r"\s+", "", company_name or "")
         if t != "" and c != "":
             self.judged_skip_keys.add(t + "\u0001" + c)
-        self._mark_seen(job_title, company_name, "AI已判定")
+        self._mark_seen(job_title, company_name, "AI已判定", city or "")
 
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
@@ -1931,7 +1935,10 @@ class ZhiLian:
         except Exception:
             pass
 
-    def _mark_seen(self, job_title: Optional[str], company_name: Optional[str], reason: str = "") -> None:
+    def _mark_seen(
+        self, job_title: Optional[str], company_name: Optional[str],
+        reason: str = "", city: Optional[str] = "",
+    ) -> None:
         """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
         t = re.sub(r"\s+", "", job_title or "")
         c = re.sub(r"\s+", "", company_name or "")
@@ -1941,7 +1948,7 @@ class ZhiLian:
         svc = self._seen_svc()
         if svc is not None:
             try:
-                svc.mark_seen("zhilian", key, job_title or "", company_name or "", reason)
+                svc.mark_seen("zhilian", key, job_title or "", company_name or "", reason, city or "")
             except Exception:
                 pass
         if getattr(self, "judged_skip_keys", None) is not None:
@@ -1949,7 +1956,8 @@ class ZhiLian:
 
     def mark_delivered(self, job_id: Optional[str], job_title: Optional[str],
                        company_name: Optional[str], salary: Optional[str],
-                       experience: Optional[str], degree: Optional[str]) -> None:
+                       experience: Optional[str], degree: Optional[str],
+                       city: Optional[str] = None) -> None:
         """标记投递成功并计入本次结果。"""
         try:
             if job_id is not None and job_id.strip() != "":
@@ -1972,7 +1980,7 @@ class ZhiLian:
                 c = re.sub(r"\s+", "", company_name)
                 if t != "" and c != "":
                     self.delivered_keys.add(t + "\u0001" + c)
-            self._mark_seen(job_title, company_name, "已投递")
+            self._mark_seen(job_title, company_name, "已投递", city or "")
             job = Job()
             job.jobName = job_title
             job.salary = salary

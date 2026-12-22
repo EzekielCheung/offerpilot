@@ -883,6 +883,7 @@ class Boss:
                     boss_job_title: Optional[str] = None
                     job_encrypt_id: Optional[str] = None
                     job_area_raw: Optional[str] = None
+                    job_city: Optional[str] = None
                     job_exp: Optional[str] = None
                     job_deg: Optional[str] = None
                     job_scale: Optional[str] = None
@@ -906,6 +907,7 @@ class Boss:
                                 job_name = _opt_str(job_info, "jobName", "")
                                 job_salary = _opt_str(job_info, "salaryDesc", "")
                                 city = _opt_str(job_info, "locationName", "")
+                                job_city = city
                                 exp = _opt_str(job_info, "experienceName", "")
                                 deg = _opt_str(job_info, "degreeName", "")
                                 if city:
@@ -954,6 +956,13 @@ class Boss:
                         try:
                             href = cards.nth(i).locator("a.more-job-btn").first.get_attribute("href")
                             job_encrypt_id = self.extract_encrypt_id(href)
+                        except Exception:
+                            pass
+
+                    # 详情接口没返回城市时，从卡片兜底读城市（跨平台去重用）
+                    if job_city is None or job_city == "":
+                        try:
+                            job_city = self.safe_text(cards.nth(i), "span.company-location")
                         except Exception:
                             pass
 
@@ -1066,14 +1075,15 @@ class Boss:
                         i += 1
                         continue
                     # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复判定/投递
-                    if self._is_cross_seen(job_name, boss_company):
+                    if self._is_cross_seen(job_city, job_name, boss_company):
                         log.info(
                             "跨平台已投递/已见，跳过 | 公司：%s | 岗位：%s",
                             _jstr(boss_company),
                             _jstr(job_name),
                         )
                         self._mark_seen(
-                            job_encrypt_id, job_name or "", boss_company or "", "跨平台去重"
+                            job_encrypt_id, job_name or "", boss_company or "", "跨平台去重",
+                            job_city or "",
                         )
                         i += 1
                         continue
@@ -1081,7 +1091,9 @@ class Boss:
                     if ai_ready:
                         hard_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
                         if hard_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
+                            self._remember_judged_skip(
+                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                            )
                             log.info(
                                 "被过滤（AI模式硬过滤）：%s | 公司：%s | 岗位：%s",
                                 hard_skip,
@@ -1119,7 +1131,9 @@ class Boss:
                         match_result = self._evaluate_ai_match(match_job)
                         decision = match_result.get("decision")
                     if decision == "pending":
-                        self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
+                        self._remember_judged_skip(
+                            job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                        )
                         log.info(
                             "AI匹配进入待投递区（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1129,7 +1143,9 @@ class Boss:
                         i += 1
                         continue
                     if decision == "skip":
-                        self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
+                        self._remember_judged_skip(
+                            job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                        )
                         log.info(
                             "AI匹配跳过（综合 %.1f 分）| 公司：%s | 岗位：%s | 原因：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1143,7 +1159,9 @@ class Boss:
                         # 本地判定（学历 / 经验 / 企业规模 / 薪资）兜底
                         local_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
                         if local_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
+                            self._remember_judged_skip(
+                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                            )
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 local_skip,
@@ -1162,7 +1180,9 @@ class Boss:
                                 LocalFilterService.split(blf.get("relevanceInclude")),
                             )
                         if relevance_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
+                            self._remember_judged_skip(
+                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                            )
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 relevance_skip,
@@ -1929,21 +1949,24 @@ class Boss:
             return False
         return encrypt_id.strip() in ids
 
-    def _is_cross_seen(self, job_title: Optional[str], company_name: Optional[str]) -> bool:
-        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\u0001公司」）。"""
+    def _is_cross_seen(
+        self, city: Optional[str], job_title: Optional[str], company_name: Optional[str]
+    ) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「城市\u0001标题\u0001公司」）。"""
         keys = getattr(self, "_cross_seen_keys", None)
         if not keys:
             return False
         try:
             from app.services.seen_job_service import cross_key
 
-            k = cross_key(job_title, company_name)
+            k = cross_key(city, job_title, company_name)
             return bool(k) and k in keys
         except Exception:
             return False
 
     def _remember_judged_skip(
-        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = ""
+        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = "",
+        city: str = "",
     ) -> None:
         """把刚被 AI 判定跳过/待定的岗位记入本轮集合（后续关键词不再重复评估）。
 
@@ -1953,7 +1976,7 @@ class Boss:
             self._judged_skip_ids = set()
         if encrypt_id and encrypt_id.strip():
             self._judged_skip_ids.add(encrypt_id.strip())
-            self._mark_seen(encrypt_id, job_title or "", company_name or "", "已判定")
+            self._mark_seen(encrypt_id, job_title or "", company_name or "", "已判定", city or "")
 
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
@@ -2001,7 +2024,8 @@ class Boss:
             pass
 
     def _mark_seen(
-        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = "", reason: str = ""
+        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = "",
+        reason: str = "", city: str = ""
     ) -> None:
         """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
         if not encrypt_id or not encrypt_id.strip():
@@ -2010,7 +2034,7 @@ class Boss:
         svc = self._seen_svc()
         if svc is not None:
             try:
-                svc.mark_seen("boss", key, job_title or "", company_name or "", reason)
+                svc.mark_seen("boss", key, job_title or "", company_name or "", reason, city or "")
             except Exception:
                 pass
         if getattr(self, "_judged_skip_ids", None) is not None:
@@ -2022,7 +2046,9 @@ class Boss:
             job_id = job.encryptId
             if job_id is not None and job_id.strip() != "":
                 self._chatted_encrypt_ids.add(job_id)
-                self._mark_seen(job_id, job.jobName or "", job.companyName or "", "已投递")
+                self._mark_seen(
+                    job_id, job.jobName or "", job.companyName or "", "已投递", job.jobArea or ""
+                )
 
     # ==================== 单岗位投递 ====================
 
