@@ -895,6 +895,33 @@ class Liepin:
             return False
         return True
 
+    def _read_jd_for_pending(self, card: Any, job_name: str) -> str:
+        """本地判定过滤时点开详情面板读取 JD（仅用于写入待投递区，不投递）。"""
+        try:
+            if card is None or self.page is None or self.should_stop():
+                return ""
+            try:
+                card.evaluate(
+                    "(element) => element.scrollIntoView({behavior: 'instant', block: 'center'})"
+                )
+            except Exception:
+                pass
+            name_el = card.locator(".search-job-card-name-text")
+            click_target = name_el.first if name_el.count() > 0 else card
+            click_target.click(timeout=6000)
+            panel = self.page.locator(self.DETAIL_CARD).first
+            panel.wait_for(state="visible", timeout=6000)
+            if job_name and job_name.strip():
+                panel_text = str(panel.inner_text())
+                probe = job_name[:12] if len(job_name) > 12 else job_name
+                if probe not in panel_text:
+                    log.debug("[猎聘] 待投递读取JD：详情面板尚未切到当前岗位（面板不含【%s】）", probe)
+                    return ""
+            return self.read_detail_job_description(panel) or ""
+        except Exception as exc:
+            log.debug("[猎聘] 待投递读取JD失败（忽略）：%s", exc)
+            return ""
+
     def _record_pending_skip(self, entity: Any, reason: str, jd_text: str = "") -> None:
         svc = getattr(self, "match_service", None)
         if svc is None or not hasattr(svc, "record_pending"):
@@ -1738,7 +1765,12 @@ class Liepin:
                             self.safe_text(_entity_field(api_entity, "jobTitle")),
                             skip_reason,
                         )
-                        self._record_pending_skip(api_entity, skip_reason)
+                        # 点开详情面板读取 JD，让本地判定过滤的待投递岗位也带 JD 信息
+                        jd_text = self._read_jd_for_pending(
+                            current_job_card,
+                            self.safe_text(_entity_field(api_entity, "jobTitle")) or "",
+                        )
+                        self._record_pending_skip(api_entity, skip_reason, jd_text=jd_text)
                     else:
                         log.info(
                             "岗位【%s·%s】%s，跳过",

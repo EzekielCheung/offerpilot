@@ -301,6 +301,68 @@ class WorkerLocalSkipPendingTest(unittest.TestCase):
         # AI 硬过滤已取消
         self.assertFalse(hasattr(Liepin, "ai_hard_filter_skip_reason"))
 
+    def test_liepin_pending_reads_jd_by_opening_detail(self):
+        clicks = []
+
+        class _Node:
+            def count(self):
+                return 0
+
+        class _Card:
+            def evaluate(self, script):
+                return None
+
+            def locator(self, selector):
+                return _Node()
+
+            def click(self, timeout=0):
+                clicks.append(timeout)
+
+        class _Panel:
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                return None
+
+            def inner_text(self):
+                return "Java开发工程师 详情面板"
+
+        class _Page:
+            def locator(self, selector):
+                return _Panel()
+
+        obj = object.__new__(Liepin)
+        obj.page = _Page()
+        obj.should_stop = lambda: False
+        obj.read_detail_job_description = lambda panel=None: "岗位职责：负责Java后端开发，要求3-5年经验。"
+        jd = obj._read_jd_for_pending(_Card(), "Java开发工程师")
+        self.assertEqual(1, len(clicks))
+        self.assertIn("Java后端开发", jd)
+
+    def test_zhilian_record_pending_with_jd(self):
+        calls = []
+
+        class _FakeZhiLian(ZhiLian):
+            pass
+
+        obj = object.__new__(ZhiLian)
+        obj._open_card_for_pending = lambda card, title: (
+            "岗位职责：负责大模型应用开发", "https://www.zhaopin.com/jobdetail/CC123.htm", "CC123"
+        )
+        obj._card_job_link = lambda card: ""
+        obj._record_pending_skip = lambda *a, **k: calls.append((a, k))
+        obj._record_pending_with_jd(
+            object(), "大模型工程师", "测试公司", "20-30K", "北京", "本科", "3-5年", "学历不符"
+        )
+        self.assertEqual(1, len(calls))
+        args, kwargs = calls[0]
+        self.assertEqual("学历不符", args[6])
+        self.assertEqual("岗位职责：负责大模型应用开发", kwargs.get("jd_text"))
+        self.assertEqual("https://www.zhaopin.com/jobdetail/CC123.htm", kwargs.get("job_link"))
+        self.assertEqual("CC123", kwargs.get("job_id"))
+
     def test_liepin_record_pending_skip(self):
         calls = []
 
