@@ -987,27 +987,6 @@ class ZhiLian:
 
                     ai_ready = self._ai_match_ready()
                     relevance_skip = None
-                    if ai_ready:
-                        # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：
-                        # 学历 / 薪资完全不满足本地判定配置时不必点开详情、也不必调 LLM。
-                        if not self.matches_degree_filter(degree):
-                            log.info(
-                                "岗位【%s】学历【%s】不在配置范围(%s)内（AI模式硬过滤），跳过",
-                                job_title, degree, self.config.degree if self.config is not None else None,
-                            )
-                            self._mark_seen(job_title, company_name, "学历不符", location)
-                            if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
-                                return end
-                            continue
-                        if not self.matches_salary_filter(salary):
-                            log.info(
-                                "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内（AI模式硬过滤），跳过",
-                                job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
-                            )
-                            self._mark_seen(job_title, company_name, "薪资不符", location)
-                            if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
-                                return end
-                            continue
                     if not ai_ready:
                         # 方向闸门（2026-12-09 语义调整）：从"排除"改为"投递方向白名单"。
                         # 标题必须命中配置的方向词之一；不投的（外包/销售/某公司）交给黑名单。
@@ -1018,7 +997,11 @@ class ZhiLian:
                                 LocalFilterService.split(zlf.get("relevanceInclude")),
                             )
                         if relevance_skip is not None:
-                            log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, relevance_skip)
+                            log.info("岗位【%s】/公司【%s】%s，已放入待投递区", job_title, company_name, relevance_skip)
+                            self._record_pending_skip(
+                                job_title, company_name, salary, location, degree, experience,
+                                relevance_skip, job_link=self._card_job_link(card),
+                            )
                             self._mark_seen(job_title, company_name, relevance_skip, location)
                             if self.abandon_slide(miss_streak, end, keyword, i, relevance_skip):
                                 return end
@@ -1029,6 +1012,10 @@ class ZhiLian:
                             log.info(
                                 "岗位【%s】学历【%s】不在配置范围(%s)内，跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
+                            )
+                            self._record_pending_skip(
+                                job_title, company_name, salary, location, degree, experience,
+                                "学历不符", job_link=self._card_job_link(card),
                             )
                             self._mark_seen(job_title, company_name, "学历不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
@@ -1041,6 +1028,10 @@ class ZhiLian:
                                 "岗位【%s】工作年限【%s】不在配置范围(%s)内，跳过",
                                 job_title, experience, self.config.experience if self.config is not None else None,
                             )
+                            self._record_pending_skip(
+                                job_title, company_name, salary, location, degree, experience,
+                                "工作年限不符", job_link=self._card_job_link(card),
+                            )
                             self._mark_seen(job_title, company_name, "工作年限不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "工作年限不符"):
                                 return end
@@ -1051,6 +1042,10 @@ class ZhiLian:
                             log.info(
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内，跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
+                            )
+                            self._record_pending_skip(
+                                job_title, company_name, salary, location, degree, experience,
+                                "薪资不符", job_link=self._card_job_link(card),
                             )
                             self._mark_seen(job_title, company_name, "薪资不符", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
@@ -1168,7 +1163,12 @@ class ZhiLian:
                                     if not self.matches_activity_filter(self.read_publisher_activity()):
                                         legacy_skip = "活跃度不达标"
                             if legacy_skip is not None:
-                                log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, legacy_skip)
+                                log.info("岗位【%s】/公司【%s】%s，已放入待投递区", job_title, company_name, legacy_skip)
+                                self._record_pending_skip(
+                                    job_title, company_name, salary, location, degree, experience,
+                                    legacy_skip, job_link=job_link, job_id=job_id,
+                                    jd_text=jd_text if "jd_text" in locals() else "",
+                                )
                                 self._mark_seen(job_title, company_name, legacy_skip, location)
                                 if self.abandon_slide(miss_streak, end, keyword, i, legacy_skip):
                                     return end
@@ -1185,8 +1185,12 @@ class ZhiLian:
                         activity_text = self.read_publisher_activity()
                         if not self.matches_activity_filter(activity_text):
                             log.info(
-                                "岗位【%s】发布者不满足活跃度要求(%s)，活跃信号【%s】，跳过",
+                                "岗位【%s】发布者不满足活跃度要求(%s)，活跃信号【%s】，已放入待投递区",
                                 job_title, cfg_activity, activity_text,
+                            )
+                            self._record_pending_skip(
+                                job_title, company_name, salary, location, degree, experience,
+                                "活跃度不达标", job_link=job_link, job_id=job_id,
                             )
                             self._mark_seen(job_title, company_name, "活跃度不达标", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "活跃度不达标"):
@@ -1842,6 +1846,52 @@ class ZhiLian:
             return bool(k) and k in keys
         except Exception:
             return False
+
+    def _card_job_link(self, card: Any) -> str:
+        """尽量从卡片 DOM 取岗位详情链接（本地判定过滤时还没点开详情面板）。"""
+        for sel in ("a[href*='jobdetail/']", "a[href*='job_detail']", "a"):
+            try:
+                href = card.locator(sel).first.get_attribute("href")
+                if href:
+                    return str(href)
+            except Exception:
+                continue
+        return ""
+
+    def _record_pending_skip(
+        self, job_title: Optional[str], company_name: Optional[str], salary: Optional[str],
+        location: Optional[str], degree: Optional[str], experience: Optional[str],
+        reason: str, job_link: str = "", job_id: Optional[str] = None, jd_text: str = "",
+    ) -> None:
+        """本地判定/AI 降级过滤掉的岗位写入待投递区，供人工确认。"""
+        svc = getattr(self, "match_service", None)
+        if svc is None or not hasattr(svc, "record_pending"):
+            return
+        try:
+            link = str(job_link or "")
+            if link.startswith("//"):
+                link = "https:" + link
+            elif link.startswith("/"):
+                link = "https://www.zhaopin.com" + link
+            jid = job_id
+            if not jid and link:
+                try:
+                    jid = self.extract_job_id_from_link(link)
+                except Exception:
+                    jid = None
+            svc.record_pending("zhilian", {
+                "jobKey": jid or f"{company_name or ''}|{job_title or ''}",
+                "jobTitle": job_title or "",
+                "companyName": company_name or "",
+                "salary": salary or "",
+                "location": location or "",
+                "experience": experience or "",
+                "degree": degree or "",
+                "jobUrl": link,
+                "jdText": jd_text or "",
+            }, reason)
+        except Exception as exc:
+            log.debug("[智联] 记录待投递岗位失败（忽略）：%s", exc)
 
     def remember_judged(
         self, job_title: Optional[str], company_name: Optional[str], city: Optional[str] = None

@@ -873,6 +873,21 @@ class Boss:
                             detail_resp = info.value
                     except Exception:
                         pass
+                    if detail_resp is None:
+                        try:
+                            log.warning(
+                                "【%s】第 %d 个岗位未捕获到详情接口响应，重试点击卡片获取岗位JD",
+                                keyword, i + 1,
+                            )
+                            card_retry = cards.nth(i)
+                            with self.page.expect_response(self._is_detail_response, timeout=8000) as info:
+                                card_retry.click()
+                            detail_resp = info.value
+                        except Exception as retry_err:
+                            log.warning(
+                                "【%s】第 %d 个岗位重试后仍无法获取详情响应，JD 将缺失：%s",
+                                keyword, i + 1, retry_err,
+                            )
                     sleep(1)
 
                     # 统一从请求返回的 JSON 中获取数据并做过滤
@@ -956,11 +971,14 @@ class Boss:
 
                     # 详情接口没返回时，从卡片链接兜底 encryptId
                     if job_encrypt_id is None or job_encrypt_id == "":
-                        try:
-                            href = cards.nth(i).locator("a.more-job-btn").first.get_attribute("href")
-                            job_encrypt_id = self.extract_encrypt_id(href)
-                        except Exception:
-                            pass
+                        for link_sel in ("a.more-job-btn", "a[href*='/job_detail/']", "a[href*='job_detail']"):
+                            try:
+                                href = cards.nth(i).locator(link_sel).first.get_attribute("href")
+                                job_encrypt_id = self.extract_encrypt_id(href)
+                                if job_encrypt_id:
+                                    break
+                            except Exception:
+                                continue
 
                     # 详情接口没返回城市时，从卡片兜底读城市（跨平台去重用）
                     if job_city is None or job_city == "":
@@ -1000,12 +1018,20 @@ class Boss:
                         and boss_active != ""
                         and not activity_freshness.within(boss_active, active_max_level)
                     ):
+                        activity_reason = "招聘者活跃度【%s】不满足本地判定要求" % boss_active
                         log.info(
-                            "被过滤：HR活跃状态不满足本地判定 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
+                            "被过滤：HR活跃状态不满足本地判定，已放入待投递区 | 公司：%s | 岗位：%s | 活跃：%s | 要求：%s",
                             _jstr(boss_company),
                             _jstr(job_name),
                             boss_active,
                             self._lf().get("activity"),
+                        )
+                        self._remember_judged_skip(
+                            job_encrypt_id, job_name or "", boss_company or "", job_city or ""
+                        )
+                        self._record_pending_skip(
+                            job_name, boss_company, job_salary, ", ".join(tags),
+                            job_exp, job_deg, job_desc, job_encrypt_id, activity_reason,
                         )
                         i += 1
                         continue
@@ -1090,22 +1116,6 @@ class Boss:
                         )
                         i += 1
                         continue
-                    # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：学历/经验/企业规模/薪资完全不满足配置时跳过
-                    if ai_ready:
-                        hard_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
-                        if hard_skip is not None:
-                            self._remember_judged_skip(
-                                job_encrypt_id, job_name or "", boss_company or "", job_city or ""
-                            )
-                            log.info(
-                                "被过滤（AI模式硬过滤）：%s | 公司：%s | 岗位：%s",
-                                hard_skip,
-                                _jstr(boss_company),
-                                _jstr(job_name),
-                            )
-                            i += 1
-                            continue
-
                     # AI 匹配决策：读取 JD 与简历语义匹配；未启用或降级时沿用本地规则兜底
                     decision = None
                     match_result = None
@@ -1166,10 +1176,14 @@ class Boss:
                                 job_encrypt_id, job_name or "", boss_company or "", job_city or ""
                             )
                             log.info(
-                                "被过滤：%s | 公司：%s | 岗位：%s",
+                                "被过滤：%s，已放入待投递区 | 公司：%s | 岗位：%s",
                                 local_skip,
                                 _jstr(boss_company),
                                 _jstr(job_name),
+                            )
+                            self._record_pending_skip(
+                                job_name, boss_company, job_salary, ", ".join(tags),
+                                job_exp, job_deg, job_desc, job_encrypt_id, local_skip,
                             )
                             i += 1
                             continue
@@ -1187,10 +1201,14 @@ class Boss:
                                 job_encrypt_id, job_name or "", boss_company or "", job_city or ""
                             )
                             log.info(
-                                "被过滤：%s | 公司：%s | 岗位：%s",
+                                "被过滤：%s，已放入待投递区 | 公司：%s | 岗位：%s",
                                 relevance_skip,
                                 _jstr(boss_company),
                                 _jstr(job_name),
+                            )
+                            self._record_pending_skip(
+                                job_name, boss_company, job_salary, ", ".join(tags),
+                                job_exp, job_deg, job_desc, job_encrypt_id, relevance_skip,
                             )
                             i += 1
                             continue
@@ -2038,6 +2056,32 @@ class Boss:
             svc.record("boss", combo.keyword, combo.city, delivered)
         except Exception:
             pass
+
+    def _record_pending_skip(
+        self, job_name: Optional[str], company_name: Optional[str], salary: Optional[str],
+        location: Optional[str], experience: Optional[str], degree: Optional[str],
+        jd_text: Optional[str], encrypt_id: Optional[str], reason: str,
+    ) -> None:
+        """本地判定/AI 降级过滤掉的岗位写入待投递区，供人工确认。"""
+        svc = getattr(self, "match_service", None)
+        if svc is None or not hasattr(svc, "record_pending"):
+            return
+        try:
+            job_key = encrypt_id or f"{company_name or ''}|{job_name or ''}"
+            job_url = ("https://www.zhipin.com/job_detail/" + str(encrypt_id) + ".html") if encrypt_id else ""
+            svc.record_pending("boss", {
+                "jobKey": job_key,
+                "jobTitle": job_name or "",
+                "companyName": company_name or "",
+                "salary": salary or "",
+                "location": location or "",
+                "experience": experience or "",
+                "degree": degree or "",
+                "jobUrl": job_url,
+                "jdText": jd_text or "",
+            }, reason)
+        except Exception as exc:
+            log.debug("记录待投递岗位失败（忽略）：%s", exc)
 
     def _mark_seen(
         self, encrypt_id: Optional[str], job_title: str = "", company_name: str = "",

@@ -286,6 +286,16 @@ class JobMatchService:
                 "llm_client": llm_client,
             })
         decision = state.get("decision") or "fallback"
+        # 2026-12-22：LLM/向量判定不自动投递的岗位统一放入待投递区，不再直接丢弃
+        # 黑名单命中仍保持 skip（明确不投），其余 skip（分数不足/剪枝）转为 pending
+        if decision == "skip" and not blacklist_reason:
+            decision = "pending"
+            state = dict(state)
+            state["decision"] = "pending"
+            reasons_now = list(state.get("reasons") or [])
+            if not any("待投递" in str(x) for x in reasons_now):
+                reasons_now.append("AI判定不自动投递，已放入待投递区人工确认")
+            state["reasons"] = reasons_now
         status_map = {
             "auto_apply": "auto_apply",
             "pending": "pending",
@@ -322,6 +332,41 @@ class JobMatchService:
             "fallbackReason": state.get("fallback_reason") or "",
             "resumeId": (resume or {}).get("id"),
         }
+
+    def record_pending(self, platform: str, job: Any, reason: str = "",
+                       extra_reasons: Optional[list] = None) -> Optional[int]:
+        """把被本地判定/AI 硬规则过滤掉的岗位写入待投递区（decision/status 均为 pending）。
+
+        与 evaluate 共用 job_evaluation 表；同一岗位重复记录时按 platform+job_key 合并更新。
+        """
+        normalized = self._normalize_job(platform, job)
+        reasons = []
+        if reason and str(reason).strip():
+            reasons.append(str(reason).strip())
+        for item in extra_reasons or []:
+            if item and str(item).strip() and str(item).strip() not in reasons:
+                reasons.append(str(item).strip())
+        state = {
+            "decision": "pending",
+            "reasons": reasons,
+            "matched_skills": [],
+            "missing_skills": [],
+            "matched_chunks": [],
+            "suggested_greeting": "",
+            "llm_used": False,
+            "bge_score": 0.0,
+            "bge_percent": 0.0,
+            "llm_score": None,
+            "final_score": 0.0,
+            "fallback_reason": "",
+        }
+        try:
+            resume_id = self._active_resume_id()
+            return self._upsert_evaluation(normalized, resume_id=resume_id, state=state,
+                                           decision="pending", status="pending")
+        except Exception as exc:
+            log.debug("[待投递] 记录本地判定过滤岗位失败（忽略）：%s", exc)
+            return None
 
     def _upsert_evaluation(self, job: Dict[str, Any], resume_id: Optional[int],
                            state: Dict[str, Any], decision: str, status: str) -> int:

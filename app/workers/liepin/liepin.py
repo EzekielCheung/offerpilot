@@ -882,6 +882,45 @@ class Liepin:
             except (TypeError, ValueError):
                 pass
 
+    @staticmethod
+    def _skip_should_pending(reason: Optional[str]) -> bool:
+        """本地判定/AI 降级过滤的原因是否应放入待投递区。
+
+        黑名单与地域范围属于明确排除，仍直接跳过；学历/经验/薪资/规模/活跃度/方向等判定不通过进入待投递。
+        """
+        text = str(reason or "")
+        if "黑名单" in text:
+            return False
+        if text.startswith("地域【") or text.startswith("地域"):
+            return False
+        return True
+
+    def _record_pending_skip(self, entity: Any, reason: str, jd_text: str = "") -> None:
+        svc = getattr(self, "match_service", None)
+        if svc is None or not hasattr(svc, "record_pending"):
+            return
+        try:
+            job_link = self.safe_text(_entity_field(entity, "jobLink")) or ""
+            if job_link.startswith("//"):
+                job_link = "https:" + job_link
+            elif job_link.startswith("/"):
+                job_link = "https://www.liepin.com" + job_link
+            svc.record_pending("liepin", {
+                "jobKey": _entity_field(entity, "jobId"),
+                "jobTitle": self.safe_text(_entity_field(entity, "jobTitle")),
+                "companyName": self.safe_text(_entity_field(entity, "compName")),
+                "salary": self.safe_text(_entity_field(entity, "jobSalaryText")),
+                "location": self.safe_text(_entity_field(entity, "jobArea")),
+                "experience": self.safe_text(_entity_field(entity, "jobExpReq")),
+                "degree": self.safe_text(_entity_field(entity, "jobEduReq")),
+                "jobUrl": job_link,
+                "jdText": jd_text or "",
+                "recruiter": self.safe_text(_entity_field(entity, "hrName")) or "",
+                "recruiterTitle": self.safe_text(_entity_field(entity, "hrTitle")) or "",
+            }, reason)
+        except Exception as exc:
+            log.debug("[猎聘] 记录待投递岗位失败（忽略）：%s", exc)
+
     def remember_judged(self, entity: Any) -> None:
         """记下这个岗位已经判定过（不区分结论）。"""
         if entity is not None:
@@ -1409,23 +1448,6 @@ class Liepin:
 
     # ==================== 本地过滤判定 ====================
 
-    def ai_hard_filter_skip_reason(self, entity: Any) -> Optional[str]:
-        """AI 判定模式下仍保留的确定性硬过滤（2026-12-22）：学历 / 薪资完全不满足配置时跳过。
-
-        只在 AI 模式启用；语义相关的方向/年限/活跃度/公司规模仍交给 AI 判断。
-        """
-        if entity is None:
-            return None
-        lf = self.local_filter()
-        job_edu_req = _entity_field(entity, "jobEduReq")
-        if not local_filter_matcher.match_degree(self.split_cfg(lf.get("degree")), job_edu_req):
-            return "学历要求【" + str(job_edu_req) + "】不在所选范围"
-        job_salary_text = _entity_field(entity, "jobSalaryText")
-        salary_skip = local_filter_matcher.salary_skip_reason(lf.get("salaryMin"), lf.get("salaryMax"), job_salary_text)
-        if salary_skip is not None:
-            return salary_skip
-        return None
-
     def multi_filter_skip_reason(
         self, entity: Any, city_code: Optional[str], force_rules: bool = False
     ) -> Optional[str]:
@@ -1709,12 +1731,21 @@ class Liepin:
                 if skip_reason is not None:
                     # 判过就记下：下一轮/下个关键词再遇到它，直接走上面的快速出口
                     self.remember_judged(api_entity)
-                    log.info(
-                        "岗位【%s·%s】%s，跳过",
-                        self.safe_text(_entity_field(api_entity, "compName")),
-                        self.safe_text(_entity_field(api_entity, "jobTitle")),
-                        skip_reason,
-                    )
+                    if self._skip_should_pending(skip_reason):
+                        log.info(
+                            "岗位【%s·%s】%s，已放入待投递区",
+                            self.safe_text(_entity_field(api_entity, "compName")),
+                            self.safe_text(_entity_field(api_entity, "jobTitle")),
+                            skip_reason,
+                        )
+                        self._record_pending_skip(api_entity, skip_reason)
+                    else:
+                        log.info(
+                            "岗位【%s·%s】%s，跳过",
+                            self.safe_text(_entity_field(api_entity, "compName")),
+                            self.safe_text(_entity_field(api_entity, "jobTitle")),
+                            skip_reason,
+                        )
                     continue
                 job_name = self.safe_text(_entity_field(api_entity, "jobTitle"))
                 company_name = self.safe_text(_entity_field(api_entity, "compName"))
@@ -1864,18 +1895,6 @@ class Liepin:
 
             # 检查按钮文本并点击
             if button is not None and "聊一聊" in button_text:
-                # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：学历/薪资完全不满足配置时不必进详情调 LLM
-                if self._ai_match_ready() and api_entity is not None:
-                    hard_skip = self.ai_hard_filter_skip_reason(api_entity)
-                    if hard_skip is not None:
-                        self.remember_judged(api_entity)
-                        log.info(
-                            "岗位【%s·%s】%s（AI模式硬过滤），跳过",
-                            company_name or "",
-                            job_name or "",
-                            hard_skip,
-                        )
-                        continue
                 # AI 匹配：读取详情面板 JD 与简历语义匹配，未达自动阈值则跳过/进入待投递区
                 if self._ai_match_ready() and api_entity is not None:
                     jd_text = self.read_detail_job_description()
@@ -1914,12 +1933,21 @@ class Liepin:
                         fallback_skip = self.multi_filter_skip_reason(api_entity, city_code, force_rules=True)
                         if fallback_skip is not None:
                             self.remember_judged(api_entity)
-                            log.info(
-                                "岗位【%s·%s】%s，跳过",
-                                company_name or "",
-                                job_name or "",
-                                fallback_skip,
-                            )
+                            if self._skip_should_pending(fallback_skip):
+                                self._record_pending_skip(api_entity, fallback_skip, jd_text=jd_text)
+                                log.info(
+                                    "岗位【%s·%s】%s，已放入待投递区",
+                                    company_name or "",
+                                    job_name or "",
+                                    fallback_skip,
+                                )
+                            else:
+                                log.info(
+                                    "岗位【%s·%s】%s，跳过",
+                                    company_name or "",
+                                    job_name or "",
+                                    fallback_skip,
+                                )
                             continue
                     elif decision == "auto_apply":
                         log.info(

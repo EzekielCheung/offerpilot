@@ -287,6 +287,52 @@ class WorkerSingleComboDepthTest(unittest.TestCase):
         return obj
 
 
+class WorkerLocalSkipPendingTest(unittest.TestCase):
+    """本地判定过滤的岗位进入待投递；黑名单/地域仍直接跳过。"""
+
+    def test_liepin_skip_reason_classification(self):
+        self.assertFalse(Liepin._skip_should_pending("公司黑名单命中【外包】"))
+        self.assertFalse(Liepin._skip_should_pending("岗位黑名单命中【销售】"))
+        self.assertFalse(Liepin._skip_should_pending("HR黑名单命中【某HR】"))
+        self.assertFalse(Liepin._skip_should_pending("地域【北京】不在指定范围[上海]"))
+        self.assertTrue(Liepin._skip_should_pending("工作年限【3-5年】不在所选范围"))
+        self.assertTrue(Liepin._skip_should_pending("学历要求【博士】不在所选范围"))
+        self.assertTrue(Liepin._skip_should_pending("岗位标题未命中投递方向"))
+        # AI 硬过滤已取消
+        self.assertFalse(hasattr(Liepin, "ai_hard_filter_skip_reason"))
+
+    def test_liepin_record_pending_skip(self):
+        calls = []
+
+        class _FakeMatch:
+            def record_pending(self, platform, job, reason):
+                calls.append((platform, job, reason))
+                return 1
+
+        obj = object.__new__(Liepin)
+        obj.match_service = _FakeMatch()
+        obj.safe_text = lambda v: "" if v is None else str(v)
+        obj._record_pending_skip({
+            "jobId": 12345,
+            "jobTitle": "Java开发工程师",
+            "compName": "测试公司",
+            "jobSalaryText": "15-20K",
+            "jobArea": "上海",
+            "jobExpReq": "3-5年",
+            "jobEduReq": "本科",
+            "jobLink": "https://www.liepin.com/job/12345.shtml",
+            "hrName": "张三",
+            "hrTitle": "HR",
+        }, "工作年限【3-5年】不在所选范围")
+        self.assertEqual(1, len(calls))
+        platform, job, reason = calls[0]
+        self.assertEqual("liepin", platform)
+        self.assertEqual(12345, job["jobKey"])
+        self.assertEqual("Java开发工程师", job["jobTitle"])
+        self.assertEqual("https://www.liepin.com/job/12345.shtml", job["jobUrl"])
+        self.assertIn("工作年限", reason)
+
+
 class WorkerCrossPlatformScanTest(unittest.TestCase):
     """跨平台去重在 worker 扫描循环中的真实跳过行为。"""
 
@@ -459,7 +505,7 @@ class WorkerCrossPlatformScanTest(unittest.TestCase):
             def evaluate(self, script):
                 return None
 
-            def expect_response(self, predicate):
+            def expect_response(self, predicate, **kwargs):
                 return _ExpectCtx()
 
         obj.page = _BossPage()
@@ -469,9 +515,9 @@ class WorkerCrossPlatformScanTest(unittest.TestCase):
             obj._post_job_by_city("北京", [combo], 1)
 
         self.assertEqual(0, len(obj._result_list))
-        # 第一张卡进入详情点击流程（首卡切到第二张再切回 = 2 次点击）；
-        # 后续卡片因已判定跳过不再点击
-        self.assertEqual(2, len(clicks))
+        # 第一张卡进入详情点击流程（首卡切到第二张再切回 = 2 次点击，
+        # 详情响应为空再重试 1 次）；后续卡片因已判定跳过不再点击
+        self.assertEqual(3, len(clicks))
         row = self._seen_row("boss", "enc-boss-1")
         self.assertIsNotNone(row)
         self.assertEqual("北京·朝阳区", row["city"])

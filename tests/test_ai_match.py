@@ -379,13 +379,14 @@ class ResumeAndPendingApiTest(unittest.TestCase):
                 "jdText": "SKIP_TEST 岗位",
             },
         )
-        self.assertEqual("skip", skip["decision"])
+        # 2026-12-22：LLM/BGE 判定低分不自动投递的岗位统一进入待投递区，不再直接丢弃
+        self.assertEqual("pending", skip["decision"])
 
         listing = self.client.get("/api/pending?pageSize=20").json()
         titles = [it["jobTitle"] for it in listing["items"]]
         self.assertIn("大模型应用工程师", titles)
         self.assertNotIn("自动投递岗位", titles)
-        self.assertNotIn("不匹配岗位", titles)
+        self.assertIn("不匹配岗位", titles)
         item = next(it for it in listing["items"] if it["jobTitle"] == "大模型应用工程师")
         self.assertEqual("pending", item["status"])
         self.assertGreater(item["finalScore"], 45)
@@ -427,6 +428,30 @@ class ResumeAndPendingApiTest(unittest.TestCase):
         self.assertEqual(200, res.status_code, res.text)
         self.assertEqual("rejected", res.json()["item"]["status"])
 
+    def test_03_pending_from_local_filter(self):
+        # 本地判定过滤掉的岗位也写入待投递区（decision/status=pending），并带过滤原因
+        eid = self.match_svc.record_pending(
+            "boss",
+            {
+                "jobKey": "local-skip-1",
+                "jobTitle": "Java开发工程师",
+                "companyName": "测试本地过滤公司",
+                "salary": "15-20K",
+                "location": "上海",
+                "jobUrl": "https://www.zhipin.com/job_detail/local-skip-1.html",
+                "jdText": "负责 Java 后端开发",
+            },
+            "工作年限【3-5年】不在所选范围",
+        )
+        self.assertIsNotNone(eid)
+        listing = self.client.get("/api/pending?platform=boss&pageSize=50").json()
+        item = next((it for it in listing["items"] if it["jobKey"] == "local-skip-1"), None)
+        self.assertIsNotNone(item)
+        self.assertEqual("pending", item["decision"])
+        self.assertEqual("pending", item["status"])
+        self.assertTrue(any("工作年限" in r for r in item["reasons"]))
+        self.assertEqual("负责 Java 后端开发", item["jdText"])
+
     def test_03a_ai_respects_unified_blacklist(self):
         company_value = "黑名单测试科技"
         hr_value = "黑名单HR"
@@ -465,10 +490,10 @@ class ResumeAndPendingApiTest(unittest.TestCase):
                     self.client.delete(f"/api/blacklist/all/{row['id']}")
 
     def test_03b_skipped_keys_from_evaluation(self):
-        # 已判定跳过查询：只返回当前激活简历、非黑名单的 skip 记录
-        self.assertIn("z-skip-1", self.match_svc.list_skipped_keys("zhilian"))
-        self.assertIn("不匹配岗位\u0001B公司", self.match_svc.list_skipped_title_company_keys("zhilian"))
-        # 黑名单命中的 skip 不进入复用集合（黑名单移除后还能重新评估）
+        # 低分岗位现在进入待投递区（decision=pending），不再作为 skip 复用
+        self.assertNotIn("z-skip-1", self.match_svc.list_skipped_keys("zhilian"))
+        self.assertNotIn("不匹配岗位\u0001B公司", self.match_svc.list_skipped_title_company_keys("zhilian"))
+        # 黑名单命中的 skip 也不进入复用集合（黑名单移除后还能重新评估）
         self.assertNotIn("blacklist-company-1", self.match_svc.list_skipped_keys("boss"))
 
     def test_04_chunk_and_batch_endpoints(self):
