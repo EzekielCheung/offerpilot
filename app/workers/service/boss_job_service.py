@@ -1,4 +1,5 @@
 """Boss直聘任务服务（对应原 BossJobService）。"""
+
 from __future__ import annotations
 
 import logging
@@ -16,8 +17,16 @@ FORCE_RESET_GRACE_MS = 15_000
 
 
 class BossJobService(AbstractJobService):
-    def __init__(self, playwright_manager, start_cooldown, task_state_store, pause_gate,
-                 config_service=None, boss_service=None, local_filter_service=None):
+    def __init__(
+        self,
+        playwright_manager,
+        start_cooldown,
+        task_state_store,
+        pause_gate,
+        config_service=None,
+        boss_service=None,
+        local_filter_service=None,
+    ):
         super().__init__(playwright_manager, start_cooldown, task_state_store, pause_gate)
         self._config_service = config_service
         self._boss_service = boss_service
@@ -26,6 +35,7 @@ class BossJobService(AbstractJobService):
 
     def _deps(self):
         from app import deps
+
         return deps
 
     def _cfg(self):
@@ -38,14 +48,14 @@ class BossJobService(AbstractJobService):
         try:
             from app.workers.boss.boss import Boss
             from app.workers.utils.constant import UNLIMITED_CODE
+
             cfg = self._cfg().get_boss_config()
             kw = len(cfg.keywords) if cfg.keywords else 0
             city = len(cfg.city_code) if cfg.city_code else 1
-            exp = len(cfg.experience) if cfg.experience else 1
-            deg = len(cfg.degree) if cfg.degree else 1
-            sal = 1 if (not cfg.salary or UNLIMITED_CODE in cfg.salary) else len(cfg.salary)
-            total = max(1, kw * city * exp * deg * sal)
+            # 2026-12-22：组合只按「关键词 × 城市」展开，经验/学历/薪资交给本地判定与 AI
+            total = max(1, kw * city)
             import math
+
             rounds = int(math.ceil(total / float(Boss.MAX_COMBOS_PER_ROUND)))
             return max(self.MAX_IDLE_ROUNDS, rounds + 2)
         except Exception:
@@ -65,9 +75,11 @@ class BossJobService(AbstractJobService):
         if ban_ms <= 0:
             return None
         reason = self._start_cooldown.ban_reason(PLATFORM)
-        msg = (f"Boss账号处于封禁冷却期，还需 {ban_ms // 3_600_000} 小时 {(ban_ms // 60_000) % 60} 分钟"
-               f"（原因：{reason if reason and str(reason).strip() else '账号被限制访问'}）。"
-               f"期间不会发起任何投递，请勿反复点开始")
+        msg = (
+            f"Boss账号处于封禁冷却期，还需 {ban_ms // 3_600_000} 小时 {(ban_ms // 60_000) % 60} 分钟"
+            f"（原因：{reason if reason and str(reason).strip() else '账号被限制访问'}）。"
+            f"期间不会发起任何投递，请勿反复点开始"
+        )
         log.warning("[%s] 拒绝启动：%s", PLATFORM, msg)
         return msg
 
@@ -89,6 +101,7 @@ class BossJobService(AbstractJobService):
 
     def run_one_round(self, page, config, progress) -> RoundOutcome:
         from app.workers.boss.boss import Boss
+
         deps = self._deps()
         boss = Boss(
             boss_service=self._boss_svc(),
@@ -109,8 +122,9 @@ class BossJobService(AbstractJobService):
             outcome.reached_limit = bool(boss.is_daily_limit_reached())
             outcome.local_quota_reached = bool(getattr(boss, "is_local_quota_reached", lambda: False)())
             outcome.already_judged = int(boss.get_pre_skipped_already_chat() or 0)
-            _fill_blocked(outcome, boss.is_account_blocked(), boss.get_account_blocked_url(),
-                          boss.get_account_blocked_until())
+            _fill_blocked(
+                outcome, boss.is_account_blocked(), boss.get_account_blocked_url(), boss.get_account_blocked_until()
+            )
             return outcome
         except Exception:
             if boss.is_account_blocked():
@@ -126,28 +140,36 @@ class BossJobService(AbstractJobService):
         return f"发起{outcome.delivered}个聊天"
 
     def build_summary(self, ctx: SummaryContext) -> str:
-        dedup_note = (f"（另跳过{ctx.total_already_judged}个已沟通岗位，未打开详情页）"
-                      if ctx.total_already_judged > 0 else "")
+        dedup_note = (
+            f"（另跳过{ctx.total_already_judged}个已沟通岗位，未打开详情页）" if ctx.total_already_judged > 0 else ""
+        )
         if ctx.stop_reason:
             return f"{ctx.stop_reason}（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天{dedup_note}）"
         if ctx.blocked_hit:
-            return (f"Boss账号被限制访问（403），已停止（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天）；"
-                    f"已记 {ctx.cooldown_text} 封禁冷却，期间请勿重启重试")
+            return (
+                f"Boss账号被限制访问（403），已停止（本次共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天）；"
+                f"已记 {ctx.cooldown_text} 封禁冷却，期间请勿重启重试"
+            )
         if ctx.limit_hit:
-            return (f"已达设定的日投递上限（本地口径 150 个），任务收尾（本次共发起{ctx.total_delivered}个聊天）"
-                    if ctx.reach_local_quota else
-                    f"Boss今日沟通次数已达上限，任务结束（本次共发起{ctx.total_delivered}个聊天）")
+            return (
+                f"已达设定的日投递上限（本地口径 150 个），任务收尾（本次共发起{ctx.total_delivered}个聊天）"
+                if ctx.reach_local_quota
+                else f"Boss今日沟通次数已达上限，任务结束（本次共发起{ctx.total_delivered}个聊天）"
+            )
         if ctx.stop_requested:
             return f"任务已手动停止，共 {ctx.rounds_done} 轮、发起{ctx.total_delivered}个聊天{dedup_note}"
         if ctx.idle_hit:
-            return (f"连续 {ctx.idle_rounds} 轮无新岗位可投，已自动收尾（本次共 {ctx.rounds_done} 轮、"
-                    f"发起{ctx.total_delivered}个聊天{dedup_note}）")
+            return (
+                f"连续 {ctx.idle_rounds} 轮无新岗位可投，已自动收尾（本次共 {ctx.rounds_done} 轮、"
+                f"发起{ctx.total_delivered}个聊天{dedup_note}）"
+            )
         return f"投递任务完成，共 {ctx.rounds_done} 轮、共发起{ctx.total_delivered}个聊天{dedup_note}"
 
     def after_delivery(self, page, config, progress) -> None:
         """投递结束后扫描聊天记录：只把 HR 明确拒绝的公司加入黑名单。"""
         try:
             from app.workers.boss.boss import Boss
+
             deps = self._deps()
             scanner = Boss(
                 boss_service=self._boss_svc(),
@@ -170,14 +192,17 @@ class BossJobService(AbstractJobService):
             while self._is_running and time.time() < deadline:
                 time.sleep(0.5)
             if self._is_running and self.stop_requested:
-                log.warning("Boss投递任务在 %d 秒内未响应停止指令，强制复位运行状态（后台可能仍有残留操作）",
-                            FORCE_RESET_GRACE_MS // 1000)
+                log.warning(
+                    "Boss投递任务在 %d 秒内未响应停止指令，强制复位运行状态（后台可能仍有残留操作）",
+                    FORCE_RESET_GRACE_MS // 1000,
+                )
                 self._is_running = False
                 self.running_since = 0
                 try:
                     self._playwright_manager.resume_boss_monitoring()
                 except Exception:
                     pass
+
         threading.Thread(target=watchdog, name="boss-stop-watchdog", daemon=True).start()
 
     def add_status_extras(self, status) -> None:
@@ -198,6 +223,7 @@ def _make_progress_callback(platform: str, progress: Callable[[JobProgressMessag
             progress(JobProgressMessage.progress(platform, message, int(current), int(total)))
         else:
             progress(JobProgressMessage.info(platform, message))
+
     return callback
 
 

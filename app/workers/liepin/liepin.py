@@ -46,7 +46,7 @@ from app.workers.liepin.locators import (
     SUBSCRIBE_CLOSE_BTN,
 )
 from app.workers.service import reject_phrases
-from app.workers.utils import account_block_guard, job_relevance, local_filter_matcher, search_combos
+from app.workers.utils import account_block_guard, job_freshness, job_relevance, local_filter_matcher, search_combos
 from app.workers.utils.account_blocked import AccountBlockedException
 from app.workers.utils.playwright_util import human_mouse_move, sleep, sleep_ms
 from app.workers.utils.risk_guard import RiskGuard
@@ -101,9 +101,11 @@ class Liepin:
     """猎聘自动化 Worker。"""
 
     # 每个"关键词 + 城市"组合最多翻到第几页。
-    # 2026-11-27 从"翻到底"改为只取第 1 页：招聘站相关性排序只有第 1 页真正对口，
-    # 只取第 1 页，把省下的时间全部用来换关键词（2 个 -> 6 个）。
-    MAX_PAGES_PER_KEYWORD = 1
+    # 2026-12-22：从 1 提到 3——组合已压缩为「关键词 × 城市」，用多翻几页换取覆盖深度
+    MAX_PAGES_PER_KEYWORD = 3
+
+    # 连续多少页没有投递产出就提前结束该关键词
+    MAX_IDLE_PAGES = 2
 
     # 薪资上限兜底倍数：岗位薪资上限超过"期望上限 × 这个倍数"就判为预算过高、跳过。
     # 2026-11-27 从 1.25 放宽到 2。
@@ -117,6 +119,16 @@ class Liepin:
 
     # 每处理多少个岗位复核一次验证页
     VERIFY_PROBE_INTERVAL = 5
+
+    # 站点没有"最新发布"排序：用列表接口的刷新时间在本地过滤陈旧岗位（解析失败放行）
+    MAX_JOB_AGE_DAYS = 30
+
+    # 用本地已见集合做增量：最近多少天内见过的岗位直接跳过
+    SEEN_SKIP_DAYS = 3
+
+    # 2026-12-22：单轮预算（投递量 / 时长），达到任意一个就收尾，不再固定只跑 N 个组合
+    ROUND_DELIVERY_BUDGET = 30
+    ROUND_TIME_BUDGET_MS = 60 * 60 * 1000
 
     # 猎聘改版后的右侧详情面板（卡片本身不再包含操作按钮）
     DETAIL_CARD = ".search-job-detail-card"
@@ -470,55 +482,35 @@ class Liepin:
         if not city_codes:
             city_codes = [""]
 
-        # 2026-12-14：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 活跃度 × 薪资。
-        # 平台店铺配置（liepin_config）只管【搜索】，决定站点 URL 带哪些筛选参数；
-        # 本地判定配置（local_filter_config）只管【投不投】，在 multi_filter_skip_reason 里判。
-        experience_values = LocalFilterService.split(self.config.experience)
-        degree_values = LocalFilterService.split(self.config.degree)
-        activity_values = LocalFilterService.split(self.config.activity)
-        salary_values = search_combos.split_salary_values(self.config.salary)
-        combos = search_combos.expand(
-            keywords,
-            city_codes,
-            experience_values,
-            degree_values,
-            activity_values,
-            salary_values,
-        )
+        # 2026-12-22：检索与判定解耦——组合只按「关键词 × 城市」展开；
+        # 经验 / 学历 / 活跃度 / 薪资全部交给本地判定与 AI 过滤（URL 不再带这些筛选）。
+        combos = search_combos.expand(keywords, city_codes, [], [], [], [])
         total_combos = len(combos)
         if total_combos == 0:
             log.warning("未配置关键词，执行结束")
             return 0
         log.info(
-            "[猎聘] 搜索组合展开：关键词%d × 城市%d × 经验%d × 学历%d × 活跃%d × 薪资%d = %d 个组合（维度取自平台筛选配置）",
-            len(keywords),
-            len(city_codes),
-            max(1, len(experience_values)),
-            max(1, len(degree_values)),
-            max(1, len(activity_values)),
-            max(1, len(salary_values)),
-            total_combos,
+            "[猎聘] 搜索组合展开：关键词%d × 城市%d = %d 个组合（经验/学历/活跃/薪资交给本地判定与 AI）",
+            len(keywords), len(city_codes), total_combos,
         )
 
-        # 从上次停下的位置开始，绕一圈最多取 MAX_COMBOS_PER_ROUND 个组合。
-        start_index = self.cursor_service.get(self.COMBO_CURSOR_KEY, 0) % total_combos
+        # 2026-12-22：按历史产出排序组合（高产出优先、长期零产出降权），取代固定游标轮转
+        combos = self._order_combos(combos)
         run_count = min(self.MAX_COMBOS_PER_ROUND, total_combos)
         if run_count < total_combos:
             log.info(
-                "本轮按轮转取 %d 个组合（全量 %d 个，从第 %d 个开始），剩余组合下一轮继续",
-                run_count,
-                total_combos,
-                start_index + 1,
+                "本轮按产出排序取前 %d 个组合（全量 %d 个，其余下一轮继续）",
+                run_count, total_combos,
             )
-            self.info(f"本轮跑 {run_count} 个搜索组合（全量 {total_combos} 个，按轮转分批，剩下的下一轮继续）")
+            self.info(f"本轮跑 {run_count} 个搜索组合（全量 {total_combos} 个，按历史产出排序取前 {run_count} 个）")
 
         # 每次"重新导航一次搜索页"之前都要随机停顿，第一轮除外（还没发生过请求）。
         navigation_count = 0
+        round_start = time.time()
+        start_delivered = len(self.result_list)
 
         for k in range(run_count):
-            # 绕回：从 startIndex 起往后数，超过末尾就从头接上
-            idx = (start_index + k) % total_combos
-            combo = combos[idx]
+            combo = combos[k]
             keyword = combo.keyword
             city_code = combo.city
             if self.should_stop():
@@ -530,12 +522,20 @@ class Liepin:
                 break
             if self._stop_reason:
                 break
+            # 单轮预算：投递量或时长达到上限就收尾（不再固定只跑 N 个组合）
+            if len(self.result_list) - start_delivered >= self.ROUND_DELIVERY_BUDGET:
+                self.info(f"本轮已达单轮投递预算（{self.ROUND_DELIVERY_BUDGET} 个），收尾")
+                break
+            if (time.time() - round_start) * 1000 >= self.ROUND_TIME_BUDGET_MS:
+                self.info("本轮已达单轮时长预算，收尾")
+                break
             # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
             stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
             if stop_reason:
                 self._stop_reason = stop_reason
                 self.info(stop_reason)
                 break
+            delivered_before = len(self.result_list)
             try:
                 if not self.ensure_page_alive():
                     self.info("浏览器多次重建失败，本次任务无法继续")
@@ -578,8 +578,9 @@ class Liepin:
                     except Exception as retry_err:
                         log.error("猎聘浏览器恢复后重投【%s】仍失败，跳过：%s", keyword, retry_err)
                         self.info(f"【{keyword}】页面恢复后重投失败，跳过该城市")
-            # 这个组合已经处理过（成功或已尽力重试），游标推进到下一位
-            self.cursor_service.set(self.COMBO_CURSOR_KEY, (idx + 1) % total_combos)
+            # 记录本次组合产出（用于下一轮排序）
+            if not self.should_stop() and not self.daily_limit_reached and not self._stop_reason:
+                self._record_combo(combo, len(self.result_list) - delivered_before)
         timing = self.risk_guard.format_timings()
         if timing:
             log.info("[猎聘] 本轮耗时分布：%s", timing)
@@ -775,12 +776,89 @@ class Liepin:
         job_id = _entity_field(entity, "jobId")
         return job_id is not None and job_id in self.judged_job_ids
 
+    def is_stale_job(self, entity: Any) -> bool:
+        """列表接口的刷新时间超过 MAX_JOB_AGE_DAYS 天视为陈旧岗位；解析失败放行。"""
+        if entity is None:
+            return False
+        publish_time = _entity_field(entity, "jobPublishTime")
+        return job_freshness.is_stale(publish_time, self.MAX_JOB_AGE_DAYS)
+
+    def _seen_svc(self):
+        """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_seen_job_service", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_seen_job_service()
+            except Exception:
+                svc = None
+            self._seen_job_service = svc
+        return svc
+
+    def _combo_stats_svc(self):
+        """懒加载组合产出统计服务。"""
+        svc = getattr(self, "_combo_stats_service", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_combo_stats_service()
+            except Exception:
+                svc = None
+            self._combo_stats_service = svc
+        return svc
+
+    def _order_combos(self, combos):
+        """按历史产出排序组合；没有统计或服务不可用时保持原顺序。"""
+        svc = self._combo_stats_svc()
+        if svc is None:
+            return list(combos)
+        try:
+            return svc.order_combos("liepin", combos)
+        except Exception:
+            return list(combos)
+
+    def _record_combo(self, combo, delivered: int) -> None:
+        svc = self._combo_stats_svc()
+        if svc is None or combo is None:
+            return
+        try:
+            svc.record("liepin", combo.keyword, combo.city, delivered)
+        except Exception:
+            pass
+
+    def _mark_seen(self, job_id: Any, job_title: str = "", company_name: str = "",
+                   reason: str = "") -> None:
+        """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
+        if job_id is None:
+            return
+        key = str(job_id).strip()
+        if not key:
+            return
+        svc = self._seen_svc()
+        if svc is not None:
+            try:
+                svc.mark_seen("liepin", key, job_title or "", company_name or "", reason)
+            except Exception:
+                pass
+        if getattr(self, "judged_job_ids", None) is not None:
+            try:
+                self.judged_job_ids.add(int(key))
+            except (TypeError, ValueError):
+                pass
+
     def remember_judged(self, entity: Any) -> None:
         """记下这个岗位已经判定过（不区分结论）。"""
         if entity is not None:
             job_id = _entity_field(entity, "jobId")
             if job_id is not None and self.judged_job_ids is not None:
                 self.judged_job_ids.add(job_id)
+            if job_id is not None:
+                self._mark_seen(
+                    job_id,
+                    self.safe_text(_entity_field(entity, "jobTitle")),
+                    self.safe_text(_entity_field(entity, "compName")),
+                    "已判定",
+                )
 
     def mark_delivered_and_remember(self, job_id: Optional[int]) -> None:
         """标记已投递 = 写库 + 记入已判定集合。"""
@@ -790,6 +868,7 @@ class Liepin:
             self.liepin_service.mark_delivered(job_id)
         if self.judged_job_ids is not None:
             self.judged_job_ids.add(job_id)
+        self._mark_seen(job_id, reason="已投递")
 
     # ==================== 页面存活与恢复 ====================
 
@@ -1102,6 +1181,7 @@ class Liepin:
         self.max_page = 1
         if pagination_box.count() > 0:
             self.set_max_page(pagination_box.locator("li"))
+        self._idle_pages = 0
 
         for i in range(self.max_page):
             if self.should_stop():
@@ -1119,6 +1199,7 @@ class Liepin:
 
             # 等待岗位卡片挂载（不要求可见，避免因遮挡造成超时）
             self.page.wait_for_selector(JOB_CARDS, state="attached", timeout=15000)
+            delivered_before_page = len(self.result_list)
             if not self.last_api_entities:
                 # 没有接口数据就无法判断岗位是否对口，直接跳过本页
                 log.warning("第【%s】页没有可用的岗位数据，跳过本页以免误投（%s）", i + 1, clean_keyword)
@@ -1126,6 +1207,15 @@ class Liepin:
                 self.info(f"正在投递【{clean_keyword}】第【{i + 1}】页...")
                 self.submit_job(city_code)
                 self.info(f"已投递第【{i + 1}】页所有的岗位...")
+
+            # 连续 N 页没有投递产出就提前结束该关键词（不再固定翻满页数）
+            if len(self.result_list) - delivered_before_page <= 0:
+                self._idle_pages += 1
+                if self._idle_pages >= self.MAX_IDLE_PAGES:
+                    self.info(f"【{clean_keyword}】连续 {self._idle_pages} 页没有投递产出，提前结束该关键词")
+                    break
+            else:
+                self._idle_pages = 0
 
             # 已到本关键词的页数上限：直接收尾，不要再点"下一页"
             if i + 1 >= self.max_page:
@@ -1547,6 +1637,18 @@ class Liepin:
 
                 # 每张进到这里的就是"扫到并做了判定"的岗位，先计数再判过滤
                 self.scanned_count += 1
+
+                # 新鲜度：站点没有"最新发布"排序，用列表接口的刷新时间本地过滤长期未刷新的岗位
+                if self.is_stale_job(api_entity):
+                    self.remember_judged(api_entity)
+                    log.info(
+                        "岗位【%s·%s】刷新时间【%s】已超过 %s 天未更新，跳过",
+                        self.safe_text(_entity_field(api_entity, "compName")),
+                        self.safe_text(_entity_field(api_entity, "jobTitle")),
+                        _entity_field(api_entity, "jobPublishTime"),
+                        self.MAX_JOB_AGE_DAYS,
+                    )
+                    continue
 
                 # 多选筛选本地兜底：站点 URL 参数不保证支持多值，按接口数据再筛一遍
                 skip_reason = self.multi_filter_skip_reason(api_entity, city_code)

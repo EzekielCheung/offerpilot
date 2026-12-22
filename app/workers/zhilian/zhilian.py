@@ -56,12 +56,12 @@ class ZhiLian:
     CARD_SELECTOR = "div.job-card"
 
     # 单个关键词最多处理多少屏（一屏约 20 条，滚一次加载一屏）。
-    # 2026-12-03 从 10 改回 1（按用户要求）：只有第 1 屏真正对口，往后全是泛匹配。
-    MAX_PAGES_PER_KEYWORD = 1
+    # 2026-12-22：从 1 提到 3——组合已压缩为「关键词 × 城市」，用多翻几屏换取覆盖深度
+    MAX_PAGES_PER_KEYWORD = 3
 
     # 连续多少屏没有任何投递产出，就判定该关键词已挖完、提前结束。
-    # 2026-12-01 从 3 提到 4，给偶发连续两屏被滤干净留一点余量。
-    MAX_IDLE_SCREENS = 4
+    # 2026-12-22：从 4 降到 2，配合 3 屏上限让"连续无产出提前结束"真正生效
+    MAX_IDLE_SCREENS = 2
 
     # 连续多少个岗位被过滤，就提前放弃当前这一屏、滚动加载下一批。
     # 2026-12-01 从 15 提到 80（基本等于停用），避免高过滤率下漏掉对口岗位。
@@ -78,6 +78,13 @@ class ZhiLian:
 
     # 每扫描多少个岗位汇报一次进度
     SCAN_REPORT_INTERVAL = 10
+
+    # 站点没有"最新发布"排序：用本地已见集合做增量，最近多少天内见过的岗位直接跳过
+    SEEN_SKIP_DAYS = 3
+
+    # 2026-12-22：单轮预算（投递量 / 时长），达到任意一个就收尾，不再固定只跑 N 个组合
+    ROUND_DELIVERY_BUDGET = 30
+    ROUND_TIME_BUDGET_MS = 60 * 60 * 1000
 
     # 学历 -> 智联 URL 参数 el 的取值（2026-11 实测，非猜测）
     DEGREE_CODES: Dict[str, str] = {
@@ -276,8 +283,15 @@ class ZhiLian:
                     keys = set(self.match_service.list_skipped_title_company_keys("zhilian") or set())
             except Exception as e:
                 log.debug("[智联] 加载已判定跳过岗位失败（忽略）：%s", e)
+            # 2026-12-22：合并最近几天已见过的岗位（站点无"最新发布"排序，用本地已见集合做增量）
+            try:
+                svc = self._seen_svc()
+                if svc is not None:
+                    keys |= set(svc.list_recent_keys("zhilian", self.SEEN_SKIP_DAYS) or set())
+            except Exception as e:
+                log.debug("[智联] 加载最近已见岗位失败（忽略）：%s", e)
             self.judged_skip_keys = keys
-            log.info("[智联] 已加载 %d 条已判定跳过岗位用于去重", len(keys))
+            log.info("[智联] 已加载 %d 条已判定跳过/最近已见岗位用于去重", len(keys))
         # 去重集合的加载：每轮一次全表查询（库里 ~1000 行，毫秒级），
         # 相对一轮几分钟的投递完全可忽略，因此不额外做跨轮缓存。
         # 注意：本轮新投出去的岗位会在 mark_delivered 里补进集合，
@@ -336,7 +350,8 @@ class ZhiLian:
             )
             # 2026-12-22：智联 URL 支持多选（学历 el=4,3 实测生效；经验 we 用逗号叠加），
             # 经验/学历不再拆成笛卡尔积，合并成一个多选值下发，减少搜索页导航次数（每次导航都是一次风控暴露）。
-            # 薪资 sl 只支持单个区间，仍按档位展开；城市 jl 仍是单值。
+            # 2026-12-22：检索与判定解耦——组合只按「关键词 × 城市」展开；
+            # 经验/学历作为多选参数一次性带上（不展开），薪资交给本地判定 / AI 过滤。
             merged_experience = [",".join(experience_values)] if experience_values else []
             merged_degree = [",".join(degree_values)] if degree_values else []
             combos = search_combos.expand(
@@ -345,15 +360,14 @@ class ZhiLian:
                 merged_experience,
                 merged_degree,
                 [],
-                salary_values,
+                [],
             )
             keywords = self.config.keywords if self.config is not None else None
             log.info(
-                "[智联] 搜索组合展开：%d 个组合（关键词%d × 城市%d × 薪资%d档；经验%d档/学历%d档已合并为多选参数）",
+                "[智联] 搜索组合展开：%d 个组合（关键词%d × 城市%d；经验%d档/学历%d档随 URL 多选下发，薪资交给本地判定）",
                 len(combos),
                 0 if keywords is None else len(keywords),
                 len(city_codes),
-                max(1, len(salary_values)),
                 len(experience_values),
                 len(degree_values),
             )
@@ -362,20 +376,30 @@ class ZhiLian:
                 self.send_progress("未配置关键词，执行结束", None, None)
                 return len(self.result_list)
 
-            # 分批轮转：一圈可能上千个组合，一轮只跑 MAX_COMBOS_PER_ROUND 个，
-            # 游标在每跑完一个组合后推进一位 —— 中途停止也不会把没跑的组合永久跳过。
-            start_idx = self.cursor_service.get(self.COMBO_CURSOR_KEY, 0) % total_combos
+            # 2026-12-22：按历史产出排序组合（高产出优先、长期零产出降权），取代固定游标轮转
+            combos = self._order_combos(combos)
             run_count = min(self.MAX_COMBOS_PER_ROUND, total_combos)
             if run_count < total_combos:
                 log.info(
-                    "[智联] 本轮按轮转取 %d 个组合（全量 %d 个，从第 %d 个开始），剩余下一轮继续",
-                    run_count, total_combos, start_idx + 1,
+                    "[智联] 本轮按产出排序取前 %d 个组合（全量 %d 个，其余下一轮继续）",
+                    run_count, total_combos,
                 )
+            round_start = time.time()
+            start_delivered = len(self.result_list)
             for ci in range(run_count):
                 if self.should_stop() or self.is_limit:
                     self.send_progress("用户取消投递", None, None)
                     break
                 if self._stop_reason:
+                    break
+                # 单轮预算：投递量或时长达到上限就收尾（不再固定只跑 N 个组合）
+                if len(self.result_list) - start_delivered >= self.ROUND_DELIVERY_BUDGET:
+                    self.send_progress(
+                        "本轮已达单轮投递预算（%d 个），收尾" % self.ROUND_DELIVERY_BUDGET, None, None
+                    )
+                    break
+                if (time.time() - round_start) * 1000 >= self.ROUND_TIME_BUDGET_MS:
+                    self.send_progress("本轮已达单轮时长预算，收尾", None, None)
                     break
                 # 保护性节奏：静默时段 / 滑动窗口小时上限 / 单轮最长时长
                 stop_reason = self.risk_guard.check_protective_limits(self._run_start_ms)
@@ -383,8 +407,7 @@ class ZhiLian:
                     self._stop_reason = stop_reason
                     self.send_progress(stop_reason, None, None)
                     break
-                idx = (start_idx + ci) % total_combos
-                combo = combos[idx]
+                combo = combos[ci]
                 # 投满一批会自动休整后继续，任务不结束
                 self.risk_guard.can_deliver()
                 if navigation_count > 0:
@@ -392,8 +415,10 @@ class ZhiLian:
                     if self.should_stop() or self.is_limit:
                         break
                 navigation_count += 1
+                delivered_before = len(self.result_list)
                 self.deliver_by_keyword(combo)
-                self.cursor_service.set(self.COMBO_CURSOR_KEY, (idx + 1) % total_combos)
+                if not self.should_stop() and not self.is_limit and not self._stop_reason:
+                    self._record_combo(combo, len(self.result_list) - delivered_before)
 
             duration = int(time.time() * 1000) - start_ms
             timing = self.risk_guard.format_timings()
@@ -934,6 +959,7 @@ class ZhiLian:
                                 "岗位【%s】/公司【%s】地域【%s】不在指定范围%s，跳过",
                                 job_title, company_name, location, area_filter,
                             )
+                            self._mark_seen(job_title, company_name, "地域不在范围")
                             if self.abandon_slide(miss_streak, end, keyword, i, "地域不在范围"):
                                 return end
                             continue
@@ -949,6 +975,7 @@ class ZhiLian:
                                 "岗位【%s】学历【%s】不在配置范围(%s)内（AI模式硬过滤），跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
                             )
+                            self._mark_seen(job_title, company_name, "学历不符")
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
                                 return end
                             continue
@@ -957,6 +984,7 @@ class ZhiLian:
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内（AI模式硬过滤），跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
                             )
+                            self._mark_seen(job_title, company_name, "薪资不符")
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
                                 return end
                             continue
@@ -976,6 +1004,7 @@ class ZhiLian:
                             relevance_skip = None
                         if relevance_skip is not None:
                             log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, relevance_skip)
+                            self._mark_seen(job_title, company_name, relevance_skip)
                             if self.abandon_slide(miss_streak, end, keyword, i, relevance_skip):
                                 return end
                             continue
@@ -986,6 +1015,7 @@ class ZhiLian:
                                 "岗位【%s】学历【%s】不在配置范围(%s)内，跳过",
                                 job_title, degree, self.config.degree if self.config is not None else None,
                             )
+                            self._mark_seen(job_title, company_name, "学历不符")
                             if self.abandon_slide(miss_streak, end, keyword, i, "学历不符"):
                                 return end
                             continue
@@ -996,6 +1026,7 @@ class ZhiLian:
                                 "岗位【%s】工作年限【%s】不在配置范围(%s)内，跳过",
                                 job_title, experience, self.config.experience if self.config is not None else None,
                             )
+                            self._mark_seen(job_title, company_name, "工作年限不符")
                             if self.abandon_slide(miss_streak, end, keyword, i, "工作年限不符"):
                                 return end
                             continue
@@ -1006,6 +1037,7 @@ class ZhiLian:
                                 "岗位【%s】薪资【%s】不在投递期望 %s - %sk 内，跳过",
                                 job_title, salary, self.lf().get("salaryMin"), self.lf().get("salaryMax"),
                             )
+                            self._mark_seen(job_title, company_name, "薪资不符")
                             if self.abandon_slide(miss_streak, end, keyword, i, "薪资不符"):
                                 return end
                             continue
@@ -1041,6 +1073,7 @@ class ZhiLian:
                     apply_btn = self.page.locator("button.job-detail-summary__apply").first
                     if apply_btn.count() == 0:
                         log.info("岗位【%s】未找到立即投递按钮，跳过", job_title)
+                        self._mark_seen(job_title, company_name, "无投递按钮")
                         if self.abandon_slide(miss_streak, end, keyword, i, "无投递按钮"):
                             return end
                         continue
@@ -1052,6 +1085,7 @@ class ZhiLian:
                         pass
                     if btn_text is not None and ("已投递" in btn_text or "继续沟通" in btn_text):
                         log.info("岗位【%s】已投递过，跳过", job_title)
+                        self._mark_seen(job_title, company_name, "已投递过")
                         if self.abandon_slide(miss_streak, end, keyword, i, "已投递过"):
                             return end
                         continue
@@ -1122,6 +1156,7 @@ class ZhiLian:
                                 legacy_skip = self.jd_confirm_skip_reason(jd_text)
                             if legacy_skip is not None:
                                 log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, legacy_skip)
+                                self._mark_seen(job_title, company_name, legacy_skip)
                                 if self.abandon_slide(miss_streak, end, keyword, i, legacy_skip):
                                     return end
                                 continue
@@ -1140,6 +1175,7 @@ class ZhiLian:
                                 "岗位【%s】发布者不满足活跃度要求(%s)，活跃信号【%s】，跳过",
                                 job_title, cfg_activity, activity_text,
                             )
+                            self._mark_seen(job_title, company_name, "活跃度不达标")
                             if self.abandon_slide(miss_streak, end, keyword, i, "活跃度不达标"):
                                 return end
                             continue
@@ -1155,6 +1191,7 @@ class ZhiLian:
                                 "但读不到 JD 正文" if jd_skip == "JD正文读取失败" else "但 JD 无 AI 信号",
                                 0 if jd_text is None else len(jd_text),
                             )
+                            self._mark_seen(job_title, company_name, jd_skip)
                             if self.abandon_slide(miss_streak, end, keyword, i, jd_skip):
                                 return end
                             continue
@@ -1816,6 +1853,66 @@ class ZhiLian:
         c = re.sub(r"\s+", "", company_name or "")
         if t != "" and c != "":
             self.judged_skip_keys.add(t + "\u0001" + c)
+        self._mark_seen(job_title, company_name, "AI已判定")
+
+    def _seen_svc(self):
+        """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_seen_job_service", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_seen_job_service()
+            except Exception:
+                svc = None
+            self._seen_job_service = svc
+        return svc
+
+    def _combo_stats_svc(self):
+        """懒加载组合产出统计服务。"""
+        svc = getattr(self, "_combo_stats_service", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_combo_stats_service()
+            except Exception:
+                svc = None
+            self._combo_stats_service = svc
+        return svc
+
+    def _order_combos(self, combos):
+        """按历史产出排序组合；没有统计或服务不可用时保持原顺序。"""
+        svc = self._combo_stats_svc()
+        if svc is None:
+            return list(combos)
+        try:
+            return svc.order_combos("zhilian", combos)
+        except Exception:
+            return list(combos)
+
+    def _record_combo(self, combo, delivered: int) -> None:
+        svc = self._combo_stats_svc()
+        if svc is None or combo is None:
+            return
+        try:
+            svc.record("zhilian", combo.keyword, combo.city, delivered)
+        except Exception:
+            pass
+
+    def _mark_seen(self, job_title: Optional[str], company_name: Optional[str], reason: str = "") -> None:
+        """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
+        t = re.sub(r"\s+", "", job_title or "")
+        c = re.sub(r"\s+", "", company_name or "")
+        if t == "" or c == "":
+            return
+        key = t + "\u0001" + c
+        svc = self._seen_svc()
+        if svc is not None:
+            try:
+                svc.mark_seen("zhilian", key, job_title or "", company_name or "", reason)
+            except Exception:
+                pass
+        if getattr(self, "judged_skip_keys", None) is not None:
+            self.judged_skip_keys.add(key)
 
     def mark_delivered(self, job_id: Optional[str], job_title: Optional[str],
                        company_name: Optional[str], salary: Optional[str],
@@ -1842,6 +1939,7 @@ class ZhiLian:
                 c = re.sub(r"\s+", "", company_name)
                 if t != "" and c != "":
                     self.delivered_keys.add(t + "\u0001" + c)
+            self._mark_seen(job_title, company_name, "已投递")
             job = Job()
             job.jobName = job_title
             job.salary = salary

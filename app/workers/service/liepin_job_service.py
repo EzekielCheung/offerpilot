@@ -63,11 +63,8 @@ class LiepinJobService(AbstractJobService):
             cfg = self._cfg().get_liepin_config()
             kw = len(cfg.keywords) if cfg.keywords else 0
             city = len(cfg.city_code) if cfg.city_code else 1
-            exp = max(1, len(LocalFilterService.split(cfg.experience)))
-            deg = max(1, len(LocalFilterService.split(cfg.degree)))
-            act = max(1, len(LocalFilterService.split(cfg.activity)))
-            sal = max(1, len(split_salary_values(cfg.salary)))
-            total = max(1, kw * city * exp * deg * act * sal)
+            # 2026-12-22：组合只按「关键词 × 城市」展开，其余维度交给本地判定与 AI
+            total = max(1, kw * city)
             rounds_per_cycle = int(math.ceil(total / float(Liepin.MAX_COMBOS_PER_ROUND)))
             return max(self.MAX_IDLE_ROUNDS, rounds_per_cycle + 2)
         except Exception:
@@ -89,6 +86,17 @@ class LiepinJobService(AbstractJobService):
         except Exception as exc:
             log.debug("猎聘合并已判定跳过集合失败（忽略）：%s", exc)
         log.info("猎聘去重集合初始化完成：%d 条已投递/已判定跳过岗位", len(self.judged_job_ids))
+        # 2026-12-22：合并最近几天已见过的岗位（站点无"最新发布"排序，用本地已见集合做增量）
+        try:
+            from app.workers.liepin.liepin import Liepin as _Liepin
+            seen = self._deps().get_seen_job_service().list_recent_keys("liepin", _Liepin.SEEN_SKIP_DAYS)
+            for k in seen or set():
+                try:
+                    self.judged_job_ids.add(int(str(k).strip()))
+                except (TypeError, ValueError):
+                    continue
+        except Exception as exc:
+            log.debug("猎聘合并最近已见集合失败（忽略）：%s", exc)
 
     def run_one_round(self, page, config, progress) -> RoundOutcome:
         from app.workers.liepin.liepin import Liepin

@@ -41,9 +41,8 @@ class ZhilianJobService(AbstractJobService):
             kw = len(cfg.keywords) if cfg.keywords else 0
             cities = cfg.city_code
             city = 1 if not cities or not cities.strip() else len(re.split(r"[,，]", cities))
-            # 2026-12-22：经验/学历在 URL 上合并为多选参数，不再乘进组合数
-            sal = max(1, len(split_salary_values(cfg.salary)))
-            total = max(1, kw * city * sal)
+            # 2026-12-22：组合只按「关键词 × 城市」展开，经验/学历随 URL 多选下发、薪资交给本地判定
+            total = max(1, kw * city)
             rounds = int(math.ceil(total / float(ZhiLian.MAX_COMBOS_PER_ROUND)))
             return max(self.MAX_IDLE_ROUNDS, rounds + 2)
         except Exception:

@@ -116,6 +116,16 @@ def get_risk_config():
     return _get("risk_config", lambda: RiskConfig(get_config_service()))
 
 
+def get_seen_job_service():
+    from app.services.seen_job_service import SeenJobService
+    return _get("seen_job_service", SeenJobService)
+
+
+def get_combo_stats_service():
+    from app.services.combo_stats_service import ComboStatsService
+    return _get("combo_stats_service", ComboStatsService)
+
+
 def get_delivery_pause_gate():
     from app.workers.service.delivery_pause_gate import DeliveryPauseGate
     return _get("delivery_pause_gate", DeliveryPauseGate)

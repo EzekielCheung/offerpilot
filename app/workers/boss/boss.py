@@ -5,6 +5,7 @@ Boss直聘自动投递：搜索组合展开与轮转、岗位列表滚动加载�
 黑名单/相关性/本地判定/活跃度/地域过滤、沟通弹窗识别、打招呼、日额度与小时节流、
 403 账号级封禁处理等。
 """
+
 from __future__ import annotations
 
 import json
@@ -17,19 +18,19 @@ import threading
 import time
 from collections import deque
 from datetime import date, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 from urllib.parse import quote_plus
 
+from patchright.sync_api import Error as PlaywrightError
 from patchright.sync_api import (
-    Error as PlaywrightError,
     Frame,
     Locator,
     Page,
     Response,
-    TimeoutError as PlaywrightTimeoutError,
 )
+from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from app import deps
 from app.services.local_filter_service import LocalFilterService
@@ -116,7 +117,17 @@ class Boss:
     MAX_VERIFY_RELOAD = 3
 
     # 每个关键词最多扫多少个岗位（第 1 页的量）
-    MAX_JOBS_PER_KEYWORD = 8
+    # 2026-12-22：从 8 提到 24（组合已压缩为关键词 × 城市，单组合加深覆盖；也让"连续 15 个已沟通"提前退出生效）
+    MAX_JOBS_PER_KEYWORD = 24
+
+    # 2026-12-22：连续多少个岗位没有投递产出就提前结束该关键词
+    MAX_IDLE_JOBS = 10
+
+    # 站点没有"最新发布"排序：用本地已见集合做增量，最近多少天内见过的岗位直接跳过
+    SEEN_SKIP_DAYS = 3
+
+    # 2026-12-22：单轮时长预算（投递量预算沿用 RUN_DELIVERY_QUOTA）
+    ROUND_TIME_BUDGET_MS = 60 * 60 * 1000
 
     # 扫描节流：连扫这么多个岗位就喘一口气（仅 Boss）
     SCAN_THROTTLE_EVERY = 1
@@ -266,9 +277,7 @@ class Boss:
     def set_config(self, config: Optional[BossConfig]) -> None:
         self.config = config
 
-    def set_progress_callback(
-        self, callback: Optional[Callable[[str, Optional[int], Optional[int]], None]]
-    ) -> None:
+    def set_progress_callback(self, callback: Optional[Callable[[str, Optional[int], Optional[int]], None]]) -> None:
         self.progress_callback = callback
 
     def set_should_stop_callback(self, callback: Optional[Callable[[], bool]]) -> None:
@@ -314,20 +323,28 @@ class Boss:
                 snapshot = {}
             self.risk_guard = RiskGuard("boss", "Boss直聘", snapshot)
         # 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
-        self.risk_guard.set_heartbeat(lambda: self.playwright_manager.heartbeat("boss")
-                                      if self.playwright_manager is not None else None)
+        self.risk_guard.set_heartbeat(
+            lambda: self.playwright_manager.heartbeat("boss") if self.playwright_manager is not None else None
+        )
         # 批次休整 / 等待验证期间响应停止指令
-        self.risk_guard.set_stop_checker(lambda: bool(self.should_stop_callback is not None
-                                                      and self.should_stop_callback()))
+        self.risk_guard.set_stop_checker(
+            lambda: bool(self.should_stop_callback is not None and self.should_stop_callback())
+        )
         # 等待期间周期性做拟人动作（鼠标小幅移动），降低页面长时间静止带来的机器特征
         self.risk_guard.set_humanizer(lambda: human_mouse_move(self.page))
-        # 2026-12-22：加载 AI 已判定跳过的岗位（job_evaluation），跨轮不再重复评估
+        # 2026-12-22：加载 AI 已判定跳过的岗位（job_evaluation）与最近已见岗位，跨轮不再重复评估
         try:
             skipped: Set[str] = set()
             if self.match_service is not None and hasattr(self.match_service, "list_skipped_keys"):
                 skipped = set(self.match_service.list_skipped_keys("boss") or set())
+            try:
+                svc = self._seen_svc()
+                if svc is not None:
+                    skipped |= set(svc.list_recent_keys("boss", self.SEEN_SKIP_DAYS) or set())
+            except Exception as e:
+                log.debug("Boss 加载最近已见岗位失败（忽略）：%s", e)
             self._judged_skip_ids = set(self._judged_skip_ids or set()) | skipped
-            log.info("Boss 已判定跳过岗位集合加载完成：%d 条", len(self._judged_skip_ids))
+            log.info("Boss 已判定跳过/最近已见岗位集合加载完成：%d 条", len(self._judged_skip_ids))
         except Exception as e:
             log.debug("Boss 加载已判定跳过集合失败（忽略）：%s", e)
             if self._judged_skip_ids is None:
@@ -409,43 +426,35 @@ class Boss:
         self._navigation_count = 0
 
         config = self.config
-        # 2026-12-14：搜索维度 = 关键词 × 城市 × 工作年限 × 学历 × 薪资。
-        salary_combos: List[str] = []
-        salary_cfg = config.salary if config is not None else None
-        if salary_cfg is not None and UNLIMITED_CODE not in salary_cfg:
-            for s in salary_cfg:
-                if s is not None and s.strip() and s.strip() != "不限":
-                    salary_combos.append(s.strip())
+        # 2026-12-22：检索与判定解耦——组合只按「关键词 × 城市」展开；
+        # 经验 / 学历 / 薪资全部交给本地判定与 AI 过滤（URL 不再带这些筛选）。
         all_combos = search_combos.expand(
             config.keywords,
             config.city_code,
-            config.experience,
-            config.degree,
             [],
-            salary_combos,
+            [],
+            [],
+            [],
         )
         total_combos = len(all_combos)
         if total_combos == 0:
             self._progress("未配置关键词，执行结束", 0, 0)
             return len(self._result_list)
         log.info(
-            "[Boss] 搜索组合展开：%d 个组合（薪资维度 %d 档）",
+            "[Boss] 搜索组合展开：%d 个组合（关键词 × 城市；经验/学历/薪资交给本地判定与 AI）",
             total_combos,
-            max(1, len(salary_combos)),
         )
-        # 分批轮转：一轮只跑 MAX_COMBOS_PER_ROUND 个组合，游标在每处理完一个后推进
-        start_idx = self.cursor_service.get(self.COMBO_CURSOR_KEY, 0) % total_combos
+        # 2026-12-22：按历史产出排序组合（高产出优先、长期零产出降权），取代固定游标轮转
+        all_combos = self._order_combos(all_combos)
         run_count = min(self.MAX_COMBOS_PER_ROUND, total_combos)
         if run_count < total_combos:
             log.info(
-                "[Boss] 本轮按轮转取 %d 个组合（全量 %d 个，从第 %d 个开始），剩余下一轮继续",
+                "[Boss] 本轮按产出排序取前 %d 个组合（全量 %d 个，其余下一轮继续）",
                 run_count,
                 total_combos,
-                start_idx + 1,
             )
-        round_combos: List[search_combos.Combo] = []
-        for i in range(run_count):
-            round_combos.append(all_combos[(start_idx + i) % total_combos])
+        round_combos: List[search_combos.Combo] = list(all_combos[:run_count])
+        self._round_started_at = time.time()
 
         city_codes = config.city_code or []
         for city_code in city_codes:
@@ -624,13 +633,17 @@ class Boss:
         total_combos: int,
     ) -> None:
         for combo in combos:
+            # 2026-12-22：单轮时长预算（投递量预算由 RUN_DELIVERY_QUOTA 控制）
+            if (time.time() - getattr(self, "_round_started_at", time.time())) * 1000 >= self.ROUND_TIME_BUDGET_MS:
+                log.info("[Boss] 本轮已达单轮时长预算，结束剩余组合")
+                self._progress("本轮已达单轮时长预算，收尾", 0, 0)
+                return
+            delivered_before = len(self._result_list)
             keyword = combo.keyword
             # 2026-12-14：每个组合的年限/学历/薪资单独下发，URL 必须在循环内按 combo 重算
             search_url = self.build_search_url(
                 self.config, city_code, combo.experience, combo.degree, None, combo.salary
             )
-            # 开始处理前推进游标：中途因配额/封禁/停止 return 时，这个组合不会被重复或永久跳过
-            self.cursor_service.set(self.COMBO_CURSOR_KEY, (combo.index + 1) % total_combos)
             # 检查是否需要停止
             if self._is_stopped():
                 self._progress("用户取消投递", 0, 0)
@@ -765,7 +778,24 @@ class Boss:
                 verify_reload_count = 0
 
                 i = 0
+                last_delivered_count = len(self._result_list)
+                consecutive_no_delivery = 0
                 while i < count:
+                    # 2026-12-22：连续 N 个岗位没有投递产出就提前结束该关键词
+                    if i > 0:
+                        if len(self._result_list) > last_delivered_count:
+                            consecutive_no_delivery = 0
+                        else:
+                            consecutive_no_delivery += 1
+                        last_delivered_count = len(self._result_list)
+                        if consecutive_no_delivery >= self.MAX_IDLE_JOBS:
+                            log.info(
+                                "【%s】连续 %d 个岗位没有投递产出，提前结束该关键词",
+                                keyword,
+                                consecutive_no_delivery,
+                            )
+                            self._progress("【" + _jstr(keyword) + "】连续无产出，结束该关键词", i, count)
+                            return
                     # 扫描节流（只有 Boss 生效）
                     if i > 0 and i % self.SCAN_THROTTLE_EVERY == 0:
                         self.risk_guard.pause_between_scans(self._is_stopped)
@@ -799,6 +829,16 @@ class Boss:
                     cards = self.page.locator(
                         "//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]"
                     )
+                    # 点击前先看卡片链接里的 encryptId：最近已见/已判定跳过的岗位不再点开详情（省一次请求）
+                    try:
+                        probe_href = cards.nth(i).locator("a.more-job-btn").first.get_attribute("href")
+                        probe_id = self.extract_encrypt_id(probe_href)
+                        if self._is_judged_skip(probe_id):
+                            log.debug("岗位已判定跳过/最近已见，跳过点击详情：encryptId=%s", probe_id)
+                            i += 1
+                            continue
+                    except Exception:
+                        pass
                     # 在点击卡片时同步等待岗位详情接口返回，随后解析并入库
                     detail_resp: Optional[Response] = None
                     try:
@@ -884,12 +924,7 @@ class Boss:
                             log.debug("点击卡片后解析岗位详情用于过滤失败：%s", e)
 
                     # 接口没抓到详情时，从卡片 DOM 兜底读字段
-                    if (
-                        job_name is None
-                        or job_name == ""
-                        or boss_company is None
-                        or boss_company == ""
-                    ):
+                    if job_name is None or job_name == "" or boss_company is None or boss_company == "":
                         card = cards.nth(i)
                         if job_name is None or job_name == "":
                             job_name = self.safe_text(card, "a.job-name")
@@ -911,9 +946,7 @@ class Boss:
                             pass
 
                     # 地域原文采集（优先读卡片，详情作兜底）
-                    if self._area_filter_active(city_code) and (
-                        job_area_raw is None or not job_area_raw.strip()
-                    ):
+                    if self._area_filter_active(city_code) and (job_area_raw is None or not job_area_raw.strip()):
                         card_area = self.safe_text(cards.nth(i), "span.company-location")
                         if card_area is not None and card_area.strip():
                             job_area_raw = card_area
@@ -979,7 +1012,9 @@ class Boss:
                             and any(p in boss_job_title for p in self._black_recruiters)
                         )
                         if hr_hit:
-                            term = self.find_matched_term(self._black_recruiters, boss_name if boss_name is not None else "")
+                            term = self.find_matched_term(
+                                self._black_recruiters, boss_name if boss_name is not None else ""
+                            )
                             if term is None:
                                 term = self.find_matched_term(
                                     self._black_recruiters,
@@ -998,9 +1033,7 @@ class Boss:
 
                     # 地域过滤（可选）
                     if self._area_filter_active(city_code):
-                        if job_area_raw is None or not self.contains_any(
-                            job_area_raw, self.config.area_filter
-                        ):
+                        if job_area_raw is None or not self.contains_any(job_area_raw, self.config.area_filter):
                             log.info(
                                 "被过滤：地域不在指定范围%s | 公司：%s | 岗位：%s | 地域：%s",
                                 self.config.area_filter,
@@ -1015,7 +1048,8 @@ class Boss:
                     if self._is_judged_skip(job_encrypt_id):
                         log.info(
                             "已判定跳过（库内/AI记录），跳过 | 公司：%s | 岗位：%s",
-                            _jstr(boss_company), _jstr(job_name),
+                            _jstr(boss_company),
+                            _jstr(job_name),
                         )
                         i += 1
                         continue
@@ -1026,7 +1060,9 @@ class Boss:
                             self._remember_judged_skip(job_encrypt_id)
                             log.info(
                                 "被过滤（AI模式硬过滤）：%s | 公司：%s | 岗位：%s",
-                                hard_skip, _jstr(boss_company), _jstr(job_name),
+                                hard_skip,
+                                _jstr(boss_company),
+                                _jstr(job_name),
                             )
                             i += 1
                             continue
@@ -1049,7 +1085,8 @@ class Boss:
                             "experience": _jstr(job_exp),
                             "degree": _jstr(job_deg),
                             "jobUrl": ("https://www.zhipin.com/job_detail/" + job_encrypt_id + ".html")
-                            if job_encrypt_id else "",
+                            if job_encrypt_id
+                            else "",
                             "jdText": job_desc if job_desc is not None else "",
                             "recruiter": boss_name or "",
                             "recruiterTitle": boss_job_title or "",
@@ -1062,7 +1099,8 @@ class Boss:
                         log.info(
                             "AI匹配进入待投递区（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
-                            _jstr(boss_company), _jstr(job_name),
+                            _jstr(boss_company),
+                            _jstr(job_name),
                         )
                         i += 1
                         continue
@@ -1071,7 +1109,8 @@ class Boss:
                         log.info(
                             "AI匹配跳过（综合 %.1f 分）| 公司：%s | 岗位：%s | 原因：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
-                            _jstr(boss_company), _jstr(job_name),
+                            _jstr(boss_company),
+                            _jstr(job_name),
                             "；".join((match_result or {}).get("reasons") or []),
                         )
                         i += 1
@@ -1080,6 +1119,7 @@ class Boss:
                         # 本地判定（学历 / 经验 / 企业规模 / 薪资）兜底
                         local_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
                         if local_skip is not None:
+                            self._remember_judged_skip(job_encrypt_id)
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 local_skip,
@@ -1098,6 +1138,7 @@ class Boss:
                                 LocalFilterService.split(blf.get("relevanceInclude")),
                             )
                         if relevance_skip is not None:
+                            self._remember_judged_skip(job_encrypt_id)
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 relevance_skip,
@@ -1110,7 +1151,8 @@ class Boss:
                         log.info(
                             "AI匹配通过，自动投递（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float(match_result.get("finalScore") or 0.0),
-                            _jstr(boss_company), _jstr(job_name),
+                            _jstr(boss_company),
+                            _jstr(job_name),
                         )
 
                     # 创建 Job 对象
@@ -1144,9 +1186,7 @@ class Boss:
                                     consecutive_already_chat,
                                     count - i - 1,
                                 )
-                                self._progress(
-                                    "【" + _jstr(keyword) + "】岗位均已沟通过，结束该关键词", i + 1, count
-                                )
+                                self._progress("【" + _jstr(keyword) + "】岗位均已沟通过，结束该关键词", i + 1, count)
                                 break
                             i += 1
                             continue
@@ -1169,9 +1209,7 @@ class Boss:
                                     consecutive_already_chat,
                                     count - i - 1,
                                 )
-                                self._progress(
-                                    "【" + _jstr(keyword) + "】岗位均已沟通过，结束该关键词", i + 1, count
-                                )
+                                self._progress("【" + _jstr(keyword) + "】岗位均已沟通过，结束该关键词", i + 1, count)
                                 break
                         else:
                             consecutive_already_chat = 0
@@ -1281,6 +1319,9 @@ class Boss:
                 else:
                     log.error("【%s】处理失败，跳过该关键词继续下一个：%s", keyword, str(e), exc_info=True)
                     self._progress("关键词[" + _jstr(keyword) + "]失败已跳过：" + str(e), 0, 0)
+            # 记录本次组合产出（用于下一轮排序）
+            if not self._is_stopped() and not self._account_blocked and not self._daily_limit_reached:
+                self._record_combo(combo, len(self._result_list) - delivered_before)
 
     @staticmethod
     def _is_detail_response(resp: Response) -> bool:
@@ -1339,9 +1380,7 @@ class Boss:
                 "companyScale": _opt_str(brand, "scaleName", None) if brand is not None else None,
                 "hrName": _opt_str(boss_info, "name", None) if boss_info is not None else None,
                 "hrPosition": _opt_str(boss_info, "title", None) if boss_info is not None else None,
-                "hrActiveStatus": (
-                    _opt_str(boss_info, "activeTimeDesc", None) if boss_info is not None else None
-                ),
+                "hrActiveStatus": (_opt_str(boss_info, "activeTimeDesc", None) if boss_info is not None else None),
             }
 
             if encrypt_id is not None and encrypt_id != "":
@@ -1356,14 +1395,16 @@ class Boss:
             try:
                 if self._black_companies is not None and any(p in company_name for p in self._black_companies):
                     filtered = True
-                if not filtered and self._black_jobs is not None and any(
-                    p in position_name for p in self._black_jobs
-                ):
+                if not filtered and self._black_jobs is not None and any(p in position_name for p in self._black_jobs):
                     filtered = True
                 # HR 黑名单：姓名和职位都比（2026-12-09）
-                if not filtered and self._black_recruiters is not None and (
-                    (hr_name != "" and any(p in hr_name for p in self._black_recruiters))
-                    or (hr_position != "" and any(p in hr_position for p in self._black_recruiters))
+                if (
+                    not filtered
+                    and self._black_recruiters is not None
+                    and (
+                        (hr_name != "" and any(p in hr_name for p in self._black_recruiters))
+                        or (hr_position != "" and any(p in hr_position for p in self._black_recruiters))
+                    )
                 ):
                     filtered = True
             except Exception:
@@ -1486,12 +1527,7 @@ class Boss:
 
     @staticmethod
     def _has_value(v: Optional[str]) -> bool:
-        return (
-            v is not None
-            and v.strip() != ""
-            and v.strip() != "不限"
-            and v.strip() != UNLIMITED_CODE
-        )
+        return v is not None and v.strip() != "" and v.strip() != "不限" and v.strip() != UNLIMITED_CODE
 
     @staticmethod
     def _add_param(params: List[str], param: Optional[str]) -> None:
@@ -1623,10 +1659,10 @@ class Boss:
         query_start = target_url.find("?")
         if query_start < 0:
             return False
-        for param in target_url[query_start + 1:].split("&"):
+        for param in target_url[query_start + 1 :].split("&"):
             eq = param.find("=")
             name = param if eq < 0 else param[:eq]
-            value = "" if eq < 0 else param[eq + 1:]
+            value = "" if eq < 0 else param[eq + 1 :]
             if value == "" or name == "city" or name == "query":
                 continue
             return True
@@ -1732,16 +1768,14 @@ class Boss:
 
     def _wait_for_job_list(self) -> None:
         """等待岗位列表容器出现，带重试。"""
-        containers = ", ".join(
-            [
-                "ul.rec-job-list",
-                "ul.job-list-box",
-                ".job-list-box",
-                ".search-job-result",
-                "li.job-card-box",
-                "li.job-card-wrapper",
-            ]
-        )
+        containers = ", ".join([
+            "ul.rec-job-list",
+            "ul.job-list-box",
+            ".job-list-box",
+            ".search-job-result",
+            "li.job-card-box",
+            "li.job-card-wrapper",
+        ])
         for attempt in range(1, 4):
             self._heartbeat()
             # 列表等不到，最常见的原因就是被弹到了安全验证页 —— 先识别再等
@@ -1877,6 +1911,68 @@ class Boss:
             self._judged_skip_ids = set()
         if encrypt_id and encrypt_id.strip():
             self._judged_skip_ids.add(encrypt_id.strip())
+            self._mark_seen(encrypt_id, reason="已判定")
+
+    def _seen_svc(self):
+        """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_seen_job_service", None)
+        if svc is None:
+            try:
+                from app import deps
+
+                svc = deps.get_seen_job_service()
+            except Exception:
+                svc = None
+            self._seen_job_service = svc
+        return svc
+
+    def _combo_stats_svc(self):
+        """懒加载组合产出统计服务。"""
+        svc = getattr(self, "_combo_stats_service", None)
+        if svc is None:
+            try:
+                from app import deps
+
+                svc = deps.get_combo_stats_service()
+            except Exception:
+                svc = None
+            self._combo_stats_service = svc
+        return svc
+
+    def _order_combos(self, combos):
+        """按历史产出排序组合；没有统计或服务不可用时保持原顺序。"""
+        svc = self._combo_stats_svc()
+        if svc is None:
+            return list(combos)
+        try:
+            return svc.order_combos("boss", combos)
+        except Exception:
+            return list(combos)
+
+    def _record_combo(self, combo, delivered: int) -> None:
+        svc = self._combo_stats_svc()
+        if svc is None or combo is None:
+            return
+        try:
+            svc.record("boss", combo.keyword, combo.city, delivered)
+        except Exception:
+            pass
+
+    def _mark_seen(
+        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = "", reason: str = ""
+    ) -> None:
+        """记录岗位最近见过（写库 + 加入本轮内存集合），用于后续轮次的增量跳过。"""
+        if not encrypt_id or not encrypt_id.strip():
+            return
+        key = encrypt_id.strip()
+        svc = self._seen_svc()
+        if svc is not None:
+            try:
+                svc.mark_seen("boss", key, job_title or "", company_name or "", reason)
+            except Exception:
+                pass
+        if getattr(self, "_judged_skip_ids", None) is not None:
+            self._judged_skip_ids.add(key)
 
     def _remember_chatted(self, job: Optional[Job]) -> None:
         """把刚沟通成功的岗位记进集合，供同一轮后续关键词跳过。"""
@@ -1884,6 +1980,7 @@ class Boss:
             job_id = job.encryptId
             if job_id is not None and job_id.strip() != "":
                 self._chatted_encrypt_ids.add(job_id)
+                self._mark_seen(job_id, job.jobName or "", job.companyName or "", "已投递")
 
     # ==================== 单岗位投递 ====================
 
@@ -1902,7 +1999,7 @@ class Boss:
         # 1. 查找"查看更多信息"按钮（必须存在且新开页）
         more_info_btn = self.page.locator("a.more-job-btn")
         if more_info_btn.count() == 0:
-            log.warn("未找到\"查看更多信息\"按钮，跳过...")
+            log.warn('未找到"查看更多信息"按钮，跳过...')
             return False
         # 强制用js新开tab
         href = more_info_btn.first.get_attribute("href")
@@ -1911,9 +2008,12 @@ class Boss:
             return False
         detail_url = "https://www.zhipin.com" + href
         job_context = (
-            "公司：" + _jstr(job.companyName)
-            + " | 岗位：" + _jstr(job.jobName)
-            + " | encryptId：" + _jstr(job.encryptId)
+            "公司："
+            + _jstr(job.companyName)
+            + " | 岗位："
+            + _jstr(job.jobName)
+            + " | encryptId："
+            + _jstr(job.encryptId)
         )
         # 2. 在新窗口打开详情页
         detail_page = self.page.context.new_page()
@@ -1988,11 +2088,7 @@ class Boss:
                     except Exception:
                         pass
                     return False
-                if (
-                    "已沟通过" in stable_button_text
-                    or "已沟通" in stable_button_text
-                    or "已投递" in stable_button_text
-                ):
+                if "已沟通过" in stable_button_text or "已沟通" in stable_button_text or "已投递" in stable_button_text:
                     log.info(
                         "详情页按钮显示【%s】，该 BOSS 此前已沟通过，跳过 | 公司：%s | 岗位：%s",
                         stable_button_text,
@@ -2005,9 +2101,7 @@ class Boss:
                     except Exception:
                         pass
                     return False
-                if "立即沟通" in stable_button_text or (
-                    "继续沟通" in stable_button_text and allow_repeat_chat
-                ):
+                if "立即沟通" in stable_button_text or ("继续沟通" in stable_button_text and allow_repeat_chat):
                     found_chat_btn = True
                     repeat_chat = "继续沟通" in stable_button_text
             if not found_chat_btn:
@@ -2149,9 +2243,7 @@ class Boss:
                     )
 
                 # 7. 点击发送按钮（div.send-message 或 button.btn-send）
-                send_text = detail_page.locator(
-                    "div.send-message, button[type='send'].btn-send, button.btn-send"
-                )
+                send_text = detail_page.locator("div.send-message, button[type='send'].btn-send, button.btn-send")
                 if send_text.count() > 0:
                     try:
                         send_text.first.click(timeout=self.SEND_CLICK_TIMEOUT_MS)
@@ -2199,14 +2291,10 @@ class Boss:
                 encrypt_id = self.extract_encrypt_id(detail_url)
                 if encrypt_id is None or encrypt_id.strip() == "":
                     encrypt_id = job.encryptId
-                encrypt_user_id = (
-                    self._encrypt_id_to_user_id.get(encrypt_id) if encrypt_id is not None else None
-                )
+                encrypt_user_id = self._encrypt_id_to_user_id.get(encrypt_id) if encrypt_id is not None else None
                 if encrypt_id is not None:
                     try:
-                        affected = self.boss_service.update_delivery_status(
-                            encrypt_id, encrypt_user_id, "投递失败"
-                        )
+                        affected = self.boss_service.update_delivery_status(encrypt_id, encrypt_user_id, "投递失败")
                         log.warn(
                             "投递失败 | 公司：%s | 岗位：%s | encryptId：%s | encryptUserId：%s | 影响行数：%s",
                             job.companyName,
@@ -2259,7 +2347,12 @@ class Boss:
                         return  # 今天已经写过这个岗位的详情，跳过
                     self._raw_json_written_keys.add(key)
             with open(file_path, "a", encoding="utf-8", newline="") as fw:
-                fw.write("# " + datetime.now().isoformat(sep=" ") + " | encryptId=" + (encrypt_id if encrypt_id is not None else "?"))
+                fw.write(
+                    "# "
+                    + datetime.now().isoformat(sep=" ")
+                    + " | encryptId="
+                    + (encrypt_id if encrypt_id is not None else "?")
+                )
                 fw.write(os.linesep)
                 fw.write(body)
                 fw.write(os.linesep)
@@ -2555,11 +2648,7 @@ class Boss:
             seconds = wait_time
         else:
             min_sec = max(1, wait_time // 2)
-            seconds = (
-                wait_time
-                if min_sec >= wait_time
-                else random.randint(min_sec, wait_time)
-            )
+            seconds = wait_time if min_sec >= wait_time else random.randint(min_sec, wait_time)
         log.debug(
             "岗位间停顿 %d 秒（wait_time=%d，debugger=%s）",
             seconds,
@@ -2804,8 +2893,11 @@ class Boss:
                     url,
                 )
                 self._progress(
-                    "等待Boss滑块验证（已等待" + str(waited) + "秒，请在浏览器中手动完成，最多等待 "
-                    + str(self.SLIDER_MANUAL_WAIT_MAX_MS // 60_000) + " 分钟）",
+                    "等待Boss滑块验证（已等待"
+                    + str(waited)
+                    + "秒，请在浏览器中手动完成，最多等待 "
+                    + str(self.SLIDER_MANUAL_WAIT_MAX_MS // 60_000)
+                    + " 分钟）",
                     0,
                     0,
                 )
@@ -3011,9 +3103,7 @@ class Boss:
             return False
         day_word = "今日" in s or "今天" in s or "明天" in s or "次日" in s
         quota_word = "上限" in s or "用完" in s or "已满" in s or "用尽" in s
-        deliver_word = (
-            "沟通" in s or "投递" in s or "打招呼" in s or "开聊" in s or "发起" in s
-        )
+        deliver_word = "沟通" in s or "投递" in s or "打招呼" in s or "开聊" in s or "发起" in s
         return day_word and quota_word and deliver_word
 
     # ==================== 登录状态检测 ====================

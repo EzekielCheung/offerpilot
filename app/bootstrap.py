@@ -93,6 +93,14 @@ def initialize_services() -> None:
         deps.get_job_match_service().ensure_tables()
     except Exception as exc:
         log.warning("初始化 AI 匹配数据表失败: %s", exc)
+    try:
+        deps.get_seen_job_service().ensure_tables()
+    except Exception as exc:
+        log.warning("初始化已见岗位表失败: %s", exc)
+    try:
+        deps.get_combo_stats_service().ensure_tables()
+    except Exception as exc:
+        log.warning("初始化组合统计表失败: %s", exc)
     deps.get_platform_state_store().init()
     deps.get_task_state_store().recover_stale_running_state()
     init_default_page_config()
