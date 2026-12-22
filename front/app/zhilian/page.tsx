@@ -8,7 +8,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { CityPicker } from '@/components/ui/city-picker'
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
 import MessageModal, { MessageModalState } from '@/app/components/MessageModal'
@@ -454,88 +453,67 @@ export default function ZhilianPage() {
 
       <ActiveAccountChip platform="zhilian" />
 
-      <Tabs defaultValue="config" className="w-full">
-        <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
-          <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
-          <TabsTrigger value="filters" className="flex-1 text-xs sm:text-sm">经验与学历</TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="config" className="space-y-6 mt-4">
-          <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <BiBriefcase className="text-primary" />
-                搜索配置
-              </CardTitle>
-              <CardDescription>设置职位搜索关键词和目标城市；经验、学历在「经验与学历」页配置，其余条件统一在「本地判定」页配置</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {loadingConfig && <p className="mb-3 text-sm text-muted-foreground">配置加载中...</p>}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <Label>搜索关键词（逗号分隔）</Label>
-                  <Input
-                    placeholder="如：Java, 后端, Spring"
-                    value={config.keywords || ''}
-                    onChange={(e) => setConfig((c) => ({ ...c, keywords: e.target.value }))}
-                  />
-                </div>
-                <div className="space-y-2 md:col-span-2">
-                  <Label>城市（可多选）</Label>
-                  <CityPicker
-                    options={options.city}
-                    isActive={(o) => {
-                      const picked = (config.cityCode || '').split(',').map((x) => x.trim()).filter(Boolean)
-                      return o.code === '0'
-                        ? picked.length === 0 || picked.includes('0')
-                        : picked.includes(o.code)
-                    }}
-                    onToggle={(o) => toggleCity(o.code)}
-                    hint="选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮"
-                  />
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="filters" className="space-y-6 mt-4">
-          <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <BiBriefcase className="text-primary" />
-                经验与学历
-              </CardTitle>
-              <CardDescription>
-                这两个条件会随搜索 URL 下发（智联支持多选合并参数）；薪资、公司规模、活跃度统一在「本地判定」页配置
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <ChipGroup
-                    label="工作年限（可多选）"
-                    options={['经验不限', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
-                    value={config.experience}
-                    onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
-                    hint="可多选；「经验不限」对应 URL 的 we=-1，可与具体年限叠加（如 经验不限+1-3年 = we=-1,0103）"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <ChipGroup
-                    label="学历要求（可多选）"
-                    options={['不限', '大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
-                    value={config.degree}
-                    onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
-                    hint="与智联站点的学历筛选一致；「不限」= 搜索时不限制学历（不带 el 参数）"
-                  />
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-      </Tabs>
+      <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <BiBriefcase className="text-primary" />
+            搜索配置
+          </CardTitle>
+          <CardDescription>
+            设置职位搜索关键词、目标城市、工作年限与学历；薪资、公司规模、活跃度统一在「本地判定」页配置
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {loadingConfig && <p className="mb-3 text-sm text-muted-foreground">配置加载中...</p>}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <Label>搜索关键词（逗号分隔）</Label>
+              <Input
+                placeholder="如：Java, 后端, Spring"
+                value={config.keywords || ''}
+                onChange={(e) => setConfig((c) => ({ ...c, keywords: e.target.value }))}
+              />
+            </div>
+            <div className="space-y-2 md:col-span-2">
+              <Label>城市（可多选）</Label>
+              <CityPicker
+                options={options.city}
+                isActive={(o) => {
+                  const picked = (config.cityCode || '').split(',').map((x) => x.trim()).filter(Boolean)
+                  return o.code === '0'
+                    ? picked.length === 0 || picked.includes('0')
+                    : picked.includes(o.code)
+                }}
+                onToggle={(o) => toggleCity(o.code)}
+                hint="选多个城市时，每个城市各跑一轮关键词；选「不限」= 全国，只跑一轮"
+              />
+            </div>
+            <div className="md:col-span-2 border-t border-slate-200 pt-4 dark:border-white/10">
+              <p className="text-xs text-muted-foreground">
+                工作年限与学历会随搜索 URL 下发（智联支持多选合并参数），只负责收窄搜索范围；是否投递仍由「本地判定」页和简历匹配最终决定。
+              </p>
+            </div>
+            <div className="space-y-2">
+              <ChipGroup
+                label="工作年限（可多选）"
+                options={['经验不限', '1年以下', '1-3年', '3-5年', '5-10年', '10年以上']}
+                value={config.experience}
+                onChange={(v) => setConfig((c) => ({ ...c, experience: v }))}
+                hint="可多选；「经验不限」对应 URL 的 we=-1，可与具体年限叠加（如 经验不限+1-3年 = we=-1,0103）"
+              />
+            </div>
+            <div className="space-y-2">
+              <ChipGroup
+                label="学历要求（可多选）"
+                options={['不限', '大专', '本科', '硕士', '中专/中技', '高中', '初中及以下']}
+                value={config.degree}
+                onChange={(v) => setConfig((c) => ({ ...c, degree: v }))}
+                hint="与智联站点的学历筛选一致；「不限」= 搜索时不限制学历（不带 el 参数）"
+              />
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* 退出确认弹框 */}
       {showLogoutDialog && (
