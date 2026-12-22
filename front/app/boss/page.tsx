@@ -2,14 +2,12 @@
 
 import { useState, useEffect } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiPause, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
+import { BiBriefcase, BiSave, BiSearch, BiMap, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiPause, BiStop, BiLogOut, BiLogIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { MultiSelect } from '@/components/ui/multi-select'
 import { CityPicker } from '@/components/ui/city-picker'
-import { Select } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ActiveAccountChip from '@/app/components/ActiveAccountChip'
@@ -62,13 +60,6 @@ export default function BossPage() {
   const [config, setConfig] = useState<BossConfig>({
     keywords: '',
     cityCode: '',
-    industry: '',
-    jobType: '',
-    experience: '',
-    degree: '',
-    salary: '',
-    scale: '',
-    stage: '',
     allowRepeatChat: 0,
     filterDeadHr: 0,
   })
@@ -76,12 +67,6 @@ export default function BossPage() {
   const [keywordsDisplay, setKeywordsDisplay] = useState<string>('')
   // 多选选中的代码集合（按括号列表保存）
   const [selectedCity, setSelectedCity] = useState<string[]>(['0'])
-  const [selectedIndustry, setSelectedIndustry] = useState<string[]>([])
-  const [selectedExperience, setSelectedExperience] = useState<string[]>([])
-  const [selectedDegree, setSelectedDegree] = useState<string[]>([])
-  const [selectedScale, setSelectedScale] = useState<string[]>([])
-  const [selectedStage, setSelectedStage] = useState<string[]>([])
-  const [selectedSalary, setSelectedSalary] = useState<string[]>([])
   const [options, setOptions] = useState<BossOptions>({
     city: [],
     industry: [],
@@ -172,18 +157,10 @@ export default function BossPage() {
       console.log('Fetched data:', data)
 
       if (data.config) {
-        // 规范化职位类型：后端可能返回单值或括号列表，此处取第一个值用于下拉回显
-        const normalizeJobType = (raw?: string): string => {
-          if (!raw) return ''
-          const list = parseListString(raw)
-          if (list.length > 0) return list[0]
-          return raw
-        }
         setConfig({
           ...data.config,
           allowRepeatChat: data.config.allowRepeatChat ?? 0,
           repeatChatMessages: data.config.repeatChatMessages ?? '',
-          jobType: normalizeJobType(data.config.jobType),
         })
         // 将后端存储的关键词（可能是 JSON 数组或括号列表）转为展示用逗号分隔文本
         const toDisplayKeywords = (raw?: string): string => {
@@ -210,13 +187,6 @@ export default function BossPage() {
           return s
         }
         setKeywordsDisplay(toDisplayKeywords(data.config.keywords))
-        // 解析括号列表为数组
-        setSelectedIndustry(parseListString(data.config.industry))
-        setSelectedExperience(parseListString(data.config.experience))
-        setSelectedDegree(parseListString(data.config.degree))
-        setSelectedScale(parseListString(data.config.scale))
-        setSelectedStage(parseListString(data.config.stage))
-        setSelectedSalary(parseListString(data.config.salary))
       }
       if (data.options) {
         // 按 sort_order 或固定名称顺序排序；都没有时按名称兜底
@@ -260,28 +230,9 @@ export default function BossPage() {
           sortedCity = [{ id: -1, type: 'city', name: '不限', code: '0', sortOrder: 0 }, ...sortedCity]
         }
 
-        // 行业排序：仅在后端提供 sortOrder 时按其排序；否则保留后端返回顺序
-        const industryList = data.options.industry || []
-        const industryHasOrder = industryList.some((o: BossOption) => o.sortOrder != null || o.sort_order != null)
-        const sortedIndustry = industryHasOrder
-          ? [...industryList]
-              .map((o, idx) => ({ o, idx }))
-              .sort((a, b) => {
-                const ar = a.o.sortOrder ?? a.o.sort_order
-                const br = b.o.sortOrder ?? b.o.sort_order
-                if (ar == null && br == null) return a.idx - b.idx
-                if (ar == null) return 1
-                if (br == null) return -1
-                if (ar !== br) return ar - br
-                return a.idx - b.idx
-              })
-              .map(({ o }) => o)
-          : industryList
-
         setOptions({
           ...data.options,
           city: sortedCity,
-          industry: sortedIndustry,
         })
 
         // 将配置中的中文值映射为代码，用于UI显示与选择匹配
@@ -298,28 +249,10 @@ export default function BossPage() {
         const cityCodes = toCodes(sortedCity, parseListString(data.config?.cityCode))
         setSelectedCity(cityCodes.length > 0 ? cityCodes : ['0'])
 
-        // 职位类型：若当前为中文名，转换为对应的 code 以在下拉中回显
-        const currentJobTypeRaw = data.config?.jobType || ''
-        const currentJobTypeHead = (() => {
-          const list = parseListString(currentJobTypeRaw)
-          return list.length > 0 ? list[0] : currentJobTypeRaw
-        })()
-        const jobTypeMatchByCode = (data.options.jobType || []).find((t: BossOption) => t.code === currentJobTypeHead)
-        const jobTypeMatchByName = (data.options.jobType || []).find((t: BossOption) => t.name === currentJobTypeHead)
-        const normalizedJobType = jobTypeMatchByCode ? jobTypeMatchByCode.code : (jobTypeMatchByName ? jobTypeMatchByName.code : '')
-        setConfig(prev => ({ ...prev, jobType: normalizedJobType }))
-
         // HR活跃过滤开关：后端为 0/1，前端直接回显为数字
         const normalizedFilterDeadHr = (data.config?.filterDeadHr ?? 0)
         setConfig(prev => ({ ...prev, filterDeadHr: normalizedFilterDeadHr }))
 
-        // 其它多选选项：将中文名称转换为代码以匹配 MultiSelect 的 selected
-        setSelectedIndustry(toCodes(data.options.industry || [], parseListString(data.config?.industry)))
-        setSelectedExperience(toCodes(data.options.experience || [], parseListString(data.config?.experience)))
-        setSelectedDegree(toCodes(data.options.degree || [], parseListString(data.config?.degree)))
-        setSelectedScale(toCodes(data.options.scale || [], parseListString(data.config?.scale)))
-        setSelectedStage(toCodes(data.options.stage || [], parseListString(data.config?.stage)))
-        setSelectedSalary(toCodes(data.options.salary || [], parseListString(data.config?.salary)))
       }
     } catch (error) {
       console.error('Failed to fetch data:', error)
@@ -419,12 +352,14 @@ export default function BossPage() {
         // 关键词：前端发送逗号分隔的纯文本，后端统一组装为 JSON 列表
         keywords: keywordsDisplay,
         cityCode: toBracketList(selectedCity.length > 0 ? selectedCity : ['0']),
-        industry: toBracketList(selectedIndustry),
-        experience: toBracketList(selectedExperience),
-        degree: toBracketList(selectedDegree),
-        scale: toBracketList(selectedScale),
-        stage: toBracketList(selectedStage),
-        salary: toBracketList(selectedSalary),
+        // 以下平台搜索筛选字段已不再生效：统一在「本地判定」页配置，这里保存时清空避免误导
+        industry: '',
+        jobType: '',
+        experience: '',
+        degree: '',
+        scale: '',
+        stage: '',
+        salary: '',
       }
       const response = await fetch(`${API_BASE}/api/boss/config`, {
         method: 'PUT',
@@ -697,8 +632,6 @@ export default function BossPage() {
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
           <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
-          <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
-          <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-4">
@@ -709,7 +642,7 @@ export default function BossPage() {
                 <BiSearch className="text-primary" />
                 搜索配置
               </CardTitle>
-              <CardDescription>设置职位搜索关键词和目标城市</CardDescription>
+              <CardDescription>设置职位搜索关键词和目标城市；学历、经验、薪资、规模、活跃度统一在「本地判定」页配置</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -739,122 +672,8 @@ export default function BossPage() {
                   />
                 </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="jobType">职位类型</Label>
-                <Select
-                  id="jobType"
-                  value={config.jobType || ''}
-                  onChange={(e) => setConfig({ ...config, jobType: e.target.value })}
-                >
-                  {options.jobType.map((type) => (
-                    <option key={type.id} value={type.code}>
-                      {type.name}
-                    </option>
-                  ))}
-                </Select>
-                <p className="text-xs text-muted-foreground">选择职位类型</p>
-              </div>
-
-              <div className="space-y-2">
-                <Label>公司行业</Label>
-                <MultiSelect
-                  options={options.industry}
-                  selected={selectedIndustry}
-                    onChange={setSelectedIndustry}
-                    placeholder="选择公司行业"
-                  />
-                  <p className="text-xs text-muted-foreground">可多选</p>
-                </div>
-              
-              {/* 2026-12-09 移除：Boss 站点没有活跃度筛选参数，该开关不进搜索 URL。
-                  活跃度统一在「本地判定」页面配置，由投递前逐条判定。 */}
               </div>
             </CardContent>
-        </Card>
-        </TabsContent>
-
-        <TabsContent value="salary" className="space-y-6 mt-4">
-        {/* 薪资和经验 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiMoney className="text-primary" />
-              薪资与经验要求
-            </CardTitle>
-            <CardDescription>设置平台薪资档位与工作经验筛选</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div className="space-y-2">
-                <Label>薪资档位（可多选）</Label>
-                <MultiSelect
-                  options={options.salary}
-                  selected={selectedSalary}
-                  onChange={setSelectedSalary}
-                  placeholder="选择薪资档位"
-                />
-                <p className="text-xs text-muted-foreground">
-                  严格对应 Boss 搜索页「薪资」档位，可多选；每个档位会单独展开搜索组合。
-                  这里只决定搜索筛选条件，不决定是否投递；投递只看「本地判定」的期望薪资。
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label>工作经验</Label>
-                <MultiSelect
-                  options={options.experience}
-                  selected={selectedExperience}
-                  onChange={setSelectedExperience}
-                  placeholder="选择工作经验"
-                />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-        </TabsContent>
-
-        <TabsContent value="company" className="space-y-6 mt-4">
-        {/* 公司要求 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-7 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiBuilding className="text-primary" />
-              公司要求
-            </CardTitle>
-            <CardDescription>设置目标公司的规模和融资阶段</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="space-y-2">
-                <Label>学历要求</Label>
-                <MultiSelect
-                  options={options.degree}
-                  selected={selectedDegree}
-                  onChange={setSelectedDegree}
-                  placeholder="选择学历要求"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>公司规模</Label>
-                <MultiSelect
-                  options={options.scale}
-                  selected={selectedScale}
-                  onChange={setSelectedScale}
-                  placeholder="选择公司规模"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>融资阶段</Label>
-                <MultiSelect
-                  options={options.stage}
-                  selected={selectedStage}
-                  onChange={setSelectedStage}
-                  placeholder="选择融资阶段"
-                />
-              </div>
-            </div>
-          </CardContent>
         </Card>
         </TabsContent>
 

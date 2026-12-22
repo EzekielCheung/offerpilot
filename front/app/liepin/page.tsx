@@ -2,12 +2,11 @@
 
 import { useState, useEffect } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiMoney, BiTime, BiBarChart, BiPlay, BiPause, BiStop, BiLogOut, BiBuilding } from 'react-icons/bi'
+import { BiSearch, BiSave, BiLogIn, BiTargetLock, BiMap, BiTime, BiBarChart, BiPlay, BiPause, BiStop, BiLogOut } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { MultiSelect } from '@/components/ui/multi-select'
 import { CityPicker } from '@/components/ui/city-picker'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
@@ -30,47 +29,6 @@ function toggleValue(cur: string | undefined, v: string): string {
   else arr.push(v)
   return arr.join(',')
 }
-
-/** 多选按钮组 */
-function ChipGroup({ label, options, value, onChange, hint }: {
-  label: string
-  options: string[]
-  value?: string
-  onChange: (v: string) => void
-  hint?: string
-}) {
-  const selected = splitValues(value)
-  return (
-    <div className="space-y-2">
-      <Label>{label}</Label>
-      <div className="flex flex-wrap gap-2 pt-1">
-        {options.map((o) => (
-          <Button
-            key={o}
-            type="button"
-            size="sm"
-            variant={selected.includes(o) ? 'default' : 'outline'}
-            onClick={() => onChange(toggleValue(value, o))}
-          >
-            {o}
-          </Button>
-        ))}
-      </div>
-      {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
-    </div>
-  )
-}
-
-/** 与猎聘搜索页「薪资」下拉一致的固定档位（salaryCode，单位万/年） */
-const LIEPIN_SALARY_OPTIONS = [
-  { name: '10万以下', code: '1' },
-  { name: '10-15万', code: '2' },
-  { name: '16-20万', code: '3' },
-  { name: '21-30万', code: '4' },
-  { name: '31-50万', code: '5' },
-  { name: '51-100万', code: '6' },
-  { name: '100万以上', code: '7' },
-]
 
 interface LiepinConfig {
   id?: number
@@ -103,17 +61,8 @@ export default function LiepinPage() {
   const [config, setConfig] = useState<LiepinConfig>({
     keywords: '',
     city: '',
-    salaryCode: '',
-    experience: '',
-    degree: '',
-    companySize: '',
-    activity: '',
     blacklist: '',
   })
-  // 薪资多选：固定档位存 salaryCode（1..7），自定义区间存「下限$上限」（万/年）
-  const [selectedSalary, setSelectedSalary] = useState<string[]>([])
-  const [customSalaryMin, setCustomSalaryMin] = useState('')
-  const [customSalaryMax, setCustomSalaryMax] = useState('')
   const [options, setOptions] = useState<LiepinOptions>({
     city: [],
   })
@@ -234,26 +183,7 @@ export default function LiepinPage() {
       if (data.config) {
         const normalized = { ...data.config }
         normalized.keywords = parseKeywordsFromDb(data.config.keywords)
-        // 兼容旧文案：智联的「今日活跃」等同猎聘「一天以内」，归一化后界面才能如实反映实际生效的活跃度筛选
-        if (normalized.activity) {
-          normalized.activity = splitValues(normalized.activity)
-            .map((v: string) => (v === '今日活跃' ? '一天以内' : v))
-            .join(',')
-        }
         setConfig(normalized)
-        // 薪资：固定档位码（1..7）回显到多选；自定义区间单独回显到两个输入框
-        const salaryCode = String(normalized.salaryCode || '')
-        const salaryValues = salaryCode.split(';').map((s) => s.trim()).filter(Boolean)
-        setSelectedSalary(salaryValues.filter((v) => /^[1-7]$/.test(v)))
-        const customSalary = salaryValues.find((v) => v.includes('$'))
-        if (customSalary) {
-          const [lo, hi] = customSalary.split('$')
-          setCustomSalaryMin(lo || '')
-          setCustomSalaryMax(hi || '')
-        } else {
-          setCustomSalaryMin('')
-          setCustomSalaryMax('')
-        }
         // 检查当前城市是否都在选项列表中（多选：逐个判断，任一不在就切到手动输入模式）
         if (data.options?.city && data.config.city) {
           const tokens = splitValues(data.config.city)
@@ -341,13 +271,16 @@ export default function LiepinPage() {
 
   const handleSave = async () => {
     try {
-      // 多选固定档位 + 可选自定义区间，统一用 ; 分隔存进 salaryCode
-      const salaryValues = [...selectedSalary]
-      if (customSalaryMin.trim() && customSalaryMax.trim()) {
-        salaryValues.push(`${customSalaryMin.trim()}$${customSalaryMax.trim()}`)
+      // 平台搜索筛选只保留关键词和城市；其余旧筛选字段清空，统一由「本地判定」页配置
+      const payload = {
+        ...config,
+        salaryCode: '',
+        experience: '',
+        degree: '',
+        companySize: '',
+        activity: '',
+        keywords: serializeKeywordsForDb(config.keywords),
       }
-      const salaryCode = salaryValues.join(';')
-      const payload = { ...config, salaryCode, keywords: serializeKeywordsForDb(config.keywords) }
       const response = await fetch(`${API_BASE}/api/liepin/config`, {
         method: 'PUT',
         headers: {
@@ -564,8 +497,6 @@ export default function LiepinPage() {
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="w-full justify-start rounded-xl border-slate-200 bg-white/60 p-1.5 dark:border-white/10 dark:bg-white/5">
           <TabsTrigger value="config" className="flex-1 text-xs sm:text-sm">搜索配置</TabsTrigger>
-          <TabsTrigger value="salary" className="flex-1 text-xs sm:text-sm">薪资与经验</TabsTrigger>
-          <TabsTrigger value="company" className="flex-1 text-xs sm:text-sm">公司要求</TabsTrigger>
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-4">
@@ -576,7 +507,7 @@ export default function LiepinPage() {
               <BiSearch className="text-primary" />
               搜索配置
             </CardTitle>
-            <CardDescription>设置职位搜索关键词和筛选条件</CardDescription>
+            <CardDescription>设置职位搜索关键词和目标城市；学历、经验、薪资、规模、活跃度统一在「本地判定」页配置</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -634,106 +565,6 @@ export default function LiepinPage() {
                     : '可多选：每个城市各跑一轮关键词；选「全国」= 不限，只跑一轮'}
                 </p>
               </div>
-            </div>
-          </CardContent>
-        </Card>
-        </TabsContent>
-
-        <TabsContent value="company" className="space-y-6 mt-4">
-        {/* 公司要求 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiBuilding className="text-primary" />
-              公司要求
-            </CardTitle>
-            <CardDescription>
-              筛选项支持多选，选中任意一档即命中；全不选表示不限
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <ChipGroup
-                label="学历要求"
-                options={['不限', '博士', '硕士', '本科', '大专', '中专/中技', '高中', '初中及以下']}
-                value={config.degree}
-                onChange={(v) => setConfig({ ...config, degree: v })}
-                hint="与猎聘站点的学历下拉一致；「不限」= 搜索时不限制学历（不带 eduLevel 参数）"
-              />
-
-              <ChipGroup
-                label="公司人数"
-                options={['1-49人', '50-99人', '100-499人', '500-999人', '1000-2000人', '2000-5000人', '5000-10000人', '10000人以上']}
-                value={config.companySize}
-                onChange={(v) => setConfig({ ...config, companySize: v })}
-                hint="可多选；全不选表示不限"
-              />
-
-              <ChipGroup
-                label="招聘者活跃度"
-                options={['不限', '一天以内', '三天以内', '一周以内', '一个月以内']}
-                value={config.activity}
-                onChange={(v) => setConfig({ ...config, activity: v })}
-                hint="与猎聘网站「招聘者活跃」一一对应；选「不限」= 不按活跃度筛（URL 不带 pubTime），可与其他档位同时勾选但不限优先"
-              />
-            </div>
-          </CardContent>
-        </Card>
-        </TabsContent>
-
-        <TabsContent value="salary" className="space-y-6 mt-4">
-        {/* 薪资与经验 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-6 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiMoney className="text-primary" />
-              薪资与经验
-            </CardTitle>
-            <CardDescription>选择平台薪资档位与工作年限</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div className="space-y-2">
-                <Label>薪资档位（可多选）</Label>
-                <MultiSelect
-                  options={LIEPIN_SALARY_OPTIONS}
-                  selected={selectedSalary}
-                  onChange={setSelectedSalary}
-                  placeholder="选择薪资档位"
-                />
-                <div className="flex items-center gap-2 pt-1">
-                  <span className="whitespace-nowrap text-xs text-muted-foreground">自定义</span>
-                  <Input
-                    type="number"
-                    min={0}
-                    placeholder="下限（万/年）"
-                    value={customSalaryMin}
-                    onChange={(e) => setCustomSalaryMin(e.target.value)}
-                    className="max-w-[140px]"
-                  />
-                  <span className="text-muted-foreground">—</span>
-                  <Input
-                    type="number"
-                    min={0}
-                    placeholder="上限（万/年）"
-                    value={customSalaryMax}
-                    onChange={(e) => setCustomSalaryMax(e.target.value)}
-                    className="max-w-[140px]"
-                  />
-                  <span className="text-xs text-muted-foreground">万/年</span>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  与猎聘搜索页「薪资」档位严格对应（年薪，单位万），可多选；每个档位会单独展开搜索组合，
-                  不选 = 不按薪资筛。这里只决定搜索筛选条件，不决定是否投递；投递只看「本地判定」的期望薪资（k/月）。
-                </p>
-              </div>
-              <ChipGroup
-                label="工作年限"
-                options={['不限', '应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上']}
-                value={config.experience}
-                onChange={(v) => setConfig({ ...config, experience: v })}
-                hint="可多选；「不限」与具体年限可同时勾选，让经验不限的岗位也纳入（选「不限」时该项不加到搜索 URL）"
-              />
             </div>
           </CardContent>
         </Card>

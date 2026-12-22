@@ -358,9 +358,6 @@ class ZhiLian:
             city_codes = self.resolve_city_codes()
             experience_values = LocalFilterService.split(self.config.experience) if self.config else []
             degree_values = LocalFilterService.split(self.config.degree) if self.config else []
-            salary_values = (
-                search_combos.split_salary_values(self.config.salary) if self.config else []
-            )
             # 2026-12-22：智联 URL 支持多选（学历 el=4,3 实测生效；经验 we 用逗号叠加），
             # 经验/学历不再拆成笛卡尔积，合并成一个多选值下发，减少搜索页导航次数（每次导航都是一次风控暴露）。
             # 2026-12-22：检索与判定解耦——组合只按「关键词 × 城市」展开；

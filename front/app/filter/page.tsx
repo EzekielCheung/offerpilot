@@ -284,7 +284,7 @@ export default function FilterPage() {
                 />
               </div>
               <p className="text-xs text-muted-foreground">
-                这是唯一的投递薪资判定；三个平台页面里的薪资只负责搜索筛选，不决定是否投递。
+                这是唯一的投递薪资判定（平台搜索配置页不再提供薪资筛选）。
                 按区间交集判定：岗位薪资与期望区间有重叠即放行，面议/日薪不拦。
               </p>
             </div>
