@@ -144,7 +144,10 @@ export default function PendingPage() {
       const res = await fetch(`${API_BASE}/api/pending/${id}/${action}`, { method: 'POST' })
       const data = await res.json()
       if (!res.ok || data.success === false) throw new Error(data.message || '操作失败')
-      flash(data.message || '操作成功')
+      // 忽略岗位后静默刷新列表，不再弹出结果提示框；失败时仍用弹窗提示原因
+      if (action !== 'reject') {
+        flash(data.message || '操作成功')
+      }
       await load()
     } catch (e) {
       flash(e instanceof Error ? e.message : '操作失败', true)
@@ -164,7 +167,10 @@ export default function PendingPage() {
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.message || '批量操作失败')
-      flash(data.message || '批量操作完成')
+      // 批量忽略同样静默刷新，不弹结果提示框
+      if (action !== 'reject') {
+        flash(data.message || '批量操作完成')
+      }
       setSelected([])
       await load()
     } catch (e) {
