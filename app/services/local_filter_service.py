@@ -11,7 +11,9 @@ from app.schemas import row_to_local_filter
 log = logging.getLogger(__name__)
 
 SINGLETON_ID = 1
-DEFAULT_DIRECTIONS = "Agent,智能体,大模型,LLM,RAG,AI应用"
+DEFAULT_DIRECTIONS = ""
+# 旧版本内置的默认方向词：启动时若库里仍是这套原样默认值，则清空为不限方向
+LEGACY_DEFAULT_DIRECTIONS = "Agent,智能体,大模型,LLM,RAG,AI应用"
 
 
 class LocalFilterService:
@@ -45,13 +47,23 @@ class LocalFilterService:
             db.ensure_columns("local_filter_config", {"relevance_include": "TEXT"}, path=self._path())
         except Exception:
             pass
+        # 旧版默认方向词（AI 岗位方向）迁移为不限方向；用户自定义的方向词保持不动
+        try:
+            changed = db.execute(
+                "UPDATE local_filter_config SET relevance=0, relevance_include='', updated_at=? "
+                "WHERE id=? AND relevance=1 AND relevance_include=?",
+                (db.now_iso(), SINGLETON_ID, LEGACY_DEFAULT_DIRECTIONS), path=self._path())
+            if changed:
+                log.info("[本地判定] 已清除旧版内置默认投递方向词，改为不限方向（用户自定义方向不受影响）")
+        except Exception:
+            pass
         try:
             if not db.query_one("SELECT * FROM local_filter_config WHERE id=?", (SINGLETON_ID,), path=self._path()):
                 db.execute(
                     "INSERT INTO local_filter_config(id, relevance, relevance_include, updated_at) "
                     "VALUES(?,?,?,?)",
-                    (SINGLETON_ID, 1, DEFAULT_DIRECTIONS, db.now_iso()), path=self._path())
-                log.info("[本地判定] 已写入默认配置行（全部不限，方向闸门开启）")
+                    (SINGLETON_ID, 0, DEFAULT_DIRECTIONS, db.now_iso()), path=self._path())
+                log.info("[本地判定] 已写入默认配置行（全部不限，未限定投递方向）")
         except Exception as exc:
             log.warning("[本地判定] 初始化默认配置失败: %s", exc)
 
@@ -95,8 +107,8 @@ class LocalFilterService:
                 "salaryMin": None,
                 "salaryMax": None,
                 "activity": row.get("activity"),
-                "relevance": 1,
-                "relevanceInclude": None,
+                "relevance": 0,
+                "relevanceInclude": "",
                 "updatedAt": None,
             }
         except Exception as exc:
@@ -110,7 +122,7 @@ class LocalFilterService:
         data["id"] = SINGLETON_ID
         data.setdefault("relevance", None)
         if data.get("relevance") is None:
-            data["relevance"] = 1
+            data["relevance"] = 0
         updated_at = db.now_iso()
         existing = None
         try:

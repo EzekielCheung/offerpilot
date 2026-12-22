@@ -115,70 +115,9 @@ class ZhilianJdConfirmParityTest(unittest.TestCase):
         self.assertNotIn(".job-detail-summary__content", ZhiLian.JD_CONTENT_SELECTORS)
         self.assertIn(".job-description__content", ZhiLian.JD_CONTENT_SELECTORS)
 
-    def test_skip_reasons(self):
-        self.assertEqual("JD正文读取失败", ZhiLian.jd_confirm_skip_reason(None))
-        self.assertEqual("JD正文读取失败", ZhiLian.jd_confirm_skip_reason(""))
-        self.assertEqual("JD正文读取失败", ZhiLian.jd_confirm_skip_reason("   "))
-        self.assertEqual("JD无AI信号", ZhiLian.jd_confirm_skip_reason("岗位职责：负责公司ERP系统的日常维护与二次开发"))
-        self.assertIsNone(ZhiLian.jd_confirm_skip_reason("岗位职责：负责大模型应用与 Agent 平台开发"))
-        self.assertIsNone(ZhiLian.jd_confirm_skip_reason("参与 RAG 知识库与智能体工作流建设"))
 
 
 class JobRelevanceParityTest(unittest.TestCase):
-    def test_off_target_titles_do_not_enter_jd_confirm(self):
-        titles = [
-            "NC开发工程师",
-            "后端开发工程师(信创适配方向)",
-            "WMS开发工程师",
-            "安卓开发工程师",
-            "CATIA二次开发工程师-9411",
-            "视觉算法工程师",
-            "图像算法工程师",
-            "数据开发工程师",
-            "devops运维开发工程师",
-            "web开发工程师",
-            "ERP开发工程师",
-            "EAP开发工程师",
-            "java后端工程师",
-            "测试开发工程师",
-            "嵌入式开发工程师",
-            "机器人算法工程师",
-            "自动驾驶应用算法工程师",
-            "OA系统开发工程师",
-            "PLM开发工程师",
-            "MES开发工程师",
-            "单片机开发工程师",
-            "硬件开发工程师",
-            "Python实施工程师",
-            "技术专员（售前）",
-        ]
-        for title in titles:
-            self.assertFalse(job_relevance.needs_ai_context(title), title)
-
-    def test_generic_titles_still_enter_jd_confirm(self):
-        for title in (
-            "开发工程师",
-            "软件开发工程师",
-            "算法工程师",
-            "python开发工程师",
-            "智能化工程师",
-            "技术专员",
-            "AI人工智能技术专员",
-        ):
-            self.assertTrue(job_relevance.needs_ai_context(title), title)
-
-    def test_blank_or_explicit_titles(self):
-        for title in (None, "   ", "大模型应用工程师", "Agent研发工程师"):
-            self.assertFalse(job_relevance.needs_ai_context(title), repr(title))
-
-    def test_ascii_short_tokens_respect_word_boundary(self):
-        self.assertTrue(job_relevance.needs_ai_context("Advanced开发工程师"))
-        self.assertTrue(job_relevance.needs_ai_context("Roadmap开发工程师"))
-        self.assertTrue(job_relevance.needs_ai_context("Times算法工程师"))
-        self.assertFalse(job_relevance.needs_ai_context("NC 开发工程师"))
-        self.assertFalse(job_relevance.needs_ai_context("Web3开发工程师"))
-        self.assertFalse(job_relevance.needs_ai_context("ERP系统开发工程师"))
-
     def test_direction_gate(self):
         dirs = ["Agent", "智能体", "大模型", "LLM", "RAG", "AI应用"]
         self.assertEqual("岗位标题未命中投递方向", job_relevance.direction_skip_reason("NC开发工程师", dirs))
@@ -189,6 +128,12 @@ class JobRelevanceParityTest(unittest.TestCase):
         self.assertIsNone(job_relevance.direction_skip_reason("大模型应用开发", dirs))
         self.assertIsNone(job_relevance.direction_skip_reason("NC开发工程师", []))
         self.assertIsNone(job_relevance.direction_skip_reason("", dirs))
+
+    def test_direction_gate_is_generic(self):
+        # 程序不再内置任何具体岗位方向：配置什么词就按什么词匹配
+        dirs = ["Python", "后端"]
+        self.assertIsNone(job_relevance.direction_skip_reason("Python后端开发工程师", dirs))
+        self.assertEqual("岗位标题未命中投递方向", job_relevance.direction_skip_reason("Java开发工程师", dirs))
 
 
 class _BodyLocator:

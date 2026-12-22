@@ -58,19 +58,6 @@ class JobRelevanceTest(unittest.TestCase):
                          job_relevance.direction_skip_reason("Java开发工程师", ["Agent", "大模型"]))
         self.assertIsNone(job_relevance.direction_skip_reason("任意岗位", []))
 
-    def test_needs_ai_context(self):
-        self.assertTrue(job_relevance.needs_ai_context("Python开发工程师"))
-        self.assertTrue(job_relevance.needs_ai_context("算法工程师"))
-        self.assertFalse(job_relevance.needs_ai_context("Java开发工程师"))
-        self.assertFalse(job_relevance.needs_ai_context("安卓开发工程师"))
-        self.assertTrue(job_relevance.needs_ai_context("大模型算法工程师"))  # 含泛岗位词「算法工程师」
-
-    def test_jd_signal_and_exempt(self):
-        self.assertTrue(job_relevance.jd_has_ai_signal("负责 RAG 与 Agent 应用开发"))
-        self.assertFalse(job_relevance.jd_has_ai_signal("负责后端接口开发"))
-        self.assertTrue(job_relevance.should_exempt_for_jd_confirm("岗位标题未命中投递方向"))
-        self.assertFalse(job_relevance.should_exempt_for_jd_confirm("岗位方向无关【销售】"))
-
 
 class ActivityFreshnessTest(unittest.TestCase):
     def test_levels(self):

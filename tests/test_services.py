@@ -441,12 +441,33 @@ class LocalFilterServiceTest(_BaseCase):
         svc = LocalFilterService()
         svc.ensure_table_exists()
         data = svc.get()
-        self.assertEqual(1, data["relevance"])
-        self.assertEqual("Agent,智能体,大模型,LLM,RAG,AI应用", data["relevanceInclude"])
+        self.assertEqual(0, data["relevance"])
+        self.assertEqual("", data["relevanceInclude"])
         saved = svc.save({"degree": "本科", "salaryMin": 15, "salaryMax": 30, "relevance": 1})
         self.assertEqual("本科", svc.get()["degree"])
         self.assertEqual(15, svc.get()["salaryMin"])
         self.assertEqual(["本科", "5000-9999人", "不限"], LocalFilterService.split("本科,5000-10000人,不限"))
+
+    def test_legacy_default_directions_migrated_to_unlimited(self):
+        svc = LocalFilterService()
+        svc.ensure_table_exists()
+        db.execute(
+            "UPDATE local_filter_config SET relevance=1, relevance_include=? WHERE id=1",
+            ("Agent,智能体,大模型,LLM,RAG,AI应用",),
+        )
+        svc.ensure_table_exists()
+        data = svc.get()
+        self.assertEqual(0, data["relevance"])
+        self.assertEqual("", data["relevanceInclude"])
+        # 用户自定义方向词不会被迁移清掉
+        db.execute(
+            "UPDATE local_filter_config SET relevance=1, relevance_include=? WHERE id=1",
+            ("Python,后端",),
+        )
+        svc.ensure_table_exists()
+        data = svc.get()
+        self.assertEqual(1, data["relevance"])
+        self.assertEqual("Python,后端", data["relevanceInclude"])
 
 
 if __name__ == "__main__":

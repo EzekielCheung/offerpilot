@@ -990,7 +990,6 @@ class ZhiLian:
 
                     ai_ready = self._ai_match_ready()
                     relevance_skip = None
-                    need_jd_confirm = False
                     if ai_ready:
                         # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：
                         # 学历 / 薪资完全不满足本地判定配置时不必点开详情、也不必调 LLM。
@@ -1021,11 +1020,6 @@ class ZhiLian:
                                 job_title,
                                 LocalFilterService.split(zlf.get("relevanceInclude")),
                             )
-                        # 泛技术岗 JD 二次确认（2026-12-04）：标题看不出是不是 AI 岗时，
-                        # 先不在这里判死，等详情面板加载后读 JD 正文再定。
-                        need_jd_confirm = job_relevance.needs_ai_context(job_title)
-                        if need_jd_confirm and job_relevance.should_exempt_for_jd_confirm(relevance_skip):
-                            relevance_skip = None
                         if relevance_skip is not None:
                             log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, relevance_skip)
                             self._mark_seen(job_title, company_name, relevance_skip, location)
@@ -1176,8 +1170,6 @@ class ZhiLian:
                                 if cfg_activity is not None and str(cfg_activity).strip() != "":
                                     if not self.matches_activity_filter(self.read_publisher_activity()):
                                         legacy_skip = "活跃度不达标"
-                            if legacy_skip is None and job_relevance.needs_ai_context(job_title):
-                                legacy_skip = self.jd_confirm_skip_reason(jd_text)
                             if legacy_skip is not None:
                                 log.info("岗位【%s】/公司【%s】%s，跳过", job_title, company_name, legacy_skip)
                                 self._mark_seen(job_title, company_name, legacy_skip, location)
@@ -1201,22 +1193,6 @@ class ZhiLian:
                             )
                             self._mark_seen(job_title, company_name, "活跃度不达标", location)
                             if self.abandon_slide(miss_streak, end, keyword, i, "活跃度不达标"):
-                                return end
-                            continue
-
-                    # 泛技术岗 JD 二次确认（仅 AI 未就绪时走本地规则）
-                    if not ai_ready and need_jd_confirm:
-                        jd_text = self.read_job_description()
-                        jd_skip = self.jd_confirm_skip_reason(jd_text)
-                        if jd_skip is not None:
-                            log.info(
-                                "岗位【%s】泛技术岗%s，跳过（JD 长度 %d）",
-                                job_title,
-                                "但读不到 JD 正文" if jd_skip == "JD正文读取失败" else "但 JD 无 AI 信号",
-                                0 if jd_text is None else len(jd_text),
-                            )
-                            self._mark_seen(job_title, company_name, jd_skip, location)
-                            if self.abandon_slide(miss_streak, end, keyword, i, jd_skip):
                                 return end
                             continue
 
@@ -1494,21 +1470,8 @@ class ZhiLian:
                     pass
         return "".join(sb)
 
-    @staticmethod
-    def jd_confirm_skip_reason(jd_text: Optional[str]) -> Optional[str]:
-        """泛技术岗 JD 二次确认的判定结果（2026-12-17：空正文不再默认放行）。
-
-        :param jd_text: 详情区读到的 JD 正文
-        :return: None 表示通过（JD 含明确 AI 信号）；否则返回跳过原因
-        """
-        if jd_text is None or jd_text.strip() == "":
-            return "JD正文读取失败"
-        if not job_relevance.jd_has_ai_signal(jd_text):
-            return "JD无AI信号"
-        return None
-
     def read_job_description(self) -> str:
-        """读取详情面板里的职位描述正文（泛技术岗 JD 二次确认用）。"""
+        """读取详情面板里的职位描述正文（AI 匹配用）。"""
         return self.read_job_description_from(self.page)
 
     @staticmethod

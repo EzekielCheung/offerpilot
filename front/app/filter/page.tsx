@@ -102,8 +102,8 @@ export default function FilterPage() {
     salaryMin: null,
     salaryMax: null,
     activity: '',
-    relevance: 1,
-    relevanceInclude: 'Agent,智能体,大模型,LLM,RAG,AI应用',
+    relevance: 0,
+    relevanceInclude: '',
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -146,8 +146,8 @@ export default function FilterPage() {
             salaryMin: data.data.salaryMin ?? null,
             salaryMax: data.data.salaryMax ?? null,
             activity: data.data.activity || '',
-            relevance: data.data.relevance ?? 1,
-            relevanceInclude: data.data.relevanceInclude || 'Agent,智能体,大模型,LLM,RAG,AI应用',
+            relevance: data.data.relevance ?? 0,
+            relevanceInclude: data.data.relevanceInclude || '',
           })
         }
       } catch (e) {
@@ -350,7 +350,7 @@ export default function FilterPage() {
                       addDirection()
                     }
                   }}
-                  placeholder="输入方向词，如：大模型 / RAG / Agent"
+                  placeholder="输入方向词，如：Python / 后端 / 产品"
                 />
                 <Button
                   type="button"

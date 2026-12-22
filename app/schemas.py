@@ -361,8 +361,8 @@ def row_to_local_filter(row: dict[str, Any] | None) -> dict[str, Any]:
             "salaryMin": None,
             "salaryMax": None,
             "activity": None,
-            "relevance": 1,
-            "relevanceInclude": None,
+            "relevance": 0,
+            "relevanceInclude": "",
             "updatedAt": None,
         }
     return {
