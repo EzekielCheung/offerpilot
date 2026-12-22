@@ -1,6 +1,6 @@
 """平台运行状态的结构化存储（对应原 PlatformStateStore）。
 
-两张专表：platform_run_state（任务状态）、platform_ban（封禁冷却）。
+专表：platform_run_state（任务状态）、platform_ban（封禁冷却）、platform_cooldown（启停冷却）、platform_risk_state（账号级风控运行态）。
 """
 from __future__ import annotations
 
@@ -42,6 +42,10 @@ class PlatformStateStore:
         from app import deps
         return deps.get_config_service()
 
+    def resolve_scope(self, platform: str) -> str:
+        """返回 platform 当前账号作用域 key（供需要固定作用域的调用方使用）。"""
+        return self._scope(platform)
+
     def _scope(self, platform: str) -> str:
         if self._account_scope is not None:
             return self._account_scope.key(platform)
@@ -70,8 +74,16 @@ class PlatformStateStore:
                 "platform TEXT PRIMARY KEY, "
                 "last_start_at INTEGER NOT NULL DEFAULT 0, "
                 "last_finish_at INTEGER NOT NULL DEFAULT 0)", path=self._path())
+            # 账号级风控运行态：降速倍率、连续成功计数、最近 60 分钟投递时间戳
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS platform_risk_state ("
+                "platform TEXT PRIMARY KEY, "
+                "slowdown_factor REAL NOT NULL DEFAULT 1.0, "
+                "success_since_slowdown INTEGER NOT NULL DEFAULT 0, "
+                "delivery_timestamps TEXT NOT NULL DEFAULT '[]', "
+                "updated_at TEXT NOT NULL DEFAULT '')", path=self._path())
             self.migrate_legacy()
-            log.info("平台状态表已就绪（platform_run_state / platform_ban / platform_cooldown）")
+            log.info("平台状态表已就绪（platform_run_state / platform_ban / platform_cooldown / platform_risk_state）")
         except Exception as exc:
             log.warning("平台状态表初始化失败，沿用旧 config 存储: %s", exc)
 
@@ -132,6 +144,9 @@ class PlatformStateStore:
                 )
         except Exception as exc:
             log.debug("[%s] 读结构化任务状态失败: %s", platform, exc)
+        # 旧 config 兜底只对默认账号（scope == platform）生效，避免副号继承平台旧状态
+        if self._scope(platform) != platform:
+            return None
         raw = self._config().get_config_value(f"TASK_STATE_{platform}")
         if not raw or not raw.strip():
             return None
@@ -162,6 +177,9 @@ class PlatformStateStore:
                 return BanState(untilTs=_to_long(row.get("until_ts")), reason=str(row.get("reason") or ""))
         except Exception as exc:
             log.debug("[%s] 读结构化封禁冷却失败: %s", platform, exc)
+        # 旧 config 兜底只对默认账号生效，避免副号继承平台级旧封禁
+        if self._scope(platform) != platform:
+            return None
         raw = self._config().get_config_value(f"BAN_COOLDOWN_{platform}")
         if not raw or not raw.strip():
             return None
@@ -196,6 +214,51 @@ class PlatformStateStore:
         except Exception as exc:
             log.debug("[%s] 读结构化启停冷却失败: %s", platform, exc)
         return None
+
+
+    # ----- 账号级风控运行态（降速倍率 / 连续成功计数 / 最近小时投递时间戳） -----
+
+    def _risk_scope(self, platform: str, scope_key: Optional[str]) -> str:
+        return scope_key if scope_key is not None else self._scope(platform)
+
+    def save_risk_state(self, platform: str, slowdown_factor: float,
+                        success_since_slowdown: int, delivery_timestamps: list,
+                        scope_key: Optional[str] = None) -> None:
+        try:
+            import json as _json
+            import time as _time
+
+            db.execute(
+                "INSERT OR REPLACE INTO platform_risk_state"
+                "(platform,slowdown_factor,success_since_slowdown,delivery_timestamps,updated_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    self._risk_scope(platform, scope_key),
+                    float(slowdown_factor or 1.0),
+                    int(success_since_slowdown or 0),
+                    _json.dumps(list(delivery_timestamps or [])),
+                    str(int(_time.time() * 1000)),
+                ),
+                path=self._path())
+        except Exception as exc:
+            log.debug("[%s] 写账号级风控状态失败: %s", platform, exc)
+
+    def read_risk_state(self, platform: str, scope_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        try:
+            row = db.query_one(
+                "SELECT slowdown_factor,success_since_slowdown,delivery_timestamps "
+                "FROM platform_risk_state WHERE platform=?",
+                (self._risk_scope(platform, scope_key),), path=self._path())
+            if not row:
+                return None
+            return {
+                "slowdown_factor": float(row.get("slowdown_factor") or 1.0),
+                "success_since_slowdown": int(row.get("success_since_slowdown") or 0),
+                "delivery_timestamps": str(row.get("delivery_timestamps") or "[]"),
+            }
+        except Exception as exc:
+            log.debug("[%s] 读账号级风控状态失败: %s", platform, exc)
+            return None
 
 
 def _clamp(s: Optional[str]) -> str:

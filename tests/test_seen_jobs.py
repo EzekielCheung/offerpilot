@@ -168,6 +168,38 @@ class SeenJobServiceTest(unittest.TestCase):
         self.assertIn(cross_key("深圳", "岗位J", "公司J"), keys)
         self.assertNotIn(cross_key("深圳", "岗位K", "公司K"), keys)
 
+    def test_old_seen_record_without_city_backfilled_from_platform_table(self):
+        from app.services.seen_job_service import cross_key
+
+        db.execute(
+            "CREATE TABLE zhilian_data (job_title TEXT, company_name TEXT, location TEXT, delivery_status TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE liepin_data (job_title TEXT, comp_name TEXT, job_area TEXT, delivered INTEGER)"
+        )
+        db.execute(
+            "CREATE TABLE boss_data (job_name TEXT, company_name TEXT, location TEXT, delivery_status TEXT)"
+        )
+        db.execute("INSERT INTO zhilian_data VALUES ('岗位X', '公司X', '广州', '未投递')")
+        # 旧记录：只有标题和公司、没有城市
+        self.svc.mark_seen("boss", "enc-x", "岗位X", "公司X", "已判定")
+        keys = self.svc.list_cross_platform_keys(3)
+        self.assertIn(cross_key("广州", "岗位X", "公司X"), keys)
+
+        # 同一标题+公司在两个城市出现：无法唯一确定，不补齐（避免误杀）
+        db.execute("INSERT INTO zhilian_data VALUES ('岗位Y', '公司Y', '北京', '未投递')")
+        db.execute("INSERT INTO zhilian_data VALUES ('岗位Y', '公司Y', '上海', '未投递')")
+        self.svc.mark_seen("boss", "enc-y", "岗位Y", "公司Y", "已判定")
+        keys = self.svc.list_cross_platform_keys(3)
+        self.assertNotIn(cross_key("北京", "岗位Y", "公司Y"), keys)
+        self.assertNotIn(cross_key("上海", "岗位Y", "公司Y"), keys)
+
+    def test_mark_seen_without_city_keeps_existing_city(self):
+        self.svc.mark_seen("boss", "enc-z", "岗位Z", "公司Z", "已判定", "广州")
+        self.svc.mark_seen("boss", "enc-z", "岗位Z", "公司Z", "已投递", "")
+        row = db.query_one("SELECT city FROM seen_jobs WHERE platform='boss' AND job_key='enc-z'")
+        self.assertEqual("广州", row["city"])
+
     def test_cross_platform_check_methods(self):
         from app.services.seen_job_service import cross_key
         from app.workers.boss.boss import Boss

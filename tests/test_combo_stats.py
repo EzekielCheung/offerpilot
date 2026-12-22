@@ -50,6 +50,39 @@ class ComboStatsServiceTest(unittest.TestCase):
         combos = search_combos.expand(["A"], ["530"], [], [], [], [])
         self.assertEqual(["A"], [c.keyword for c in self.svc.order_combos("zhilian", combos)])
 
+    def test_explore_round_prioritizes_zero_output_combos(self):
+        # A 高产出；B 长期零产出（2 次）；D 一次零产出；C 未探索
+        self.svc.record("zhilian", "A", "530", 5)
+        self.svc.record("zhilian", "A", "530", 5)
+        self.svc.record("zhilian", "B", "530", 0)
+        self.svc.record("zhilian", "B", "530", 0)
+        self.svc.record("zhilian", "D", "530", 0)
+        combos = search_combos.expand(["C", "D", "B", "A"], ["530"], [], [], [], [])
+        normal = ["A", "C", "D", "B"]
+        for _ in range(4):
+            ordered = self.svc.order_combos("zhilian", combos)
+            self.assertEqual(normal, [c.keyword for c in ordered])
+        self.assertEqual(4, self.svc.current_round("zhilian"))
+        # 第 5 轮触发探索保底：长期零产出 B 优先，其次一次零产出 D
+        ordered = self.svc.order_combos("zhilian", combos)
+        self.assertEqual(["B", "D", "A", "C"], [c.keyword for c in ordered])
+        self.assertEqual(5, self.svc.current_round("zhilian"))
+        # 第 6 轮恢复正常排序；平台轮次独立
+        ordered = self.svc.order_combos("zhilian", combos)
+        self.assertEqual(normal, [c.keyword for c in ordered])
+        self.assertEqual(0, self.svc.current_round("boss"))
+
+    def test_explore_every_can_be_disabled(self):
+        svc = ComboStatsService(db_path=self._db, explore_every=0)
+        svc.ensure_tables()
+        svc.record("liepin", "A", "530", 5)
+        svc.record("liepin", "B", "530", 0)
+        svc.record("liepin", "B", "530", 0)
+        combos = search_combos.expand(["B", "A"], ["530"], [], [], [], [])
+        for _ in range(8):
+            ordered = svc.order_combos("liepin", combos)
+            self.assertEqual(["A", "B"], [c.keyword for c in ordered])
+
 
 if __name__ == "__main__":
     unittest.main()

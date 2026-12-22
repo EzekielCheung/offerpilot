@@ -343,11 +343,14 @@ class Liepin:
 
     def prepare(self) -> None:
         # 每轮用 config 表最新值重建风控参数，下一轮自动生效
+        snapshot = {}
         if self.risk_config is not None:
             try:
-                self.risk_guard = RiskGuard("liepin", "猎聘", self.risk_config.snapshot())
+                snapshot = self.risk_config.snapshot()
             except Exception as e:
                 log.warning("[猎聘] 读取风控配置失败，沿用默认风控参数: %s", e)
+        # 账号级风控状态（小时投递窗口 / 降速倍率）持久化，按当前账号作用域隔离
+        self.risk_guard = RiskGuard("liepin", "猎聘", snapshot, state_store=self._state_store())
         self.start_date = datetime.now()
         self.result_list.clear()
         # 复位扫描计数（防止实例复用累加上一轮数字）
@@ -803,6 +806,18 @@ class Liepin:
             return bool(k) and k in keys
         except Exception:
             return False
+
+    def _state_store(self):
+        """懒加载平台状态存储（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_platform_state_store", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_platform_state_store()
+            except Exception:
+                svc = None
+            self._platform_state_store = svc
+        return svc
 
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""

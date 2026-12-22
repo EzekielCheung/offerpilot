@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import time
@@ -138,10 +139,14 @@ class RiskGuard:
     NORMAL_HOST_MARKS = {"liepin": "liepin.com", "boss": "zhipin.com", "zhilian": "zhaopin.com"}
     NEW_TAB_DETECT_AFTER_MS = 3_000
 
-    def __init__(self, platform: str, platform_name: str, cfg: Optional[dict] = None):
+    def __init__(self, platform: str, platform_name: str, cfg: Optional[dict] = None,
+                 state_store=None):
         self.platform = platform
         self.platform_name = platform_name
         cfg = cfg or {}
+        # 账号级风控运行态持久化（按 platform 作用域隔离；不传则退化为纯内存）
+        self._state_store = state_store
+        self._state_scope_key: Optional[str] = None
 
         prof = self.STANDARD_PLATFORM_DEFAULTS.get(platform, {})
         self.job_wait_min = _long(cfg, KEY_JOB_WAIT_MIN, prof.get("job_min", self.JOB_WAIT_MIN_MS))
@@ -193,6 +198,59 @@ class RiskGuard:
         self._last_humanize_at = 0.0
         # 环节耗时统计（秒），供每轮结束输出
         self.timings: Dict[str, float] = {}
+        # 从账号级存储加载历史状态（降速倍率 / 小时投递时间戳），切换账号互不影响
+        self._load_persisted_state()
+
+    # ---------- 账号级风控状态持久化 ----------
+    def _load_persisted_state(self) -> None:
+        store = self._state_store
+        if store is None:
+            return
+        try:
+            self._state_scope_key = store.resolve_scope(self.platform)
+            row = store.read_risk_state(self.platform, scope_key=self._state_scope_key)
+            if not row:
+                return
+            factor = float(row.get("slowdown_factor") or 1.0)
+            self.slowdown_factor = min(self.SLOWDOWN_MAX_FACTOR, max(1.0, factor))
+            self._success_since_slowdown = max(0, int(row.get("success_since_slowdown") or 0))
+            raw = row.get("delivery_timestamps") or "[]"
+            try:
+                items = json.loads(raw) if isinstance(raw, str) else list(raw)
+            except Exception:
+                items = []
+            cutoff = time.time() - 3600.0
+            self.delivery_timestamps = deque(
+                float(t) for t in (items or []) if isinstance(t, (int, float)) and float(t) >= cutoff
+            )
+        except Exception as exc:
+            log.debug("[%s] 加载账号级风控状态失败（忽略）: %s", self.platform, exc)
+
+    def _persist_state(self) -> None:
+        store = self._state_store
+        if store is None:
+            return
+        try:
+            self._prune_delivery_timestamps()
+            store.save_risk_state(
+                self.platform,
+                self.slowdown_factor,
+                self._success_since_slowdown,
+                list(self.delivery_timestamps),
+                scope_key=self._state_scope_key,
+            )
+        except Exception as exc:
+            log.debug("[%s] 保存账号级风控状态失败（忽略）: %s", self.platform, exc)
+
+    def _prune_delivery_timestamps(self, now: Optional[float] = None) -> None:
+        cutoff = (time.time() if now is None else now) - 3600.0
+        while self.delivery_timestamps and self.delivery_timestamps[0] < cutoff:
+            self.delivery_timestamps.popleft()
+
+    def recent_delivery_count(self, now: Optional[float] = None) -> int:
+        """最近 60 分钟投递次数（账号级，跨轮累计）。"""
+        self._prune_delivery_timestamps(now)
+        return len(self.delivery_timestamps)
 
     # ---------- 回调 ----------
     def set_heartbeat(self, heartbeat: Optional[Callable[[], None]]) -> None:
@@ -255,9 +313,7 @@ class RiskGuard:
 
         # 2) 滑动窗口小时配额：最近 60 分钟投递数达到上限
         now = time.time()
-        cutoff = now - 3600.0
-        while self.delivery_timestamps and self.delivery_timestamps[0] < cutoff:
-            self.delivery_timestamps.popleft()
+        self._prune_delivery_timestamps(now)
         last_hour = len(self.delivery_timestamps)
         if self.hourly_quota > 0 and last_hour >= self.hourly_quota:
             if not self.hourly_quota_hit:
@@ -305,15 +361,17 @@ class RiskGuard:
 
     # ---------- 计数 ----------
     def reset(self) -> None:
+        """复位本次运行计数。
+
+        注意：小时投递时间戳与降速倍率属于账号级风控状态（跨轮保留、按账号隔离），
+        这里不清空，避免同一账号每轮开始就绕过小时上限/降速。
+        """
         self.delivered = 0
         self.consecutive_failures = 0
         self._fail_backoff_level = 0
-        self.delivery_timestamps.clear()
         self.hourly_quota_hit = False
         self.quiet_hours_hit = False
         self.round_time_hit = False
-        self.slowdown_factor = 1.0
-        self._success_since_slowdown = 0
         self.timings = {}
 
     def delivered_count(self) -> int:
@@ -350,11 +408,13 @@ class RiskGuard:
                 self._success_since_slowdown = 0
                 self.slowdown_factor = max(1.0, self.slowdown_factor * self.SLOWDOWN_RECOVER_STEP)
                 log.info("[%s] 连续投递成功，降速倍率回落至 %.2f", self.platform, self.slowdown_factor)
+        self._persist_state()
 
     def note_verify_hit(self) -> None:
         """验证页命中后自适应降速：后续岗位间隔放大，避免短时间内再次触发风控。"""
         self._success_since_slowdown = 0
         self.slowdown_factor = min(self.SLOWDOWN_MAX_FACTOR, self.slowdown_factor * self.SLOWDOWN_STEP)
+        self._persist_state()
         log.warning(
             "[%s] 命中风控验证，后续岗位间隔放大至 %.2f 倍",
             self.platform,

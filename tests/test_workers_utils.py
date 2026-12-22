@@ -261,6 +261,18 @@ class RiskGuardTest(unittest.TestCase):
         # started_at_ms 为 0 时不做时长判断（兼容未设置开始时间的调用方）
         self.assertIsNone(guard.check_protective_limits(0))
 
+    def test_boss_hourly_quota_uses_risk_guard_account_window(self):
+        from app.workers.boss.boss import Boss
+
+        obj = object.__new__(Boss)
+        guard = RiskGuard("boss", "Boss直聘")
+        obj.risk_guard = guard
+        obj._hourly_quota_hit = False
+        guard.recent_delivery_count = lambda now=None: 39
+        self.assertFalse(obj._hourly_quota_reached())
+        guard.recent_delivery_count = lambda now=None: 40
+        self.assertTrue(obj._hourly_quota_reached())
+
     def test_verify_hit_slowdown_and_recovery(self):
         guard = RiskGuard("liepin", "猎聘")
         self.assertEqual(1.0, guard.slowdown_factor)

@@ -253,11 +253,14 @@ class ZhiLian:
     def prepare(self) -> None:
         """准备工作：加载配置、初始化数据。"""
         # 每轮用 config 表最新值重建风控参数，下一轮自动生效
+        snapshot = {}
         if self.risk_config is not None:
             try:
-                self.risk_guard = RiskGuard("zhilian", "智联招聘", self.risk_config.snapshot())
+                snapshot = self.risk_config.snapshot()
             except Exception as e:
                 log.warning("[智联] 读取风控配置失败，沿用默认风控参数: %s", e)
+        # 账号级风控状态（小时投递窗口 / 降速倍率）持久化，按当前账号作用域隔离
+        self.risk_guard = RiskGuard("zhilian", "智联招聘", snapshot, state_store=self._state_store())
         log.info("智联招聘准备工作开始...")
         self.result_list.clear()
         self.is_limit = False
@@ -1891,6 +1894,18 @@ class ZhiLian:
         if t != "" and c != "":
             self.judged_skip_keys.add(t + "\u0001" + c)
         self._mark_seen(job_title, company_name, "AI已判定", city or "")
+
+    def _state_store(self):
+        """懒加载平台状态存储（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_platform_state_store", None)
+        if svc is None:
+            try:
+                from app import deps
+                svc = deps.get_platform_state_store()
+            except Exception:
+                svc = None
+            self._platform_state_store = svc
+        return svc
 
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""

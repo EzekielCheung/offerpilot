@@ -20,7 +20,7 @@ from collections import deque
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import quote_plus
 
 from patchright.sync_api import Error as PlaywrightError
@@ -235,7 +235,6 @@ class Boss:
         self._account_blocked_url = ""
         self._account_blocked_until = 0
         self._delivered_this_run = 0
-        self._delivery_timestamps: Deque[int] = deque()
         self._quota_probe_tick = 0
         self._quota_drift_detected = False
         self._daily_limit_reached = False
@@ -318,12 +317,16 @@ class Boss:
         self._local_filter_snapshot = None
         self._ai_ready_cache = None
         # 每轮用 config 表最新值重建风控参数：下一轮自动热更新
+        snapshot = {}
         if self.risk_config is not None:
             try:
                 snapshot = self.risk_config.snapshot()
             except Exception:
                 snapshot = {}
-            self.risk_guard = RiskGuard("boss", "Boss直聘", snapshot)
+        # 账号级风控状态（小时投递窗口 / 降速倍率）持久化，按当前账号作用域隔离
+        self.risk_guard = RiskGuard(
+            "boss", "Boss直聘", snapshot, state_store=self._state_store()
+        )
         # 风控等待（退避/过验证/批次休整）期间也要打心跳，否则会被卡死看门狗误判
         self.risk_guard.set_heartbeat(
             lambda: self.playwright_manager.heartbeat("boss") if self.playwright_manager is not None else None
@@ -1978,6 +1981,19 @@ class Boss:
             self._judged_skip_ids.add(encrypt_id.strip())
             self._mark_seen(encrypt_id, job_title or "", company_name or "", "已判定", city or "")
 
+    def _state_store(self):
+        """懒加载平台状态存储（测试裸对象/未初始化场景返回 None）。"""
+        svc = getattr(self, "_platform_state_store", None)
+        if svc is None:
+            try:
+                from app import deps
+
+                svc = deps.get_platform_state_store()
+            except Exception:
+                svc = None
+            self._platform_state_store = svc
+        return svc
+
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
         svc = getattr(self, "_seen_job_service", None)
@@ -2479,7 +2495,6 @@ class Boss:
                     job.jobName,
                     job.salary,
                 )
-            self._delivery_timestamps.append(int(_now_ms()))
             return True
         except Exception as e:
             log.warn("更新投递状态为%s失败：%s", target_status, e)
@@ -3029,11 +3044,8 @@ class Boss:
             log.debug("额度校准读取失败（忽略）：%s", e)
 
     def _hourly_quota_reached(self) -> bool:
-        """滑动窗口小时配额：最近 60 分钟投递数达到上限。"""
-        hour_ago = int(_now_ms()) - 3_600_000
-        while self._delivery_timestamps and self._delivery_timestamps[0] < hour_ago:
-            self._delivery_timestamps.popleft()
-        last_hour = len(self._delivery_timestamps)
+        """滑动窗口小时配额：最近 60 分钟投递数达到上限（账号级，跨轮累计）。"""
+        last_hour = self.risk_guard.recent_delivery_count()
         if last_hour >= self.HOURLY_DELIVERY_QUOTA:
             if not self._hourly_quota_hit:
                 self._hourly_quota_hit = True

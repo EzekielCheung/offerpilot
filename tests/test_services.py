@@ -112,6 +112,65 @@ class AccountServiceTest(_BaseCase):
         self.account_service.activate(default_id)
         self.assertIsNone(store.read_ban("boss"))
 
+    def test_risk_guard_state_is_account_scoped(self):
+        from app.workers.utils.risk_guard import RiskGuard
+
+        default_id = self.account_service.get_active("liepin")["id"]
+        scope = AccountScope(self.account_service)
+        store = PlatformStateStore(config_service=None, account_scope=scope)
+        store.init()
+
+        guard = RiskGuard("liepin", "猎聘", state_store=store)
+        self.assertEqual(1.0, guard.slowdown_factor)
+        guard.note_verify_hit()
+        guard.on_delivered()
+        guard.on_delivered()
+        self.assertAlmostEqual(1.25, guard.slowdown_factor)
+        self.assertEqual(2, guard.recent_delivery_count())
+
+        # 同一账号新一轮：降速倍率与小时窗口都从账号级状态恢复
+        fresh = RiskGuard("liepin", "猎聘", state_store=store)
+        self.assertAlmostEqual(1.25, fresh.slowdown_factor)
+        self.assertEqual(2, fresh.recent_delivery_count())
+        fresh.reset()
+        self.assertAlmostEqual(1.25, fresh.slowdown_factor)
+        self.assertEqual(2, fresh.recent_delivery_count())
+
+        # 切换副号：状态完全独立，不被默认号的验证降速/小时窗口影响
+        second = self.account_service.create("liepin", "猎聘副号", "", "")
+        self.account_service.activate(second["id"])
+        other = RiskGuard("liepin", "猎聘", state_store=store)
+        self.assertEqual(1.0, other.slowdown_factor)
+        self.assertEqual(0, other.recent_delivery_count())
+        other.note_verify_hit()
+        other.note_verify_hit()
+        self.assertAlmostEqual(1.5625, other.slowdown_factor)
+
+        # 切回默认号：仍是默认号自己的状态
+        self.account_service.activate(default_id)
+        back = RiskGuard("liepin", "猎聘", state_store=store)
+        self.assertAlmostEqual(1.25, back.slowdown_factor)
+        self.assertEqual(2, back.recent_delivery_count())
+
+    def test_legacy_ban_fallback_not_inherited_by_second_account(self):
+        default_id = self.account_service.get_active("boss")["id"]
+        scope = AccountScope(self.account_service)
+        store = PlatformStateStore(config_service=None, account_scope=scope)
+        store.init()
+        until = int(time.time() * 1000) + 60_000
+        db.execute(
+            "INSERT INTO config(config_key, config_value) VALUES('BAN_COOLDOWN_boss', ?)",
+            (f"{until}|旧平台封禁",),
+        )
+        # 默认账号可读到旧 config 兜底
+        self.assertIsNotNone(store.read_ban("boss"))
+        # 副号不应继承旧平台级封禁
+        second = self.account_service.create("boss", "Boss副号", "", "")
+        self.account_service.activate(second["id"])
+        self.assertIsNone(store.read_ban("boss"))
+        self.account_service.activate(default_id)
+        self.assertIsNotNone(store.read_ban("boss"))
+
     def test_ban_cooldown_memory_is_account_scoped(self):
         default_id = self.account_service.get_active("boss")["id"]
         scope = AccountScope(self.account_service)
