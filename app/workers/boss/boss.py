@@ -253,6 +253,8 @@ class Boss:
         self._chatted_encrypt_ids: Optional[Set[str]] = None
         # 已判定跳过岗位的 encryptId 集合（跨轮从 job_evaluation 加载，本轮新判定的补进来）
         self._judged_skip_ids: Optional[Set[str]] = None
+        # 跨平台统一去重键（归一化的「标题\u0001公司」）：其他平台已投递/最近已见的岗位
+        self._cross_seen_keys: Optional[Set[str]] = None
         self._pre_skipped_already_chat = 0
 
         # 本地判定配置快照（一轮内不变）
@@ -349,6 +351,16 @@ class Boss:
             log.debug("Boss 加载已判定跳过集合失败（忽略）：%s", e)
             if self._judged_skip_ids is None:
                 self._judged_skip_ids = set()
+        # 2026-12-22：跨平台统一去重（其他平台已投递 + 最近已见，归一化「标题\u0001公司」）
+        try:
+            svc = self._seen_svc()
+            self._cross_seen_keys = (
+                set(svc.list_cross_platform_keys(self.SEEN_SKIP_DAYS) or set()) if svc else set()
+            )
+            log.info("Boss 已加载 %d 条跨平台已投递/最近已见岗位用于去重", len(self._cross_seen_keys))
+        except Exception as e:
+            log.debug("Boss 加载跨平台去重集合失败（忽略）：%s", e)
+            self._cross_seen_keys = set()
         # 调整 boss_data 表结构：将 encrypt_id、encrypt_user_id 前置
         try:
             self.boss_service.ensure_boss_data_column_order()
@@ -1053,11 +1065,23 @@ class Boss:
                         )
                         i += 1
                         continue
+                    # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复判定/投递
+                    if self._is_cross_seen(job_name, boss_company):
+                        log.info(
+                            "跨平台已投递/已见，跳过 | 公司：%s | 岗位：%s",
+                            _jstr(boss_company),
+                            _jstr(job_name),
+                        )
+                        self._mark_seen(
+                            job_encrypt_id, job_name or "", boss_company or "", "跨平台去重"
+                        )
+                        i += 1
+                        continue
                     # AI 判定模式下仍保留确定性硬过滤（2026-12-22）：学历/经验/企业规模/薪资完全不满足配置时跳过
                     if ai_ready:
                         hard_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
                         if hard_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id)
+                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
                             log.info(
                                 "被过滤（AI模式硬过滤）：%s | 公司：%s | 岗位：%s",
                                 hard_skip,
@@ -1095,7 +1119,7 @@ class Boss:
                         match_result = self._evaluate_ai_match(match_job)
                         decision = match_result.get("decision")
                     if decision == "pending":
-                        self._remember_judged_skip(job_encrypt_id)
+                        self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
                         log.info(
                             "AI匹配进入待投递区（综合 %.1f 分）| 公司：%s | 岗位：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1105,7 +1129,7 @@ class Boss:
                         i += 1
                         continue
                     if decision == "skip":
-                        self._remember_judged_skip(job_encrypt_id)
+                        self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
                         log.info(
                             "AI匹配跳过（综合 %.1f 分）| 公司：%s | 岗位：%s | 原因：%s",
                             float((match_result or {}).get("finalScore") or 0.0),
@@ -1119,7 +1143,7 @@ class Boss:
                         # 本地判定（学历 / 经验 / 企业规模 / 薪资）兜底
                         local_skip = self.local_filter_skip_reason(job_salary, job_deg, job_exp, job_scale)
                         if local_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id)
+                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 local_skip,
@@ -1138,7 +1162,7 @@ class Boss:
                                 LocalFilterService.split(blf.get("relevanceInclude")),
                             )
                         if relevance_skip is not None:
-                            self._remember_judged_skip(job_encrypt_id)
+                            self._remember_judged_skip(job_encrypt_id, job_name or "", boss_company or "")
                             log.info(
                                 "被过滤：%s | 公司：%s | 岗位：%s",
                                 relevance_skip,
@@ -1905,13 +1929,31 @@ class Boss:
             return False
         return encrypt_id.strip() in ids
 
-    def _remember_judged_skip(self, encrypt_id: Optional[str]) -> None:
-        """把刚被 AI 判定跳过/待定的岗位记入本轮集合（后续关键词不再重复评估）。"""
+    def _is_cross_seen(self, job_title: Optional[str], company_name: Optional[str]) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\u0001公司」）。"""
+        keys = getattr(self, "_cross_seen_keys", None)
+        if not keys:
+            return False
+        try:
+            from app.services.seen_job_service import cross_key
+
+            k = cross_key(job_title, company_name)
+            return bool(k) and k in keys
+        except Exception:
+            return False
+
+    def _remember_judged_skip(
+        self, encrypt_id: Optional[str], job_title: str = "", company_name: str = ""
+    ) -> None:
+        """把刚被 AI 判定跳过/待定的岗位记入本轮集合（后续关键词不再重复评估）。
+
+        同时带上标题/公司写入 recently-seen，供其他平台跨平台去重。
+        """
         if getattr(self, "_judged_skip_ids", None) is None:
             self._judged_skip_ids = set()
         if encrypt_id and encrypt_id.strip():
             self._judged_skip_ids.add(encrypt_id.strip())
-            self._mark_seen(encrypt_id, reason="已判定")
+            self._mark_seen(encrypt_id, job_title or "", company_name or "", "已判定")
 
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""

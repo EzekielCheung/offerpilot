@@ -155,6 +155,8 @@ class ZhiLian:
         self.delivered_keys: Optional[set] = None
         # 「已判定跳过」岗位的标题+公司集合（清洗过空白，键同 delivered_keys）；None = 还没加载
         self.judged_skip_keys: Optional[set] = None
+        # 跨平台统一去重键（归一化的「标题\u0001公司」）：其他平台已投递/最近已见的岗位
+        self.cross_seen_keys: Optional[set] = None
         # 本次运行因为「库里已投递」而跳过的卡片数
         self.already_delivered_skips: int = 0
         # 本轮提前收尾原因（静默时段 / 小时上限 / 单轮超时），供 service 收尾文案使用
@@ -292,6 +294,14 @@ class ZhiLian:
                 log.debug("[智联] 加载最近已见岗位失败（忽略）：%s", e)
             self.judged_skip_keys = keys
             log.info("[智联] 已加载 %d 条已判定跳过/最近已见岗位用于去重", len(keys))
+        # 2026-12-22：跨平台统一去重（其他平台已投递 + 最近已见，归一化「标题\u0001公司」）
+        try:
+            svc = self._seen_svc()
+            self.cross_seen_keys = set(svc.list_cross_platform_keys(self.SEEN_SKIP_DAYS) or set()) if svc else set()
+            log.info("[智联] 已加载 %d 条跨平台已投递/最近已见岗位用于去重", len(self.cross_seen_keys))
+        except Exception as e:
+            log.debug("[智联] 加载跨平台去重集合失败（忽略）：%s", e)
+            self.cross_seen_keys = set()
         # 去重集合的加载：每轮一次全表查询（库里 ~1000 行，毫秒级），
         # 相对一轮几分钟的投递完全可忽略，因此不额外做跨轮缓存。
         # 注意：本轮新投出去的岗位会在 mark_delivered 里补进集合，
@@ -944,6 +954,17 @@ class ZhiLian:
                     if self.is_judged_skip(job_title, company_name):
                         log.debug("岗位【%s】/公司【%s】此前已判定跳过，跳过", job_title, company_name)
                         if self.abandon_slide(miss_streak, end, keyword, i, "此前已判定跳过"):
+                            return end
+                        continue
+
+                    # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复投递
+                    if self.is_cross_seen(job_title, company_name):
+                        log.info(
+                            "岗位【%s】/公司【%s】在其他平台已投递或最近已见，跳过",
+                            job_title, company_name,
+                        )
+                        self._mark_seen(job_title, company_name, "跨平台去重")
+                        if self.abandon_slide(miss_streak, end, keyword, i, "跨平台已投递/已见"):
                             return end
                         continue
 
@@ -1844,6 +1865,18 @@ class ZhiLian:
         if t == "" or c == "":
             return False
         return (t + "\u0001" + c) in keys
+
+    def is_cross_seen(self, job_title: Optional[str], company_name: Optional[str]) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\\u0001公司」）。"""
+        keys = getattr(self, "cross_seen_keys", None)
+        if not keys:
+            return False
+        try:
+            from app.services.seen_job_service import cross_key
+            k = cross_key(job_title, company_name)
+            return bool(k) and k in keys
+        except Exception:
+            return False
 
     def remember_judged(self, job_title: Optional[str], company_name: Optional[str]) -> None:
         """把刚被 AI 判定跳过/待定的岗位记入本轮已判定集合（后续组合不再重复评估）。"""

@@ -370,6 +370,15 @@ class Liepin:
         self.black_cache = {}
         self.local_filter_snapshot = None
         self._ai_ready_cache = None
+        # 2026-12-22：跨平台统一去重（其他平台已投递 + 最近已见，归一化「标题\u0001公司」）
+        try:
+            svc = self._seen_svc()
+            self.cross_seen_keys = (
+                set(svc.list_cross_platform_keys(self.SEEN_SKIP_DAYS) or set()) if svc else set()
+            )
+        except Exception as e:
+            log.debug("[猎聘] 加载跨平台去重集合失败（忽略）：%s", e)
+            self.cross_seen_keys = set()
 
         # 已判定集合：优先用 JobService 注入的跨轮共享实例（一轮跑完不清空），
         # 没有注入时退化为只加载"已投递"集合。
@@ -783,6 +792,18 @@ class Liepin:
         publish_time = _entity_field(entity, "jobPublishTime")
         return job_freshness.is_stale(publish_time, self.MAX_JOB_AGE_DAYS)
 
+    def is_cross_seen(self, job_title: Any, company_name: Any) -> bool:
+        """跨平台去重：该岗位是否在其他平台已投递或最近已见（归一化的「标题\\u0001公司」）。"""
+        keys = getattr(self, "cross_seen_keys", None)
+        if not keys:
+            return False
+        try:
+            from app.services.seen_job_service import cross_key
+            k = cross_key(job_title, company_name)
+            return bool(k) and k in keys
+        except Exception:
+            return False
+
     def _seen_svc(self):
         """懒加载已见岗位服务（测试裸对象/未初始化场景返回 None）。"""
         svc = getattr(self, "_seen_job_service", None)
@@ -860,15 +881,17 @@ class Liepin:
                     "已判定",
                 )
 
-    def mark_delivered_and_remember(self, job_id: Optional[int]) -> None:
-        """标记已投递 = 写库 + 记入已判定集合。"""
+    def mark_delivered_and_remember(
+        self, job_id: Optional[int], job_title: str = "", company_name: str = ""
+    ) -> None:
+        """标记已投递 = 写库 + 记入已判定集合（带上标题/公司供跨平台去重）。"""
         if job_id is None:
             return
         if self.liepin_service is not None:
             self.liepin_service.mark_delivered(job_id)
         if self.judged_job_ids is not None:
             self.judged_job_ids.add(job_id)
-        self._mark_seen(job_id, reason="已投递")
+        self._mark_seen(job_id, job_title or "", company_name or "", "已投递")
 
     # ==================== 页面存活与恢复 ====================
 
@@ -1638,6 +1661,18 @@ class Liepin:
                 # 每张进到这里的就是"扫到并做了判定"的岗位，先计数再判过滤
                 self.scanned_count += 1
 
+                # 跨平台去重（2026-12-22）：其他平台已投递或最近已见的岗位不再重复判定/投递
+                if self.is_cross_seen(
+                    _entity_field(api_entity, "jobTitle"), _entity_field(api_entity, "compName")
+                ):
+                    self.remember_judged(api_entity)
+                    log.info(
+                        "岗位【%s·%s】在其他平台已投递或最近已见，跳过",
+                        self.safe_text(_entity_field(api_entity, "compName")),
+                        self.safe_text(_entity_field(api_entity, "jobTitle")),
+                    )
+                    continue
+
                 # 新鲜度：站点没有"最新发布"排序，用列表接口的刷新时间本地过滤长期未刷新的岗位
                 if self.is_stale_job(api_entity):
                     self.remember_judged(api_entity)
@@ -1933,14 +1968,14 @@ class Liepin:
                     )
                     # 点击成功后标记为已投递
                     if job_id_for_update is not None:
-                        self.mark_delivered_and_remember(job_id_for_update)
+                        self.mark_delivered_and_remember(job_id_for_update, job_name, company_name)
 
                 except Exception as e:
                     log.error("点击按钮失败: %s", e)
             else:
                 # 如果按钮是"继续聊"，视为已投递
                 if button is not None and "继续聊" in button_text and job_id_for_update is not None:
-                    self.mark_delivered_and_remember(job_id_for_update)
+                    self.mark_delivered_and_remember(job_id_for_update, job_name, company_name)
                 if button is not None:
                     log.debug(
                         "跳过岗位（按钮文本不匹配）: 【%s】的【%s·%s】岗位，按钮文本: '%s'",

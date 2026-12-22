@@ -6,12 +6,29 @@
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from datetime import datetime, timedelta
-from typing import Iterable, Optional, Set
+from typing import Any, Iterable, Optional, Set
 
 from app import db
 
 log = logging.getLogger(__name__)
+
+
+def normalize_text(value: Any) -> str:
+    """归一化公司名 / 岗位名：NFKC 全半角统一 + 去掉所有空白 + 小写。"""
+    s = unicodedata.normalize("NFKC", str(value or ""))
+    return re.sub(r"\s+", "", s).lower()
+
+
+def cross_key(job_title: Optional[str], company_name: Optional[str]) -> str:
+    """跨平台统一去重键：归一化的「标题\\u0001公司」；任一侧为空返回空串。"""
+    t = normalize_text(job_title)
+    c = normalize_text(company_name)
+    if not t or not c:
+        return ""
+    return t + "\u0001" + c
 
 
 class SeenJobService:
@@ -80,3 +97,42 @@ class SeenJobService:
     def mark_seen_many(self, platform: str, keys: Iterable[str], skip_reason: str = "") -> None:
         for k in keys or []:
             self.mark_seen(platform, k, skip_reason=skip_reason)
+
+    def list_cross_platform_keys(self, days: float = 3.0) -> Set[str]:
+        """跨平台统一去重键集合（归一化的「标题\\u0001公司」）。
+
+        来源：
+        1) 最近 days 天内所有平台已见 / 已判定的岗位（seen_jobs 里带标题和公司的记录）；
+        2) 三平台已投递记录（历史已投递可能没有写入 seen_jobs，直接查各平台数据表）。
+        只返回同时能拿到标题和公司的记录；表不存在或查询失败时静默忽略。
+        """
+        keys: Set[str] = set()
+        # 1) 最近已见（所有平台，不区分 platform）
+        try:
+            since = (datetime.now() - timedelta(days=max(0.0, float(days)))).isoformat()
+            rows = db.query_all(
+                "SELECT job_title, company_name FROM seen_jobs WHERE last_seen_at >= ?",
+                (since,), path=self._path())
+            for r in rows or []:
+                k = cross_key(r.get("job_title"), r.get("company_name"))
+                if k:
+                    keys.add(k)
+        except Exception as exc:
+            log.debug("[已见岗位] 读取跨平台已见集合失败（忽略）: %s", exc)
+        # 2) 三平台已投递记录（不设时间窗口：已投递过就不再重复投）
+        sources = (
+            "SELECT job_title, company_name FROM zhilian_data WHERE delivery_status = '已投递'",
+            "SELECT job_title, comp_name AS company_name FROM liepin_data WHERE delivered = 1",
+            "SELECT job_name AS job_title, company_name FROM boss_data "
+            "WHERE delivery_status IN ('已投递', '重复沟通')",
+        )
+        for sql in sources:
+            try:
+                rows = db.query_all(sql, path=self._path())
+                for r in rows or []:
+                    k = cross_key(r.get("job_title"), r.get("company_name"))
+                    if k:
+                        keys.add(k)
+            except Exception as exc:
+                log.debug("[已见岗位] 读取跨平台已投递失败（忽略）: %s", exc)
+        return keys

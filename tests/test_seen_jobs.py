@@ -89,6 +89,92 @@ class SeenJobServiceTest(unittest.TestCase):
         db.execute("UPDATE seen_jobs SET last_seen_at=? WHERE platform='liepin' AND job_key='2002'", (old,))
         self.assertNotIn("2002", self.svc.list_recent_keys("liepin", 3))
 
+    def test_cross_key_normalization(self):
+        from app.services.seen_job_service import cross_key, normalize_text
+
+        self.assertEqual("python开发", normalize_text(" Python  开发 "))
+        self.assertEqual("python开发", normalize_text("Ｐｙｔｈｏｎ开发"))
+        self.assertEqual(normalize_text("岗位A"), normalize_text(" 岗位Ａ "))
+        # 任一侧为空返回空串
+        self.assertEqual("", cross_key("岗位A", ""))
+        self.assertEqual("", cross_key("", "公司A"))
+        self.assertEqual("", cross_key(None, "公司A"))
+        # 同一岗位不同平台写法（空白/全半角）得到相同 key
+        self.assertEqual(cross_key("Python 开发", "某某 科技"), cross_key("ｐｙｔｈｏｎ开发", "某某科技"))
+
+    def test_list_cross_platform_keys(self):
+        from app.services.seen_job_service import cross_key
+
+        # 1) seen_jobs 最近记录跨平台共享；超期不纳入；缺标题/公司的不纳入
+        self.svc.mark_seen("liepin", "3001", "岗位D", "公司D", "已判定")
+        self.svc.mark_seen("zhilian", "3002", "岗位E", "公司E", "已判定")
+        self.svc.mark_seen("boss", "enc-3", "", "公司F", "已判定")
+        old = (datetime.now() - timedelta(days=10)).isoformat()
+        db.execute("UPDATE seen_jobs SET last_seen_at=? WHERE job_key='3002'", (old,))
+
+        keys = self.svc.list_cross_platform_keys(3)
+        self.assertIn(cross_key("岗位D", "公司D"), keys)
+        self.assertNotIn(cross_key("岗位E", "公司E"), keys)
+        self.assertNotIn(cross_key("", "公司F"), keys)
+
+    def test_list_cross_platform_keys_includes_delivered_tables(self):
+        from app.services.seen_job_service import cross_key
+
+        db.execute(
+            "CREATE TABLE zhilian_data (job_title TEXT, company_name TEXT, delivery_status TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE liepin_data (job_title TEXT, comp_name TEXT, delivered INTEGER)"
+        )
+        db.execute(
+            "CREATE TABLE boss_data (job_name TEXT, company_name TEXT, delivery_status TEXT)"
+        )
+        db.execute(
+            "INSERT INTO zhilian_data VALUES ('岗位G', '公司G', '已投递')"
+        )
+        db.execute(
+            "INSERT INTO zhilian_data VALUES ('岗位H', '公司H', '未投递')"
+        )
+        db.execute(
+            "INSERT INTO liepin_data VALUES ('岗位I', '公司I', 1)"
+        )
+        db.execute(
+            "INSERT INTO boss_data VALUES ('岗位J', '公司J', '重复沟通')"
+        )
+        db.execute(
+            "INSERT INTO boss_data VALUES ('岗位K', '公司K', '未投递')"
+        )
+
+        keys = self.svc.list_cross_platform_keys(3)
+        self.assertIn(cross_key("岗位G", "公司G"), keys)
+        self.assertNotIn(cross_key("岗位H", "公司H"), keys)
+        self.assertIn(cross_key("岗位I", "公司I"), keys)
+        self.assertIn(cross_key("岗位J", "公司J"), keys)
+        self.assertNotIn(cross_key("岗位K", "公司K"), keys)
+
+    def test_cross_platform_check_methods(self):
+        from app.services.seen_job_service import cross_key
+        from app.workers.boss.boss import Boss
+        from app.workers.liepin.liepin import Liepin
+        from app.workers.zhilian.zhilian import ZhiLian
+
+        k = cross_key("岗位L", "公司L")
+        for cls, attr in ((Boss, "_cross_seen_keys"), (Liepin, "cross_seen_keys"), (ZhiLian, "cross_seen_keys")):
+            obj = object.__new__(cls)
+            if cls is Boss:
+                setattr(obj, attr, {k})
+                self.assertTrue(obj._is_cross_seen("岗位L", "公司L"))
+                self.assertFalse(obj._is_cross_seen("岗位M", "公司M"))
+            else:
+                setattr(obj, attr, {k})
+                self.assertTrue(obj.is_cross_seen("岗位L", "公司L"))
+                self.assertFalse(obj.is_cross_seen("岗位M", "公司M"))
+            # 空集合 / 未加载时放行
+            setattr(obj, attr, None)
+            self.assertFalse(
+                obj._is_cross_seen("岗位L", "公司L") if cls is Boss else obj.is_cross_seen("岗位L", "公司L")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
