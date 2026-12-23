@@ -53,6 +53,7 @@ from app.workers.service import reject_phrases
 from app.workers.utils import (
     account_block_guard,
     activity_freshness,
+    job_location,
     job_relevance,
     job_utils,
     local_filter_matcher,
@@ -987,8 +988,10 @@ class Boss:
                         except Exception:
                             pass
 
-                    # 地域原文采集（优先读卡片，详情作兜底）
-                    if self._area_filter_active(city_code) and (job_area_raw is None or not job_area_raw.strip()):
+                    # 地域原文采集（优先读卡片，详情作兜底）；区域过滤或城市白名单启用时都需要
+                    if (
+                        self._area_filter_active(city_code) or self._location_whitelist_active()
+                    ) and (job_area_raw is None or not job_area_raw.strip()):
                         card_area = self.safe_text(cards.nth(i), "span.company-location")
                         if card_area is not None and card_area.strip():
                             job_area_raw = card_area
@@ -1110,6 +1113,20 @@ class Boss:
                             )
                             i += 1
                             continue
+
+                    # 期望城市白名单（2026-12-23）：拦截搜索列表混入的异地岗位，
+                    # 不论当前搜索城市是什么、是否 AI 匹配，都必须在用户选择的城市内
+                    location_skip = self.location_skip_reason(job_city, job_area_raw)
+                    if location_skip is not None:
+                        log.info(
+                            "被过滤：%s | 公司：%s | 岗位：%s | 地域：%s",
+                            location_skip,
+                            _jstr(boss_company),
+                            _jstr(job_name),
+                            _jstr(job_area_raw or job_city),
+                        )
+                        i += 1
+                        continue
 
                     # 已判定跳过去重（2026-12-22）：此前 AI 判过 skip/pending 的岗位不再重复评估
                     if self._is_judged_skip(job_encrypt_id):
@@ -2743,6 +2760,15 @@ class Boss:
         return job_salary[0] > max_salary or job_salary[1] < mini_salary
 
     # ==================== 地域 / 停顿 ====================
+
+    def _location_whitelist_active(self) -> bool:
+        """是否启用期望城市白名单。"""
+        return bool(self.config is not None and self.config.city_names)
+
+    def location_skip_reason(self, job_city: Optional[str], job_area: Optional[str]) -> Optional[str]:
+        """岗位地域是否在配置的期望城市内；None 表示通过（或未配置城市）。"""
+        names = self.config.city_names if self.config is not None else None
+        return job_location.skip_reason(names, job_city, job_area)
 
     def _area_filter_active(self, city_code: Optional[str]) -> bool:
         """当前搜索城市是否要启用 areaFilter 地域白名单。"""

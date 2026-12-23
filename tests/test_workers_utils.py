@@ -5,7 +5,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from app.workers.utils import activity_freshness, job_relevance, local_filter_matcher, search_combos
+from app.workers.utils import activity_freshness, job_location, job_relevance, local_filter_matcher, search_combos
 from app.workers.utils.account_block_guard import (
     is_blocked_url, is_verify_url, parse_restore_time_from_text, short_url,
 )
@@ -370,6 +370,44 @@ class StartCooldownTest(unittest.TestCase):
             deps.reset()
             db.set_db_path(None)
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class JobLocationWhitelistTest(unittest.TestCase):
+    """期望城市白名单：拦截站点混入的异地岗位。"""
+
+    def test_city_match_and_mismatch(self):
+        allowed = ["北京", "天津", "石家庄"]
+        self.assertTrue(job_location.match_location(allowed, "北京", "北京 朝阳区"))
+        self.assertTrue(job_location.match_location(allowed, "石家庄", "石家庄 长安区农资大厦"))
+        skip = job_location.skip_reason(allowed, "唐山", "唐山 路北区")
+        self.assertIsNotNone(skip)
+        self.assertTrue(skip.startswith("地域"))
+
+    def test_city_substring_is_not_matched(self):
+        # 鞍山 不能误命中 马鞍山
+        self.assertFalse(job_location.match_location(["鞍山"], "马鞍山", "马鞍山 花山区"))
+        self.assertTrue(job_location.match_location(["鞍山"], "鞍山", "鞍山 铁东区"))
+
+    def test_city_suffix_and_delimiters(self):
+        self.assertTrue(job_location.match_location(["北京"], None, "北京-海淀区"))
+        self.assertTrue(job_location.match_location(["郑州"], None, "郑州 金水 祭城路"))
+        self.assertTrue(job_location.match_location(["北京市"], "北京", "北京 朝阳区"))
+        self.assertTrue(job_location.match_location(["上海"], "上海", ""))
+
+    def test_district_requires_area_text(self):
+        self.assertTrue(job_location.match_location(["容城县"], "保定", "保定 容城县容东片区"))
+        self.assertFalse(job_location.match_location(["容城县"], "保定", "保定 竞秀区"))
+        self.assertTrue(job_location.match_location(["容城县"], "保定", "保定 容城 容城镇"))
+        self.assertFalse(job_location.match_location(["容城县"], "石家庄", "石家庄 长安区"))
+
+    def test_unlimited_and_unknown_location(self):
+        # 未配置城市 = 不限，直接放行
+        self.assertTrue(job_location.match_location(None, "石家庄", "石家庄 长安区"))
+        self.assertTrue(job_location.match_location([], "石家庄", "石家庄 长安区"))
+        # 配置了城市但岗位地域完全缺失时严格不放行
+        self.assertFalse(job_location.match_location(["北京"], None, ""))
+        self.assertFalse(job_location.match_location(["北京"], "", ""))
+        self.assertIn("未知", job_location.skip_reason(["北京"], None, None))
 
 
 if __name__ == "__main__":

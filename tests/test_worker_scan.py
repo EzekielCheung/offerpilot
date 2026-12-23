@@ -10,11 +10,15 @@ from unittest import mock
 from app import db
 from app.services.combo_stats_service import ComboStatsService
 from app.services.seen_job_service import SeenJobService, cross_key
+
+from app.workers.boss.boss_config import BossConfig
+from app.workers.liepin.liepin_config import LiepinConfig
 from app.workers.boss.boss import Boss
 from app.workers.liepin.liepin import Liepin
 from app.workers.liepin.locators import JOB_CARDS, PAGINATION_BOX
 from app.workers.utils import search_combos
 from app.workers.zhilian.zhilian import ZhiLian
+from app.workers.zhilian.zhilian_config import ZhilianConfig
 
 
 class _FakeRiskGuard:
@@ -591,6 +595,60 @@ class WorkerCrossPlatformScanTest(unittest.TestCase):
         self.assertTrue(any("连续无产出" in str(m) for m in progress_messages))
         self.assertEqual(10, Boss.MAX_IDLE_JOBS)
         self.assertEqual(24, Boss.MAX_JOBS_PER_KEYWORD)
+
+
+class LocationWhitelistWorkerTest(unittest.TestCase):
+    """期望城市白名单在各平台 Worker 过滤入口的生效情况。"""
+
+    def test_boss_location_skip_reason(self):
+        obj = object.__new__(Boss)
+        obj.config = BossConfig(city_names=["北京", "保定", "容城县"])
+        self.assertIsNone(obj.location_skip_reason("北京", "北京 海淀区"))
+        self.assertIsNone(obj.location_skip_reason("保定", "保定 容城县容东片区"))
+        skip = obj.location_skip_reason("石家庄", "石家庄 长安区农资大厦")
+        self.assertIsNotNone(skip)
+        self.assertTrue(skip.startswith("地域"))
+        # 配置了区县但岗位只在保定其他区 → 只有在同时配置了保定时才放行
+        obj.config = BossConfig(city_names=["北京", "容城县"])
+        self.assertIsNotNone(obj.location_skip_reason("保定", "保定 竞秀区"))
+
+    def test_boss_location_skip_reason_falls_back_to_card_area(self):
+        # 详情接口没给地域时，job_area_raw 可能为空，只看 job_city 也要能判断
+        obj = object.__new__(Boss)
+        obj.config = BossConfig(city_names=["成都"])
+        self.assertIsNone(obj.location_skip_reason("成都", None))
+        self.assertIsNotNone(obj.location_skip_reason("石家庄", None))
+        # 未配置城市（不限）不拦截
+        obj.config = BossConfig(city_names=None)
+        self.assertIsNone(obj.location_skip_reason("石家庄", "石家庄 长安区"))
+
+    def test_liepin_multi_filter_rejects_other_city_and_not_pending(self):
+        obj = object.__new__(Liepin)
+        obj.config = LiepinConfig(city_names=["北京", "天津", "容城县"])
+        entity = {"jobArea": "石家庄-长安区", "jobTitle": "智能体工程师", "compName": "硕芯未来"}
+        reason = obj.multi_filter_skip_reason(entity, "530")
+        self.assertIsNotNone(reason)
+        self.assertTrue(reason.startswith("地域"))
+        # 地域不满足不进待投递区
+        self.assertFalse(Liepin._skip_should_pending(reason))
+        # 命中白名单的不返回地域原因（后续流程再判其他条件）
+        obj.black_cache = {}
+        obj.blacklist_service = None
+        obj._ai_ready_cache = True  # AI 就绪时过完黑名单即返回 None
+        glimpse = obj.multi_filter_skip_reason(
+            {"jobArea": "北京-海淀区", "jobTitle": "AI工程师", "compName": "某公司"}, "530"
+        )
+        self.assertIsNone(glimpse)
+
+    def test_zhilian_config_names_loaded(self):
+        obj = object.__new__(ZhiLian)
+        obj.config = ZhilianConfig(city_code="530,570", city_names=["北京", "容城县"])
+        self.assertTrue(obj.config.city_names)
+        # 白名单语义与 Boss/猎聘一致：容城县岗位通过，保定其他区不通过
+        from app.workers.utils import job_location
+        self.assertIsNone(job_location.skip_reason(obj.config.city_names, None, "北京 朝阳 建外"))
+        self.assertIsNone(job_location.skip_reason(obj.config.city_names, None, "保定 容城 容城镇"))
+        self.assertIsNotNone(job_location.skip_reason(obj.config.city_names, None, "保定 竞秀 东风"))
 
 
 if __name__ == "__main__":

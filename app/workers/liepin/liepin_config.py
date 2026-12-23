@@ -9,6 +9,8 @@ from typing import List, Optional
 class LiepinConfig:
     keywords: List[str] = field(default_factory=list)
     city_code: List[str] = field(default_factory=list)
+    # 期望城市/区县名称白名单（None/空 表示不限城市）；用于拦截站点混入的异地岗位
+    city_names: Optional[List[str]] = None
     area_filter: Optional[List[str]] = None
     area_filter_scope: Optional[List[str]] = None
     salary: str = ""

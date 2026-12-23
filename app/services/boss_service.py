@@ -320,6 +320,7 @@ class BossService:
             if resolved:
                 city_codes = resolved
         config.city_code = city_codes
+        config.city_names = self._resolve_city_whitelist(entity.get("cityCode"), city_codes)
         if area_filter:
             scope: List[str] = []
             for district in area_filter:
@@ -417,6 +418,30 @@ class BossService:
         if by_code and by_code.get("name") is not None:
             return by_code["name"]
         return first
+
+    def _resolve_city_whitelist(self, raw_city: Optional[str], city_codes: List[str]) -> Optional[List[str]]:
+        """把配置里的期望城市解析成名称白名单；不限/全国/空返回 None（不做白名单校验）。"""
+        if not raw_city or not str(raw_city).strip():
+            return None
+        if not city_codes or UNLIMITED_CODE in city_codes or NATIONWIDE_CITY_CODE in city_codes:
+            return None
+        names: List[str] = []
+        for token in self.parse_list_string(raw_city):
+            t = (token or "").strip()
+            if not t:
+                continue
+            if t in ("不限", "全国") or t in (UNLIMITED_CODE, NATIONWIDE_CITY_CODE):
+                return None
+            if t.isdigit():
+                name = DISTRICT_CODE_TO_NAME.get(t)
+                if name is None:
+                    opt = self.get_option_by_type_and_code("city", t)
+                    name = opt.get("name") if opt else None
+            else:
+                name = DISTRICT_CODE_TO_NAME.get(t, t)
+            if name and name != "不限" and name not in names:
+                names.append(name)
+        return names or None
 
     # ==================== 黑名单 ====================
 

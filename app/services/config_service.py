@@ -179,6 +179,24 @@ class ConfigService:
             config.area_filter_scope = ["140030"]
             log.info("猎聘城市含容城县，搜索改用保定 140030，并启用地域过滤 %s", lp_area_filter)
 
+        # 期望城市白名单（2026-12-23）：按配置原值解析成名称，不限/全国 → None
+        city_names: List[str] = []
+        if raw_city is not None and str(raw_city).strip():
+            raw = str(raw_city).strip().replace("，", ",")
+            if raw.startswith("[") and raw.endswith("]"):
+                raw = raw[1:-1]
+            for part in raw.split(","):
+                token = re_sub_quotes(part.strip())
+                if not token:
+                    continue
+                if token in ("不限", "全国", "0", "410"):
+                    city_names = []
+                    break
+                name = liepin_service.normalize_city_to_name(token)
+                if name and name not in ("不限", "全国") and name not in city_names:
+                    city_names.append(name)
+        config.city_names = city_names or None
+
         # 薪资代码
         salary_code = entity.get("salaryCode") if entity else None
         if salary_code is None or not str(salary_code).strip():

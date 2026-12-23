@@ -46,7 +46,7 @@ from app.workers.liepin.locators import (
     SUBSCRIBE_CLOSE_BTN,
 )
 from app.workers.service import reject_phrases
-from app.workers.utils import account_block_guard, job_freshness, job_relevance, local_filter_matcher, search_combos
+from app.workers.utils import account_block_guard, job_freshness, job_location, job_relevance, local_filter_matcher, search_combos
 from app.workers.utils.account_blocked import AccountBlockedException
 from app.workers.utils.playwright_util import human_mouse_move, sleep, sleep_ms
 from app.workers.utils.risk_guard import RiskGuard
@@ -1501,6 +1501,12 @@ class Liepin:
         ):
             area_text = "[" + ", ".join(str(x) for x in (self.config.area_filter or [])) + "]"
             return "地域【" + ("" if job_area is None else job_area) + "】不在指定范围" + area_text
+
+        # 期望城市白名单（2026-12-23）：拦截搜索结果混入的异地岗位；原因以「地域」开头，不进待投递区
+        if self.config is not None and self.config.city_names:
+            location_skip = job_location.skip_reason(self.config.city_names, None, job_area)
+            if location_skip is not None:
+                return location_skip
 
         # 黑名单（2026-12-09 修）：按类型分开匹配 —— 公司类只比公司名，岗位类只比岗位名
         job_title_for_black = "" if job_title is None else job_title

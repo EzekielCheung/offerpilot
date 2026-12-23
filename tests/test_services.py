@@ -360,6 +360,28 @@ class QuotaAndConfigTest(_BaseCase):
         self.assertEqual(1, row["allow_repeat_chat"])
         self.assertEqual("用户编辑的消息", row["repeat_chat_messages"])
 
+    def test_city_whitelist_names_for_three_platforms(self):
+        boss_svc = BossService(account_scope=AccountScope(deps.get_account_service()))
+        boss_svc.save_or_update_first_selective({"keywords": '["Agent"]', "cityCode": "[北京,容城县]"})
+        self.assertEqual(["北京", "容城县"], boss_svc.load_boss_config().city_names)
+
+        deps.get_liepin_service().save_or_update_first_selective({"keywords": '["Agent"]', "city": "上海,容城县"})
+        self.assertEqual(["上海", "容城县"], ConfigService().get_liepin_config().city_names)
+
+        deps.get_zhilian_service().save_or_update_first_selective({"keywords": "Agent", "cityCode": "530,130629"})
+        self.assertEqual(["北京", "容城县"], ConfigService().get_zhilian_config().city_names)
+
+    def test_city_whitelist_disabled_when_unlimited(self):
+        boss_svc = BossService(account_scope=AccountScope(deps.get_account_service()))
+        boss_svc.save_or_update_first_selective({"keywords": '["Agent"]', "cityCode": "[不限]"})
+        self.assertIsNone(boss_svc.load_boss_config().city_names)
+
+        deps.get_liepin_service().save_or_update_first_selective({"keywords": '["Agent"]', "city": "不限"})
+        self.assertIsNone(ConfigService().get_liepin_config().city_names)
+
+        deps.get_zhilian_service().save_or_update_first_selective({"keywords": "Agent", "cityCode": "0"})
+        self.assertIsNone(ConfigService().get_zhilian_config().city_names)
+
     def test_boss_load_config_area_filter_and_codes(self):
         svc = BossService(account_scope=AccountScope(deps.get_account_service()))
         svc.save_or_update_first_selective({

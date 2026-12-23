@@ -23,6 +23,7 @@ from patchright.sync_api import (
 from app.workers.service import reject_phrases
 from app.workers.utils import account_block_guard
 from app.workers.utils import activity_freshness
+from app.workers.utils import job_location
 from app.workers.utils import job_relevance
 from app.workers.utils import local_filter_matcher
 from app.workers.utils import search_combos
@@ -967,6 +968,19 @@ class ZhiLian:
                         if self.abandon_slide(miss_streak, end, keyword, i, "跨平台已投递/已见"):
                             return end
                         continue
+
+                    # 期望城市白名单（2026-12-23）：拦截搜索结果混入的异地岗位
+                    if self.config is not None and self.config.city_names:
+                        location_skip = job_location.skip_reason(self.config.city_names, None, location)
+                        if location_skip is not None:
+                            log.info(
+                                "岗位【%s】/公司【%s】%s，跳过",
+                                job_title, company_name, location_skip,
+                            )
+                            self._mark_seen(job_title, company_name, "地域不在期望城市", location)
+                            if self.abandon_slide(miss_streak, end, keyword, i, "地域不在期望城市"):
+                                return end
+                            continue
 
                     # 地域过滤（可选）：智联城市筛选只到地级市，选保定会连带雄安全部区县。
                     # areaFilterScope 限定"搜的是哪个城市才启用"。

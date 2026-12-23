@@ -82,10 +82,15 @@ class ZhilianService:
 
         zl_area_filter: List[str] = []
         zl_resolved: List[str] = []
+        zl_city_names: List[str] = []
+        city_unlimited = False
         raw_city = config.city_code or ""
         for raw in raw_city.replace("，", ",").split(","):
             token = (raw or "").strip()
             if not token:
+                continue
+            if token in ("0", "不限", "全国"):
+                city_unlimited = True
                 continue
             district = DISTRICT_CODE_TO_NAME.get(token)
             if district is None and token in DISTRICT_TO_PARENT_CITY:
@@ -95,10 +100,17 @@ class ZhilianService:
                 if parent not in zl_resolved:
                     zl_resolved.append(parent)
                 zl_area_filter.append(district)
-            elif token not in zl_resolved:
-                zl_resolved.append(token)
+                if district not in zl_city_names:
+                    zl_city_names.append(district)
+            else:
+                if token not in zl_resolved:
+                    zl_resolved.append(token)
+                name = self.get_name_by_type_and_code("city", token) if token.isdigit() else token
+                if name and name != "不限" and name not in zl_city_names:
+                    zl_city_names.append(name)
         if zl_resolved:
             config.city_code = ",".join(zl_resolved)
+        config.city_names = None if city_unlimited or not zl_city_names else zl_city_names
         if zl_area_filter:
             config.area_filter = list(dict.fromkeys(zl_area_filter))
             zl_scope = []
